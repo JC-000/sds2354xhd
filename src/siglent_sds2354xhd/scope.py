@@ -41,7 +41,7 @@ from .scpi import (MEASURE_ITEMS, ScpiError, canon_reply, choose, fmt_num, onoff
                    parse_float, parse_float_or_none, parse_int, quote, unquote)
 
 from .extras import ExtrasMixin
-from .state import SharedState
+from .state import PROCESS as _PROCESS_STATE, RECOVERY, SharedState
 from .transport import Transport, open_transport
 from .wavedesc import decode_preamble
 from .waveform import Waveform, decode_samples
@@ -232,7 +232,6 @@ class Scope(ExtrasMixin):
     sync_info: dict = field(default_factory=dict, init=False)
     wallclock: Callable[[], float] = field(default=time.time, repr=False)  # wall clock for the shared settle state (tests inject one)
     _shared: SharedState | None = field(default=None, init=False, repr=False)
-    _local_changed_at: float | None = field(default=None, init=False, repr=False)
     # Live-test switch (status.py): lets the spec-driven setters that are not yet verified be sent. No tool
     # sets it; known-hang setters stay refused regardless.
     allow_unverified: bool = field(default=False, init=False)
@@ -736,8 +735,10 @@ class Scope(ExtrasMixin):
     def _mark_changed(self) -> None:
         """Record, for this object and (best effort) for every later session and process, that a setting was just changed.
         If the file cannot be written the in-memory mark still makes this driver treat the change as recent."""
+        if not getattr(self.transport, "holds_lock", True):
+            raise ScopeError("internal error: the settle state is only updated while the scope lock is held")
         now = self.wallclock()
-        self._local_changed_at = now
+        _PROCESS_STATE["changed_at"] = now  # module level: shared by every Scope of this process
         self._state().update(changed_at=now)
 
     def _change_age(self) -> float | None:
@@ -746,11 +747,11 @@ class Scope(ExtrasMixin):
         a change may have just happened. Front-panel changes are invisible to the driver."""
         now = self.wallclock()
         ages: list[float] = []
-        if self._local_changed_at is not None:
-            ages.append(abs(now - self._local_changed_at))
+        if _PROCESS_STATE["changed_at"] is not None:
+            ages.append(abs(now - _PROCESS_STATE["changed_at"]))
         status, data = self._state().read()
-        if status == "bad":
-            ages.append(0.0)
+        if status == "bad" or self._state().problem():
+            ages.append(0.0)  # an unusable or unwritable state: changes may be going unrecorded
         elif status == "ok" and "changed_at" in data:
             ca = data["changed_at"]
             ages.append(0.0 if ca > now + 5.0 else abs(now - ca))  # future-dated: not trusted
@@ -1143,6 +1144,7 @@ class Scope(ExtrasMixin):
                 self.write(f":MEAS:SIMP:ITEM {name},ON", mark=False)
                 switched.append(name)
             age = self._change_age()
+            problem = self._state().problem()
             if age is None or age >= MEASURE_LAG_WINDOW_S:
                 values, raw, invalid = self._read_items(names)
                 evidence = ("no setting change by this driver is on record" if age is None else
@@ -1175,11 +1177,16 @@ class Scope(ExtrasMixin):
                 if not settled:
                     mnotes.append("this firmware's measurement readout can lag for several seconds after a range change: read again "
                                   "in a few seconds before trusting these values")
+            if problem:
+                settled = False
+                evidence = f"the settle state cannot be relied on: {problem}"
+                mnotes.append(f"{problem}; changes made by earlier calls may be unrecorded, so no measurement can be called settled: "
+                              f"{RECOVERY}")
             implausible = self._implausible(src, values)
             if implausible:
                 settled = False
                 for item, why in implausible.items():
-                    mnotes.append(f"{item}: possibly stale: {why}")
+                    mnotes.append(f"{item}: off screen or stale: {why} (the number is returned as read)")
         except BaseException as e:
             problems = self._restore_measure(original, src, turned_on, [] if leave_on else switched)
             if problems:
@@ -1190,11 +1197,12 @@ class Scope(ExtrasMixin):
         if invalid:
             mnotes.append("some items returned error text instead of a measurement: they are in `invalid` and their value is null "
                           "(measured: the scope answers this for a while after a range change)")
-        return {"source": src, "values": values, "raw": raw, "invalid": invalid, "implausible": implausible,
+        return {"source": src, "values": values, "raw": raw, "invalid": invalid, "off_screen_or_stale": implausible,
                 "settled": settled and not invalid, "evidence": evidence, "notes": mnotes, "items_left_on": left_on, "restore_problems": problems, "partial_restore": bool(problems)}
 
     def _implausible(self, src: str, values: dict) -> dict[str, str]:
-        """Voltage-type values must fit the current screen range: a stale 17 mV reading at 2 mV/div does not (the screen is 8 divisions)."""
+        """Voltage-type values that do not fit the current screen range are reported (never dropped or altered): either legitimately off
+        screen or stale (a stale 17 mV reading at 2 mV/div is both outside the 8 divisions)."""
         n = int(src[1])
         scale, offset = self._f(f":CHAN{n}:SCAL?"), self._f(f":CHAN{n}:OFFS?")
         out: dict[str, str] = {}

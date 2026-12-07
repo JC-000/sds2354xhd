@@ -428,6 +428,11 @@ class UsbtmcTransport(Transport):
             except usberr:
                 pass
 
+    @property
+    def holds_lock(self) -> bool:
+        """True while this transport holds the cross-process scope lock (the settle state is only written then)."""
+        return self._lock._fd is not None
+
     def close(self) -> None:
         try:
             self._util.release_interface(self._dev, self._ifnum)

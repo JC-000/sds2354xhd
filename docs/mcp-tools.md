@@ -162,3 +162,13 @@ ignored while decode is off and were not verified with decode on). Decode and ma
   `sds_waveform` refuses to size pages from unsettled values within 5 s of a change (also across sessions) and has `notes` (informational) apart from `warnings`.
 - `sds_set_timebase` reports `coerced` when a request is beyond the limit the scale already sits at. `sds_dvm` waits 1.5 s after a change (`settled_after_s`). `sds_counter`
   returns `below_range: true` (value null) when the counter reads 1.0. `sds_waveform` right after run then stop says the record was cleared.
+
+## When the settle state is unusable
+
+The settle state (`<lock path>.state`) is advisory. If it cannot be relied on (a write failed earlier in this process, its directory is not writable, or the file is not a regular
+file of yours, for example owned by another user, corrupt, oversized or future-dated) no measurement is called `settled`: the result says why and how to recover. **To recover:**
+remove the state file if you own its directory, or set `SDS2354XHD_LOCK` to a lock file in a directory you own (the state file lives next to it). With the CLI (one process per
+call) an unwritable location means every measurement is unsettled for that reason. The settle memory is process-wide (shared by every session in a process). The state is only
+updated while the scope lock is held (the driver asserts it): that is why updates need no further locking, and a lost update between two processes cannot happen while one holds the
+lock. `sds_measure` also returns `off_screen_or_stale`: voltage values that do not fit the current screen range, which may be legitimately off screen or stale after a range change;
+the number is always returned as read.

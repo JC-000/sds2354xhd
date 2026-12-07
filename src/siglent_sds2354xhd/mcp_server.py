@@ -331,6 +331,10 @@ async def sds_measure(
     user already had on the screen is switched off too); the simple-measurement
     source is switched to `source` for the reads and put back.
     A value the scope cannot compute is null; `raw` has the scope's text.
+    Also returned: `settled` and `evidence` (see docs/mcp-tools.md: only changes made through this driver are known; front-panel changes are
+    invisible), and `off_screen_or_stale`: voltage values that do not fit the current screen range, either legitimately off screen or stale
+    after a range change; the number is always returned as read, never dropped or altered. If the settle state cannot be used (unwritable or
+    unusable file) no measurement is called settled and a note explains how to recover.
     Valid items: PKPK MAX MIN AMPL TOP BASE MEAN CMEAN STDEV VSTD RMS CRMS MEDIAN
     OVSN FPRE OVSP RPRE PER FREQ TMAX TMIN PWID NWID DUTY NDUTY WID NBWID DELAY
     TIMEL RISE FALL RISE20T80 FALL80T20 CCJ PAREA NAREA AREA ABSAREA CYCLES

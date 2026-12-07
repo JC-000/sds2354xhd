@@ -22,6 +22,11 @@ import tempfile
 from typing import Any
 
 DEFAULT_LOCK = "/tmp/sds2354xhd.lock"
+# Process-wide memory, shared by every Scope in this process (a tool call or CLI run makes a new Scope each time): the last
+# change this process made, and whether writing the state file has ever failed here.
+PROCESS: dict[str, Any] = {"changed_at": None, "write_failed": None}
+RECOVERY = ("to recover, remove the state file (see the path above) if you own the directory, or point SDS2354XHD_LOCK at a lock "
+            "file in a directory you own (the state file lives next to it)")
 MAX_BYTES = 4096
 ABSENT, OK, BAD = "absent", "ok", "bad"
 
@@ -86,10 +91,23 @@ class SharedState:
                 os.fsync(f.fileno())
             os.replace(tmp, self.path)
             return True
-        except (OSError, ValueError):
+        except (OSError, ValueError) as e:
+            PROCESS["write_failed"] = f"writing {self.path} failed: {e}"
             if tmp is not None:
                 try:
                     os.unlink(tmp)
                 except OSError:
                     pass
             return False
+
+    def problem(self) -> str | None:
+        """Why the state cannot be relied on (None if it can): a write failed earlier in this process, the directory is not
+        writable, or the file is unusable (not regular, another user's, corrupt, ...). Each means changes may be going unrecorded."""
+        if PROCESS["write_failed"]:
+            return PROCESS["write_failed"]
+        directory = os.path.dirname(self.path) or "."
+        if not os.access(directory, os.W_OK | os.X_OK):
+            return f"the directory of {self.path} is not writable"
+        if self.read()[0] == BAD:
+            return f"{self.path} is unusable (not a regular file of yours, corrupt, oversized or future-dated)"
+        return None

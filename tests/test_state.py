@@ -105,7 +105,7 @@ def test_a_change_that_cannot_be_recorded_is_still_recent_in_this_process(tmp_pa
     fake, s = vmk(state_path=str(tmp_path / "no" / "such" / "dir" / "x.state"))
     s.set_channel(1, scale=0.5)
     assert SharedState(str(tmp_path / "no" / "such" / "dir" / "x.state")).read()[0] == "absent"
-    assert s._local_changed_at is not None and s._recently_changed()
+    assert state_mod.PROCESS["changed_at"] is not None and state_mod.PROCESS["write_failed"] and s._recently_changed()
     t0 = fake.now()
     out = s.measure("C1", ["PKPK"], enable=True)
     assert fake.now() - t0 >= 1.5 and "no setting change" not in out["evidence"]
@@ -215,7 +215,7 @@ def test_a_bad_state_never_yields_settled_on_the_ten_second_rule():
     open(state_path(), "wb").write(b"junk")
     fake.advance(100)
     out = s.measure("C1", ["PKPK"], enable=True)
-    assert out["settled"] is False and "not evidence of freshness" in out["evidence"]
+    assert out["settled"] is False and "cannot be relied on" in out["evidence"]
 
 
 def test_a_stale_reading_that_does_not_fit_the_screen_range_is_flagged():
@@ -223,7 +223,76 @@ def test_a_stale_reading_that_does_not_fit_the_screen_range_is_flagged():
     fake.state["CHANnel1:SCALe"] = 0.002
     fake.measure_values["PKPK"] = 0.017  # the stale 17 mV reading at 2 mV/div from the live check
     out = s.measure("C1", ["PKPK"], enable=True)
-    assert out["settled"] is False and "PKPK" in out["implausible"] and "screen height" in out["implausible"]["PKPK"]
-    assert any("possibly stale" in n for n in out["notes"])
+    assert out["settled"] is False and "PKPK" in out["off_screen_or_stale"] and "screen height" in out["off_screen_or_stale"]["PKPK"]
+    assert any("off screen or stale" in n for n in out["notes"])
     fake.measure_values["PKPK"] = 0.0005
-    assert s.measure("C1", ["PKPK"], enable=True)["implausible"] == {}
+    assert s.measure("C1", ["PKPK"], enable=True)["off_screen_or_stale"] == {}
+
+
+# ----------------------------------------------------------- R15-1: the memory is process-wide, not per Scope
+@pytest.fixture
+def unwritable_dir(tmp_path, monkeypatch):
+    d = tmp_path / "ro"
+    d.mkdir()
+    monkeypatch.setenv("SDS2354XHD_LOCK", str(d / "scope.lock"))
+    os.chmod(d, 0o500)
+    yield d
+    os.chmod(d, 0o700)
+
+
+def test_an_unwritable_state_directory_is_never_reported_as_no_change_on_record(unwritable_dir):
+    fake = FakeScope()
+    sc = lambda: Scope(fake, sleep=fake.advance, wallclock=fake.now, liveness_timeout=0.01)  # a new Scope per call
+    out = sc().measure("C1", ["PKPK"], enable=True)  # nothing was ever changed, the directory simply cannot hold state
+    assert out["settled"] is False and "no setting change" not in out["evidence"] and "not writable" in out["evidence"]
+    assert any("SDS2354XHD_LOCK" in n for n in out["notes"])
+    sc().set_channel(1, scale=0.5)  # one Scope...
+    assert state_mod.PROCESS["write_failed"]
+    out = sc().measure("C1", ["PKPK"], enable=True)  # ...another Scope, same process
+    assert out["settled"] is False and "no setting change" not in out["evidence"]
+
+
+def test_through_the_mcp_layer_an_unwritable_state_location_makes_every_measurement_unsettled(unwritable_dir, monkeypatch):
+    import asyncio
+    from contextlib import contextmanager
+
+    import siglent_sds2354xhd.mcp_server as srv
+
+    fake = FakeScope()
+
+    @contextmanager
+    def connect(**kw):
+        yield Scope(fake, sleep=fake.advance, wallclock=fake.now, liveness_timeout=0.01)
+
+    monkeypatch.setattr(srv, "connect", connect)
+    monkeypatch.setattr(srv, "_unresponsive", None)
+    asyncio.run(srv.mcp.call_tool("sds_set_channel", {"channel": 1, "scale": 0.5}))
+    for _ in range(2):
+        res = asyncio.run(srv.mcp.call_tool("sds_measure", {"enable": True}))
+        out = res.structured_content or json.loads(res.content[0].text)
+        assert out["settled"] is False and "settle state" in out["evidence"] and any("recover" in n for n in out["notes"])
+
+
+def test_a_foreign_state_file_gets_the_recovery_hint(monkeypatch):
+    fake, s = vmk()
+    SharedState().update(changed_at=1.0)
+    monkeypatch.setattr(os, "getuid", lambda: os.stat(state_path()).st_uid + 1)
+    out = s.measure("C1", ["PKPK"], enable=True)
+    assert out["settled"] is False and any("remove the state file" in n and "SDS2354XHD_LOCK" in n for n in out["notes"])
+
+
+def test_state_updates_require_the_scope_lock():
+    class Unlocked(FakeScope):
+        holds_lock = False
+
+    s = Scope(Unlocked(), sleep=lambda x: None)
+    with pytest.raises(Exception, match="lock is held"):
+        s.set_channel(1, scale=0.5)
+
+
+def test_a_legitimately_off_screen_value_is_returned_as_read_and_flagged():
+    fake, s = vmk(jitter=False)
+    fake.state["CHANnel1:SCALe"] = 0.002
+    fake.measure_values["PKPK"] = 0.017
+    out = s.measure("C1", ["PKPK"], enable=True)
+    assert out["values"]["PKPK"] == 0.017 and out["raw"]["PKPK"] and "PKPK" in out["off_screen_or_stale"]
