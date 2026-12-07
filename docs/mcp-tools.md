@@ -1,0 +1,84 @@
+# MCP tools
+
+Server: `sds2354xhd-mcp` (stdio). Install the optional extra
+(`uv sync --extra mcp`, or `uv tool install "sds2354xhd[mcp]"`) and register it
+with your MCP client, with `SDS2354XHD_SERIAL` set if more than one scope is on
+USB. Every tool opens the scope, does its work and releases it. Results are
+JSON objects; failures are tool errors with an explanatory message.
+
+Annotations: **RO** read-only, **change** non-destructive state change
+(idempotent), **action** non-destructive and not idempotent (this includes the
+tools that write files and `sds_raw_query`, which is not read-only because a
+query this firmware dislikes can hang it), **destructive** replaces the user's
+setup or can do anything.
+
+| Tool | Kind | What it does |
+|---|---|---|
+| `sds_identify` | RO | Model, serial, firmware, options, transport |
+| `sds_health_check` | RO | Patient `*IDN?` and the error queue; clears the "scope not answering" latch (per process) once they pass |
+| `sds_status` | RO | Snapshot of acquisition, timebase, channels, trigger, DVM/counter state |
+| `sds_errors` | action | Read and clear the error queue |
+| `sds_control` | action | `run`, `stop`, `single`, `force` (AUTO/NORMal put back afterwards) |
+| `sds_trigger_status` | RO | Trigger status, optionally waiting until stopped or triggered |
+| `sds_autoset` | destructive | Autoset; needs `confirm=true` |
+| `sds_set_channel` | change | Any channel setting; 50 ohm needs `confirm_50_ohm_source` |
+| `sds_set_timebase` | change | Scale, delay, reference, zoom window |
+| `sds_set_acquisition` | change | Type, memory depth, interpolation, sequence |
+| `sds_set_trigger` | change | Edge trigger: mode, source, level, slope, coupling, hold-off |
+| `sds_measure` | change | Simple-mode measurements of a channel that is on; needs measurement on or `enable=true`; items are switched off again unless `leave_on` |
+| `sds_dvm` | change | Read or change the digital voltmeter |
+| `sds_counter` | change | Read or change the frequency counter |
+| `sds_screenshot` | action | Screen as image content; optional save to a new file in the data directory |
+| `sds_waveform` | action | Waveform of a channel that is on, to a new file plus statistics and optional preview |
+| `sds_raw_query` | action | One query from the allow-list; reply cut at 8000 characters |
+| `sds_raw_write` | destructive | One command from the write allow-list |
+| `sds_reset` | destructive | `*RST`; needs `confirm=true` |
+| `sds_recall_default` | destructive | Factory default; needs `confirm=true` |
+
+Setters return the value read back from the scope, so clipping or an ignored
+request is visible.
+
+## Waveforms
+
+`sds_waveform` never returns samples. It saves `<name>.csv` (columns
+`time_s,volts`) or `<name>.npy` (raw sample codes, `int8` for BYTE and `int16`
+for WORD, loadable with `numpy.load`) plus `<name>.csv.json` / `<name>.npy.json` with the scaling
+(`volts = code * volts_per_code + volts_offset`, `time = t0_s + index * dt_s`),
+statistics and the decoded preamble. The reply has the file paths, point count,
+sample rate, min/max/mean/rms/peak-to-peak in volts, warnings (for example a
+scope that returned fewer points than asked) and, with `preview_points`, a thin
+`[time, volts]` list. CSV is limited to 5 million points (refused before
+anything is read; use `npy`). Files are written only inside `SDS2354XHD_DATA_DIR`
+(default a `sds2354xhd` directory under the system temp directory); relative
+paths are taken inside it, anything else is refused, and an existing file is
+never replaced. BYTE data are scaled at `code_per_div / 256` codes per division
+from the real descriptor (30 at the default), WORD (never read from the
+instrument yet) at the descriptor's figure.
+
+## Adding a tool
+
+Add a driver method with a validation step, a setter that goes through
+`Scope.write` (which drains the error queue), and a readback; then an
+`@mcp.tool` in `mcp_server.py` that calls it through `_run`. Add the fake's
+entry in `tests/fake_scope.py` (queries the probe saw answered; unknown ones
+stay silent), make the driver confirm the owning feature is on before asking
+for any value (and model the hang in the fake if the query could hang), add the
+tool to `tests/test_wedge.py`'s sweep, and mark anything the probe did not
+verify `TODO-VERIFY`, with a line in `docs/protocol-notes.md`.
+
+## Cursors and the raw tools
+
+There is no cursor tool, and `sds_raw_query` refuses the whole cursor family
+(even `:CURS:MODE?`, which the probe saw answered): cursor value queries hung the
+scope while cursors were off, and there is no known-safe query for "cursors are on".
+`sds_raw_query` takes only the exact allow-listed state queries (no arguments, a
+timeout of at least one second); `sds_raw_write` only the driver's own configuration
+setters, never impedance, autoset, waveform interval or byte order. See
+[safety.md](safety.md).
+
+## When a tool says the scope is not answering
+
+Stop. Do not retry or try other commands. The hang freezes the display and the
+front panel, a USB unplug does not help, and only a forced power-off recovers it.
+Every tool then fails fast (the latch is per server process) until the owner has
+done that and `sds_health_check` passes.

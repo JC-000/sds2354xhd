@@ -1,0 +1,126 @@
+# Safety
+
+An oscilloscope is a measuring instrument, so the risks are to the scope, to
+the circuit under test, and to the person at the bench (their settings and
+screen). This firmware adds one more: it can hang.
+
+## The hang
+
+On the real unit, cursor value queries (`:CURSor:IXDelta?`, `:CURSor:MITem?`)
+sent while cursors were off logged `-200,"Execution error"` and then the whole
+SCPI processor stopped answering, `*IDN?` included. The hang is total: the
+display froze, the front panel was dead, unplugging USB did not help, and only a
+forced power-off recovered it (settings were intact afterwards). USB-level
+recovery (abort, device clear, reopen) reported success and did not help. So:
+
+- **Never ask for a computed value of a feature that is off.** The driver
+  checks first: `measure` needs the channel on, `:MEAS?` on (or `enable=True`)
+  and switches each item on before reading it; `fetch_waveform` needs the
+  channel on *before it sends `:WAV:SOUR`* (selecting an off channel and reading
+  it switched it on, measured); the DVM and counter readings are only requested
+  while the function is on; the trigger's edge fields are only read while the
+  type is EDGE; cursors are not offered at all.
+- **Raw queries are allow-listed** (below), not deny-listed: a spelling nobody
+  thought of is refused.
+- **Busy is not dead.** Slow operations (autoset, reset, recall default,
+  memory-depth changes) are waited on with `*OPC?` before the error queue is
+  read, with generous timeouts. After any missed reply the driver sends one
+  `*IDN?` sentinel and waits 2 s and then 20 s for it; only silence for all of
+  that is called a hang. A scope that answers is never latched for being slow.
+- **A hang is reported once**, as `InstrumentUnresponsive` ("not answering, do
+  not retry, forced power-off required"), on the first call: either total
+  silence for the patient check, or a `-200` in the error queue after a missed
+  reply (the observed signature: `-200`, then silence). That `Scope` then sends
+  nothing more (no retry storm, no timeouts spent). The MCP server latches the
+  state (per process: the CLI and other server instances do not see it; set and
+  cleared under the server's lock), as it does for two USB transfer failures in
+  a row, and every tool fails fast until the owner has forcibly powered the
+  scope off and on and `sds_health_check` passes. A setter whose confirming
+  error-queue read gets no reply says the setting may or may not have been
+  applied.
+- Only the cursor case was observed. That the same holds for measurement values,
+  DVM/counter readings and edge-trigger queries under another trigger type is an
+  assumption, and the checks above are strict on purpose. Whether the scope's own
+  state can be inspected after a hang is unknown (it cannot, over SCPI).
+
+## The checks, in the order a request meets them
+
+1. **Argument validation** in the driver, before any byte is sent: enum values,
+   positive scales, finite numbers, a channel in 1-4, printable-ASCII labels.
+   A bad argument sends nothing.
+2. **50 ohm guard.** The 50 ohm input is limited to about 5 Vrms (the 1 Mohm
+   input is rated 400 Vpk). `Scope.set_channel(impedance="50")` raises
+   `NotAllowed` unless `allow_50_ohm=True`; the MCP tool maps that flag to
+   `confirm_50_ohm_source`, which Claude may pass only after the user has
+   confirmed what is connected. Raw writes of `IMPedance FIFTy`/`50` are
+   refused in every spelling. Going back to 1 Mohm needs no flag.
+3. **Confirmation flags** for operations that replace the user's setup:
+   `autoset`, `reset` (`*RST`) and `recall_factory_default` raise
+   `NotConfirmed` without `confirm=True`. Raw `:AUToset` is refused.
+4. **Raw policy** (`safety.py`), parsed structurally and default-deny. A raw
+   command is split into header mnemonics (letters with an optional numeric
+   suffix) and arguments; the decision is made on the parsed form and anything
+   that does not parse is refused. One command per call (no `;`, no line breaks,
+   at most one leading colon).
+   - Queries must match an entry of the allow-list exactly: the short or the long
+     form of every mnemonic (no other abbreviation), a numeric suffix only where
+     the entry has one and inside its range (`CHANnel1`-`4`, `FUNCtion1`),
+     no leading zeros, no arguments. The entries are queries the probe saw
+     answered while idle (state and setting queries: acquisition, timebase,
+     channel, trigger mode/type/status, waveform pointers, DVM/counter/measure
+     state, display, a few system reads). The edge queries and the DVM reading
+     are gated: the driver confirms the owning feature is on first. Cursors,
+     measurement values and statistics, search/decode/history/mask results and
+     lists, counter readings, `:WAV:PRE?`, `:WAV:DATA?` and `:PRIN?` are not on it.
+   - Writes must match an entry of the write allow-list the same way: the
+     configuration setters the driver itself uses, and nothing else. In
+     particular raw writes **cannot touch `:CHANnel<n>:IMPedance` at all** (50 ohm
+     goes through `set_channel` with confirmation), nor `:WAVeform:INTerval` and
+     `:WAVeform:BYTeorder`, nor autoset. Also refused: `*RST/*RCL/*SAV/*TST/*CAL/*LRN`,
+     recall, save, memory, reboot, shutdown, self-calibration, network, clock, touch
+     and remote lock, the generator, firmware and delete mnemonics, and the whole
+     legacy LeCroy-style dialect (`C1:CPL`, `ASET`, `RCPN`, ...) that this
+     firmware also answers.
+   - A short list of deny rules (matched leniently, ignoring numeric suffixes)
+     runs first only to give a specific reason.
+   The allow-lists are a seatbelt, not a sandbox: the specific tools are the
+   supported way to operate the scope.
+5. **Error queue** after every setter: anything the scope queued is raised as
+   `CommandRejected` with the codes.
+6. **Leave it as found.** Waveform reads restore `:WAV:SOUR/WIDT/STAR/POIN/INT/BYT`
+   (a previous source that is off is not selected again); measurements restore
+   the simple-measurement source and the measurement on/off state, and switch the
+   items they used off again unless `leave_on` (items cannot be queried, so an
+   item the user already had on the screen is switched off too). What stays
+   changed: `stop_first` (leaves the acquisition stopped), and `force` from
+   SINGle (the mode is left FTRIG).
+
+## Files
+
+`sds_screenshot`, `sds_waveform` and the CLI write only inside the data
+directory (`SDS2354XHD_DATA_DIR`, default a `sds2354xhd` directory under the
+system temp directory). A path is resolved and must stay inside it; `..`, absolute
+paths elsewhere and any symlink on the way are refused. Files are written to a
+temporary name and linked into place, so they appear whole or not at all; an
+existing file is never replaced over MCP (the CLI has `--overwrite`); a data file
+may not end in `.json` (the sidecar is `<file>.json`); nothing is written if the
+metadata cannot be built. These tools are annotated as writing files (not
+read-only).
+
+## Things never to send without the user
+
+Firmware update, storage format or delete, network reconfiguration, reboot,
+shutdown, self-calibration (needs a 30 minute warm-up and every input
+disconnected), `*RST` and the factory default. Self-calibration and
+`*TST?`/`*CAL?` were deliberately not exercised on this unit.
+
+## Server behaviour
+
+- The scope is opened per tool call; a process lock and a cross-process flock
+  (`/tmp/sds2354xhd.lock`, override `SDS2354XHD_LOCK`; opened without following
+  symlinks) mean one command in flight at a time, across the CLI and the MCP
+  server.
+- The server refuses to talk to anything whose `*IDN?` is not Siglent
+  (Tektronix emulation, for one, changes the SCPI dialect).
+- The server's instructions do not assume this unit's options; they tell the
+  model to read them from `sds_identify`.
