@@ -1,0 +1,89 @@
+"""Command-line control of the SDS2354X HD. Every command opens the scope, does
+one thing and releases it, so it can run alongside the MCP server."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+
+from .errors import SdsError
+from .files import save_png, save_waveform
+from .safety import check_raw
+from .scope import Scope, connect
+
+
+def _print(obj) -> None:
+    print(json.dumps(obj, indent=2) if not isinstance(obj, str) else obj)
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(prog="sds2354xhd", description=__doc__)
+    ap.add_argument("--serial", help="USB serial number (default $SDS2354XHD_SERIAL, else the only scope)")
+    ap.add_argument("--timeout", type=float, default=5.0, help="reply timeout in seconds (default 5)")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("devices", help="list SDS2000X HD scopes on USB without opening them")
+    sub.add_parser("idn", help="identify the scope and list its options")
+    sub.add_parser("status", help="full state snapshot as JSON")
+    sub.add_parser("errors", help="pop the error queue until it is empty")
+    p = sub.add_parser("screenshot", help="save the screen as a PNG")
+    p.add_argument("-o", "--output", help="file to write, inside the data directory (default: a new timestamped file there)")
+    p.add_argument("--overwrite", action="store_true")
+    p = sub.add_parser("waveform", help="read a channel's waveform to a file and print its summary")
+    p.add_argument("channel", choices=("C1", "C2", "C3", "C4", "1", "2", "3", "4"))
+    p.add_argument("-o", "--output", help="data file inside the data directory (default: a new timestamped file there); metadata goes to <file>.json")
+    p.add_argument("--format", choices=("csv", "npy"), default="csv")
+    p.add_argument("--width", choices=("BYTE", "WORD"), default="BYTE")
+    p.add_argument("--start", type=int, default=0)
+    p.add_argument("--points", type=int)
+    p.add_argument("--stop", action="store_true", help="stop the acquisition first (left stopped)")
+    p.add_argument("--overwrite", action="store_true")
+    p = sub.add_parser("raw", help="send one SCPI line (the deny-list applies); prints the reply to a query")
+    p.add_argument("line")
+    return ap
+
+
+def _run(args, scope: Scope) -> int:
+    if args.cmd == "idn":
+        _print({**scope.identify().to_dict(), "options": scope.options()})
+    elif args.cmd == "status":
+        _print(scope.snapshot())
+    elif args.cmd == "errors":
+        _print({"errors": [e.to_dict() for e in scope.errors()]})
+    elif args.cmd == "screenshot":
+        png = scope.screenshot()
+        print(save_png(png, args.output, args.overwrite))
+    elif args.cmd == "waveform":
+        wf = scope.fetch_waveform(args.channel, width=args.width, start=args.start, points=args.points,
+                                  stop_first=args.stop)
+        files = save_waveform(wf, args.output, args.format, args.overwrite)
+        meta = wf.metadata()
+        _print({"source": wf.source, "points": wf.count, "sample_rate_hz": wf.sample_rate,
+                "stats_volts": meta["stats"], "files": files, "warnings": wf.warnings})
+    elif args.cmd == "raw":
+        _, is_query, _ = check_raw(args.line)
+        if is_query:
+            print(scope.raw_query(args.line))
+        else:
+            scope.raw_write(args.line)
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _build_parser().parse_args(argv)
+    try:
+        if args.cmd == "devices":
+            from .transport import list_usb
+
+            for d in list_usb():
+                print(f"serial={d.serial or '?'} bus={d.bus} address={d.address} product={d.product}")
+            return 0
+        with connect(serial=args.serial, timeout=args.timeout) as scope:
+            return _run(args, scope)
+    except (SdsError, ValueError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

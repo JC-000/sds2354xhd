@@ -1,0 +1,474 @@
+"""MCP server for the Siglent SDS2354X HD (stdio transport).
+
+The scope is opened per tool call and released afterwards, so the CLI and the
+front panel keep working between calls. A process-level lock serialises tool
+calls; the cross-process flock in the transport serialises processes. Blocking
+instrument I/O runs in a worker thread so the event loop stays free.
+"""
+
+from __future__ import annotations
+
+import json
+import threading
+from contextlib import contextmanager
+from typing import Any, Callable, Literal
+
+import anyio
+from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
+from mcp.server.mcpserver.utilities.types import Image
+from mcp.types import ToolAnnotations
+from pydantic import Field
+
+from .errors import InstrumentUnresponsive, NoReply, SdsError, TransportError
+from .files import CSV_MAX_POINTS, resolve_output, save_png, save_waveform
+from .scope import Scope, connect
+
+RAW_REPLY_LIMIT = 8000
+
+mcp = MCPServer(
+    "sds2354xhd",
+    instructions=(
+        "Controls one Siglent SDS2354X HD oscilloscope (4 analog channels, 350 MHz) over USB. "
+        "Which options are installed (for example a waveform generator) is reported by sds_identify "
+        "under options: do not assume any. Call sds_status first and read what is set before changing "
+        "anything: every setting you change alters what the person at the bench sees, so leave the "
+        "instrument as you found it unless they ask otherwise. "
+        "Input safety: the 50 ohm input setting is limited to about 5 Vrms. Never select 50 ohm "
+        "(sds_set_channel impedance) unless the user has confirmed what is connected, and only "
+        "then pass confirm_50_ohm_source=true. The 1 Mohm input is rated 400 Vpk; the probe "
+        "ratio (probe) must match the probe in use or every voltage will be wrong. "
+        "Reading data: sds_screenshot shows the screen (and can save the PNG); sds_measure reads "
+        "scope measurements; sds_waveform saves the full record to a file and returns summary "
+        "statistics and an optional small preview, never the samples themselves: analyse the "
+        "saved file if you need more. Files are only written inside the data directory and never "
+        "replace existing ones. For a stable record stop the acquisition first (sds_control stop) or "
+        "use single and sds_trigger_status with wait_seconds; a running scope can change between chunks. "
+        "Only ask for values of features that are switched on: this firmware can hang its whole SCPI "
+        "processor on a value query for a disabled feature (cursors, measurements, a channel that is "
+        "off), and only a forced power-off recovers it. The tools check this for you; sds_raw_query only "
+        "allows a short list of state queries for the same reason. If a tool reports that the scope "
+        "is not answering, or logged -200 after a missed reply, stop: do not retry or try other "
+        "commands, tell the user. The hang is total (display frozen, front panel dead, a USB unplug "
+        "does not help) and only a forced power-off recovers it (settings are kept); use "
+        "sds_health_check afterwards. This firmware also ignores queries it "
+        "does not recognise and each one costs a multi-second timeout. sds_autoset, sds_reset and "
+        "sds_recall_default replace the user's setup and need confirm=true: ask first. Tool results "
+        "include read-back values; if they differ from what you asked for, the scope clipped or "
+        "ignored the request."
+    ),
+)
+
+_lock = threading.Lock()
+
+READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False)
+SAFE_CHANGE = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False)
+ACTION = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False)
+DESTRUCTIVE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False)
+# creates new files in the data directory (never replaces one), so it is not read-only
+FILE_WRITE = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False)
+
+# Set once a tool call found the scope's SCPI processor silent (or USB transfers to it
+# keep failing); every later call fails fast (no more timeouts, no more commands sent)
+# until sds_health_check passes. Per process: the CLI and other server instances do not
+# see it. Always read and written while holding _lock.
+_unresponsive: str | None = None
+_transport_failures = 0
+TRANSPORT_FAILURES_TO_LATCH = 2
+
+
+@contextmanager
+def session(wait_s: float = 20, allow_latched: bool = False):
+    """Open the scope for one tool call. Every error the driver raises on
+    purpose becomes a ToolError, the only exception whose message the SDK
+    passes to the client. A scope found unresponsive, or USB transfers that keep
+    failing, are latched: later calls fail at once until sds_health_check passes."""
+    global _unresponsive, _transport_failures
+    if not _lock.acquire(timeout=wait_s):
+        raise ToolError("the scope is busy with another tool call; try again")
+    try:
+        if _unresponsive and not allow_latched:
+            raise ToolError(f"{_unresponsive} (latched: no further commands are sent until the scope has "
+                            "been forcibly powered off and on again and sds_health_check passes)")
+        opened = None
+        try:
+            with connect(lock_timeout=max(10.0, wait_s)) as scope:
+                opened = scope
+                yield scope
+            _transport_failures = 0
+        except ToolError:
+            raise
+        except SdsError as e:
+            if isinstance(e, InstrumentUnresponsive) or (opened is not None and opened.dead):
+                _unresponsive = str(e)
+            elif opened is not None and isinstance(e, TransportError) and not isinstance(e, NoReply):
+                _transport_failures += 1
+                if _transport_failures >= TRANSPORT_FAILURES_TO_LATCH:
+                    _unresponsive = (f"USB transfers to the scope keep failing ({e}); treat it as not "
+                                     "answering: do not retry")
+            raise ToolError(str(e)) from e
+        except ValueError as e:
+            raise ToolError(str(e)) from e
+    finally:
+        _lock.release()
+
+
+def _blocking(fn: Callable[[Scope], Any]) -> Any:
+    with session() as scope:
+        return fn(scope)
+
+
+async def _run(fn: Callable[[Scope], Any]) -> Any:
+    return await anyio.to_thread.run_sync(_blocking, fn)
+
+
+# ------------------------------------------------------------------ identity
+@mcp.tool(annotations=READ_ONLY)
+async def sds_identify() -> dict[str, Any]:
+    """Identify the scope: manufacturer, model, serial, firmware, installed
+    options (the raw `*OPT?` slots and the non-zero ones) and the transport in use."""
+    def act(s: Scope):
+        return {**s.identify().to_dict(), "options": s.options(), "transport": s.transport.name}
+    return await _run(act)
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def sds_health_check() -> dict[str, Any]:
+    """Check that the scope's SCPI processor answers (`*IDN?` and the error queue).
+    Use it after the user has forcibly powered off and on a scope that stopped answering: when
+    it passes, the latch that made every other tool refuse is cleared (the latch
+    is per process). A busy scope is given 20 seconds before it is called hung."""
+    def _check():
+        global _unresponsive, _transport_failures
+        with session(allow_latched=True) as scope:
+            out = scope.health()
+            _unresponsive = None  # cleared while the lock is held
+            _transport_failures = 0
+            return out
+
+    return await anyio.to_thread.run_sync(_check)
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def sds_status(channels: list[int] | None = None) -> dict[str, Any]:
+    """Full state snapshot: acquisition (type, sample rate, memory depth), timebase,
+    all four channels (on/off, scale, offset, coupling, bandwidth limit, probe,
+    impedance, invert, unit, skew, label), edge trigger (mode, status, source,
+    level, slope, coupling, hold-off), measurement mode and DVM/counter on/off.
+    `channels` limits the channel list, e.g. [1, 2]."""
+    def act(s: Scope):
+        snap = s.snapshot()
+        if channels is not None:
+            snap["channels"] = [c for c in snap["channels"] if c["channel"] in channels]
+        return snap
+    return await _run(act)
+
+
+@mcp.tool(annotations=ACTION)
+async def sds_errors() -> dict[str, Any]:
+    """Read and clear the scope's error queue (`-113` means it did not recognise
+    a command). Returns the entries, oldest first."""
+    return await _run(lambda s: {"errors": [e.to_dict() for e in s.errors()]})
+
+
+# --------------------------------------------------------- acquisition control
+@mcp.tool(annotations=ACTION)
+async def sds_control(action: Literal["run", "stop", "single", "force"]) -> dict[str, Any]:
+    """Run, stop, arm a single acquisition, or force a trigger. Returns the
+    trigger mode and status read back. After `single`, poll sds_trigger_status
+    (wait_seconds) until it reports Stop. `force` selects the FTRIG trigger
+    mode and puts AUTO or NORMal back; check `forced` in the result and restore
+    other modes with sds_set_trigger."""
+    def act(s: Scope):
+        if action == "run":
+            s.run()
+        elif action == "stop":
+            s.stop()
+        elif action == "single":
+            s.single()
+        extra = {}
+        if action == "force":
+            extra = {"forced": s.force_trigger()}
+        t = s.trigger()
+        return {"action": action, "mode": t.mode, "status": t.status, **extra}
+    return await _run(act)
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def sds_trigger_status(
+    wait_seconds: float = Field(default=0.0, ge=0, le=60, description="Wait up to this long for the state"),
+    until: Literal["stopped", "triggered"] = "stopped",
+) -> dict[str, Any]:
+    """Trigger status (Arm, Ready, Auto, Trig'd, Stop, Roll). With wait_seconds
+    it polls until the acquisition has stopped (as after a single) or triggered."""
+    states = ("Stop", "FStop") if until == "stopped" else ("Trig'd", "Stop", "FStop")
+
+    def act(s: Scope):
+        if wait_seconds > 0:
+            reached, status = s.wait_for_trigger(wait_seconds, states=states)
+            return {"status": status, "reached": reached, "waited_for": until}
+        return {"status": s.trigger_status()}
+    return await _run(act)
+
+
+@mcp.tool(annotations=DESTRUCTIVE)
+async def sds_autoset(confirm: bool = False) -> dict[str, Any]:
+    """Run autoset. It rewrites the vertical scales, timebase and trigger the user
+    has set up: ask first and pass confirm=true. Returns the new snapshot."""
+    def act(s: Scope):
+        s.autoset(confirm=confirm)
+        return s.snapshot()
+    return await _run(act)
+
+
+# ------------------------------------------------------------------- settings
+@mcp.tool(annotations=SAFE_CHANGE)
+async def sds_set_channel(
+    channel: int = Field(ge=1, le=4),
+    enabled: bool | None = None,
+    scale: float | None = Field(default=None, description="Volts per division"),
+    offset: float | None = Field(default=None, description="Volts"),
+    coupling: Literal["DC", "AC", "GND"] | None = None,
+    bandwidth_limit: Literal["FULL", "20M", "200M"] | None = None,
+    probe: float | None = Field(default=None, description="Probe attenuation ratio, e.g. 10 for a 10x probe"),
+    impedance: Literal["1M", "50"] | None = Field(
+        default=None, description="Input impedance. 50 ohm needs confirm_50_ohm_source"),
+    invert: bool | None = None,
+    unit: Literal["V", "A", "W", "U"] | None = None,
+    label: str | None = Field(default=None, description="Label text (printable ASCII)"),
+    label_visible: bool | None = None,
+    skew: float | None = Field(default=None, description="Seconds"),
+    confirm_50_ohm_source: bool = Field(
+        default=False, description="Only true once the user confirmed the source is safe for 50 ohm (about 5 Vrms max)"),
+) -> dict[str, Any]:
+    """Change settings of one channel (only the arguments you give) and return
+    the channel read back. Selecting 50 ohm is refused unless the user has
+    confirmed the source and you pass confirm_50_ohm_source=true."""
+    def act(s: Scope):
+        st = s.set_channel(channel, enabled=enabled, scale=scale, offset=offset, coupling=coupling,
+                           bandwidth_limit=bandwidth_limit, probe=probe, impedance=impedance,
+                           invert=invert, unit=unit, label=label, label_visible=label_visible,
+                           skew=skew, allow_50_ohm=confirm_50_ohm_source)
+        return st.to_dict()
+    return await _run(act)
+
+
+@mcp.tool(annotations=SAFE_CHANGE)
+async def sds_set_timebase(
+    scale: float | None = Field(default=None, description="Seconds per division"),
+    delay: float | None = Field(default=None, description="Trigger delay in seconds"),
+    reference_position: float | None = Field(default=None, description="Percent, 0-100 (50 = centre)"),
+    zoom_enabled: bool | None = None,
+    zoom_scale: float | None = Field(default=None, description="Zoom window seconds per division"),
+    zoom_delay: float | None = Field(default=None, description="Zoom window delay in seconds"),
+) -> dict[str, Any]:
+    """Change the timebase and zoom window (only the arguments you give);
+    returns the timebase read back."""
+    return await _run(lambda s: s.set_timebase(scale=scale, delay=delay, reference_position=reference_position,
+                                               zoom_enabled=zoom_enabled, zoom_scale=zoom_scale,
+                                               zoom_delay=zoom_delay).to_dict())
+
+
+@mcp.tool(annotations=SAFE_CHANGE)
+async def sds_set_acquisition(
+    type: Literal["NORMal", "PEAK", "AVERage", "ERES"] | None = None,
+    memory_depth: str | None = Field(default=None, description="For example 1M or 20M"),
+    interpolation: bool | None = None,
+    sequence: bool | None = None,
+    sequence_count: int | None = Field(default=None, ge=1),
+) -> dict[str, Any]:
+    """Change acquisition type, memory depth, interpolation or sequence mode;
+    returns the acquisition state read back. The scope may refuse a memory depth
+    change in some run states: check the readback."""
+    return await _run(lambda s: s.set_acquisition(type=type, memory_depth=memory_depth,
+                                                  interpolation=interpolation, sequence=sequence,
+                                                  sequence_count=sequence_count).to_dict())
+
+
+@mcp.tool(annotations=SAFE_CHANGE)
+async def sds_set_trigger(
+    mode: Literal["AUTO", "NORMal", "SINGle", "FTRIG"] | None = None,
+    source: Literal["C1", "C2", "C3", "C4"] | None = None,
+    level: float | None = Field(default=None, description="Volts"),
+    slope: Literal["RISing", "FALLing", "ALTernate"] | None = None,
+    coupling: Literal["DC", "AC", "LFReject", "HFReject"] | None = None,
+    holdoff: float | None = Field(default=None, ge=0, description="Seconds"),
+) -> dict[str, Any]:
+    """Edge-trigger setup (selects the edge trigger type if another is active).
+    Returns the trigger state read back."""
+    return await _run(lambda s: s.set_trigger(mode=mode, source=source, level=level, slope=slope,
+                                              coupling=coupling, holdoff=holdoff).to_dict())
+
+
+# --------------------------------------------------------------- measurements
+@mcp.tool(annotations=SAFE_CHANGE)
+async def sds_measure(
+    source: Literal["C1", "C2", "C3", "C4"] = "C1",
+    items: list[str] = Field(default_factory=lambda: ["PKPK", "MEAN", "FREQ"],
+                             description="Measurement items, e.g. PKPK MAX MIN MEAN RMS FREQ PER DUTY RISE FALL"),
+    enable: bool = Field(default=False, description="Switch measurement on for the read if it is off (and off again)"),
+    leave_on: bool = Field(default=False, description="Leave the items switched on (on the screen) afterwards"),
+) -> dict[str, Any]:
+    """Read scope measurements (simple measurement mode) of a channel, which must
+    be on. Refuses if measurement is switched off unless enable=true (a value
+    query for an off measurement can hang the scope). The items are switched on
+    for the reads and off again unless leave_on (items cannot be queried: one the
+    user already had on the screen is switched off too); the simple-measurement
+    source is switched to `source` for the reads and put back.
+    A value the scope cannot compute is null; `raw` has the scope's text.
+    Valid items: PKPK MAX MIN AMPL TOP BASE MEAN CMEAN STDEV VSTD RMS CRMS MEDIAN
+    OVSN FPRE OVSP RPRE PER FREQ TMAX TMIN PWID NWID DUTY NDUTY WID NBWID DELAY
+    TIMEL RISE FALL RISE20T80 FALL80T20 CCJ PAREA NAREA AREA ABSAREA CYCLES
+    REDGES FEDGES EDGES PPULSES NPULSES PACAREA NACAREA ACAREA ABSACAREA."""
+    return await _run(lambda s: s.measure(source, items, enable=enable, leave_on=leave_on))
+
+
+@mcp.tool(annotations=SAFE_CHANGE)
+async def sds_dvm(
+    enable: bool | None = None,
+    source: Literal["C1", "C2", "C3", "C4"] | None = None,
+    mode: Literal["DCavg", "DCRMs", "ACRMs", "PKPK", "AMPLitude"] | None = None,
+) -> dict[str, Any]:
+    """Digital voltmeter: with no arguments, read it; otherwise change it. The
+    value is only read while it is enabled (3-digit reading)."""
+    return await _run(lambda s: s.set_dvm(enabled=enable, source=source, mode=mode)
+                      if any(v is not None for v in (enable, source, mode)) else s.dvm())
+
+
+@mcp.tool(annotations=SAFE_CHANGE)
+async def sds_counter(
+    enable: bool | None = None,
+    source: Literal["C1", "C2", "C3", "C4"] | None = None,
+    mode: str | None = Field(default=None, description="Counter mode keyword, e.g. FREQuency"),
+) -> dict[str, Any]:
+    """Hardware frequency counter: with no arguments, read it; otherwise change
+    it. The value is only read while it is enabled."""
+    return await _run(lambda s: s.set_counter(enabled=enable, source=source, mode=mode)
+                      if any(v is not None for v in (enable, source, mode)) else s.counter())
+
+
+# ------------------------------------------------------------------ captures
+@mcp.tool(annotations=FILE_WRITE)
+async def sds_screenshot(
+    path: str | None = Field(default=None, description="Also save the PNG here, inside the data directory "
+                                                      "(a relative path is taken inside it; existing files are never replaced)"),
+    return_image: bool = True,
+) -> list[Image | str]:
+    """Capture the screen. Returns the PNG as image content (unless
+    return_image is false) and, if `path` is given, also saves it there (a new
+    file inside the data directory). Takes about two seconds."""
+    def act(s: Scope):
+        if path is not None:
+            resolve_output(path, "screenshot", "png")  # refuse a bad path before capturing
+        png = s.screenshot()
+        info: dict[str, Any] = {"bytes": len(png)}
+        if path is not None:
+            info["saved_to"] = str(save_png(png, path))
+        return png, info
+    png, info = await _run(act)
+    out: list[Image | str] = []
+    if return_image:
+        out.append(Image(data=png, format="png"))
+    out.append(json.dumps(info))
+    return out
+
+
+@mcp.tool(annotations=FILE_WRITE)
+async def sds_waveform(
+    source: Literal["C1", "C2", "C3", "C4"] = "C1",
+    width: Literal["BYTE", "WORD"] = Field(
+        default="BYTE", description="BYTE = 8-bit samples (fast); WORD = 16-bit words carrying the full 12-bit resolution"),
+    start: int = Field(default=0, ge=0, description="First point index"),
+    points: int | None = Field(default=None, ge=1, description="Number of points (default: the whole record)"),
+    path: str | None = Field(default=None, description="Data file inside the data directory (a relative path is taken "
+                                                      "inside it; existing files are never replaced); default is a new timestamped file. "
+                                                      "The metadata goes to <file>.json"),
+    format: Literal["csv", "npy"] = "csv",
+    preview_points: int = Field(default=0, ge=0, le=500, description="Also return up to this many [time, volts] pairs"),
+    stop_first: bool = Field(default=False, description="Stop the acquisition first (it is left stopped)"),
+) -> dict[str, Any]:
+    """Read a channel's waveform memory. The samples are saved to a file
+    (CSV of time and volts, or NPY of raw codes, each with a JSON metadata file)
+    and never returned inline: the result has the file paths, sample count and
+    rate, time and voltage scaling, min/max/mean/rms/peak-to-peak and an
+    optional small decimated preview. Records can be millions of points; CSV is
+    limited to 5 million points (use npy). The channel must be on. New files only:
+    nothing is overwritten."""
+    def act(s: Scope):
+        resolve_output(path, f"waveform-{source}", format)  # refuse a bad path before reading
+        limit = CSV_MAX_POINTS if format == "csv" else None
+        wf = s.fetch_waveform(source, width=width, start=start, points=points, stop_first=stop_first,
+                              max_points=limit)
+        files = save_waveform(wf, path, format)
+        meta = wf.metadata()
+        out = {
+            "source": wf.source, "width": wf.width, "points": wf.count, "start_index": wf.start,
+            "sample_rate_hz": wf.sample_rate, "dt_s": wf.dt, "t0_s": wf.t0,
+            "stats_volts": meta["stats"], "files": files, "warnings": wf.warnings,
+        }
+        if preview_points:
+            out["preview"] = {"columns": ["time_s", "volts"], "rows": wf.preview(preview_points)}
+        return out
+    return await _run(act)
+
+
+# --------------------------------------------------------------------- raw
+@mcp.tool(annotations=ACTION)
+async def sds_raw_query(
+    command: str = Field(description="One SCPI query ending in '?', e.g. :TIM:SCAL?"),
+    timeout_s: float = Field(default=5.0, ge=1, le=30),
+) -> dict[str, Any]:
+    """Send one SCPI query from a short allow-list of state and setting queries
+    (the ones seen answered while their feature was off). Computed values,
+    results, cursors, binary replies and everything else are refused: this
+    firmware can hang on queries it does not expect, which is why this tool is
+    not marked read-only. Unknown queries that pass cost the whole timeout
+    (the error queue then says -113). The reply is cut at 8000 characters."""
+    def act(s: Scope):
+        text = s.raw_query(command, timeout=timeout_s)
+        cut = len(text) > RAW_REPLY_LIMIT
+        return {"command": command, "reply": text[:RAW_REPLY_LIMIT], "truncated": cut}
+    return await _run(act)
+
+
+@mcp.tool(annotations=DESTRUCTIVE)
+async def sds_raw_write(command: str = Field(description="One SCPI command, not a query, e.g. :TIM:SCAL 1e-6")) -> dict[str, Any]:
+    """Send one SCPI command that is not a query. Only measurement-configuration
+    subsystems are allowed (acquire, channel, timebase, trigger, display, DVM,
+    counter, measure, function, decode, digital, search, history, mask test,
+    waveform pointers, buzzer); autoset, 50 ohm, reset, recall, save, system,
+    network, firmware and the legacy command dialect are refused. The error queue
+    is checked afterwards and any entry is reported as an error. Prefer the
+    specific tools."""
+    def act(s: Scope):
+        s.raw_write(command)
+        return {"command": command, "ok": True}
+    return await _run(act)
+
+
+@mcp.tool(annotations=DESTRUCTIVE)
+async def sds_reset(confirm: bool = False) -> dict[str, Any]:
+    """Factory reset (`*RST`): discards the user's whole setup. Ask first and
+    pass confirm=true. Returns the snapshot afterwards."""
+    def act(s: Scope):
+        s.reset(confirm=confirm)
+        return s.snapshot()
+    return await _run(act)
+
+
+@mcp.tool(annotations=DESTRUCTIVE)
+async def sds_recall_default(confirm: bool = False) -> dict[str, Any]:
+    """Recall the factory default setup (`:RECall:FDEFault`): discards the user's
+    setup. Ask first and pass confirm=true. Returns the snapshot afterwards."""
+    def act(s: Scope):
+        s.recall_factory_default(confirm=confirm)
+        return s.snapshot()
+    return await _run(act)
+
+
+def main() -> None:
+    mcp.run("stdio")
+
+
+if __name__ == "__main__":
+    main()
