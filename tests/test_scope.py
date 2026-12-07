@@ -389,3 +389,37 @@ def test_reset_and_recall_default_change_what_they_changed_on_the_unit(scope, fa
     assert fake.state["WAVeform:WIDTh"] == "WORD" and fake.state["WAVeform:STARt"] == 10 and fake.ese == 5
     assert fake.state["SYSTem:BUZZer"] is buzzer
     assert any(t == 30.0 for c, t in fake.log if c == "*OPC?")  # the long wait that covers the 8-9 s it takes
+
+
+# ---- R5-2: a coerced timebase value is an answer, an ignored write is retried
+def test_timebase_value_snapped_by_the_scope_is_reported_not_retried():
+    from fake_scope import FakeScope
+    from siglent_sds2354xhd.scope import Scope
+
+    fake = FakeScope()
+    orig = fake.respond
+
+    def respond(cmd):
+        if cmd.startswith(":TIM:SCAL 3"):
+            fake.state["TIMebase:SCALe"] = 2e-6  # snapped to the 1-2-5 grid
+            return None
+        return orig(cmd)
+
+    fake.respond = respond
+    s = Scope(fake, sleep=lambda x: None)
+    st = s.set_timebase(scale=3e-6)
+    assert st.scale == 2e-6 and st.coerced and "asked 3e-06" in st.notes[0]
+    assert sum(c.startswith(":TIM:SCAL 3") for c in fake.commands()) == 1  # no retry
+    assert st.to_dict()["coerced"] is True
+
+
+def test_timebase_write_that_is_ignored_is_still_retried():
+    from fake_scope import FakeScope
+    from siglent_sds2354xhd.scope import Scope
+
+    fake = FakeScope()
+    fake.ignore_timebase_writes = 1
+    s = Scope(fake, sleep=lambda x: None)
+    st = s.set_timebase(scale=2e-6)
+    assert st.scale == 2e-6 and not st.coerced
+    assert sum(c.startswith(":TIM:SCAL 2") for c in fake.commands()) == 2

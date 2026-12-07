@@ -68,6 +68,7 @@ def test_declared_size_is_authoritative_a_short_read_does_not_end_the_transfer()
         payload = b"S" * 62
         dev = FakeUsbDevice(lambda c: payload, packet=packet, one_packet_reads=True)
         t = UsbtmcTransport(device=dev, timeout=0.05)
+        t._mps = packet  # what the endpoint descriptor would say
         assert t.query_bytes("*IDN?") == payload
         assert t.last_transfer == (76, 74)  # the device pads to 4 bytes (measured)
         t.close()
@@ -484,3 +485,42 @@ def test_large_replies_over_64_byte_packets_with_and_without_zero_length_packets
         assert t.query_bytes("X?") == payload, (n, zlp)
         assert t.query_bytes("X?") == payload, (n, zlp, "second")  # a stray ZLP is skipped
         t.close()
+
+
+# ------------------------- R5-1: the tail of an abandoned transfer is skipped, whatever its length
+@pytest.mark.parametrize("tail_len", [1, 11, 12, 63, 64, 65, 576, 5000, 65536, 65548, 70000, 140000])
+def test_a_leftover_tail_of_any_length_costs_no_failed_session(tail_len):
+    """A killed waveform read leaves up to the rest of a 64 KiB transfer in the bulk-IN pipe. The
+    measured device model (64-byte one-packet reads, ZLP) must get through it in ONE session."""
+    fake = FakeScope()
+    dev = FakeUsbDevice(fake.respond)
+    tail = bytes((i * 31 + 7) % 251 + 3 for i in range(tail_len))  # waveform-like, never 0x02 0x00
+    dev.queue.append({"data": bytearray(tail), "zlp_pending": False})
+    t = UsbtmcTransport(device=dev, lock_timeout=0.5, timeout=0.05)
+    s = Scope(t, liveness_timeout=0.05, health_timeout=0.05, sleep=lambda x: None)
+    s.quiet_timeout = 0.01
+    try:
+        s.sync()
+        assert s.verify_identity().model == "SDS2354X HD"
+        assert s.query("*IDN?")
+    finally:
+        t.close()
+
+
+def test_a_tail_longer_than_any_transfer_still_fails_cleanly_and_the_next_session_recovers():
+    fake = FakeScope()
+    dev = FakeUsbDevice(fake.respond)
+    dev.queue.append({"data": bytearray(bytes(range(3, 250)) * 3000), "zlp_pending": False})  # ~740 kB
+    fails = 0
+    for _ in range(6):
+        t = UsbtmcTransport(device=dev, lock_timeout=0.5, timeout=0.05)
+        s = Scope(t, liveness_timeout=0.05, health_timeout=0.05, sleep=lambda x: None)
+        s.quiet_timeout = 0.01
+        try:
+            s.sync()
+            break
+        except Exception:
+            fails += 1
+        finally:
+            t.close()
+    assert fails <= 3

@@ -46,7 +46,7 @@ disagree, the probe wins.
   mechanism runs after every missed reply. `SDS2354XHD_SYNC=ese|idn|auto` (default
   auto) selects the method; `sds_identify` and `sds_health_check` report the
   method used, the original `*ESE` read and any notes (`sync`).
-  - **"ese"**: discard what is queued (until nothing comes for 0.2 s), read
+  - **"ese"**: discard what is queued (until nothing comes for 0.05 s), read
     `*ESE?` (the original; signed or padded NR1 such as `+0` or ` 32 ` is
     parsed), write `*ESE` with a token, read `*ESE?` discarding every reply until
     the token returns (strays are queued ahead of it, and nothing else the scope
@@ -64,11 +64,11 @@ disagree, the probe wins.
     silence puts the original back, disables the method for the rest of the
     process (reason in `sync_info["notes"]`) and falls back to "idn"; this is also
     how a missed reply later in the session is handled. Only silence for the
-    whole patient `*IDN?` check (2 s, then 20 s on the same sentinel) latches
+    whole patient `*IDN?` check (2 s, then up to 20 s more in re-sent tries of at most 5 s: a reply whose request timed out is lost) latches
     `InstrumentUnresponsive`. `SDS2354XHD_SYNC=ese` forbids the fallback and
     raises `ScopeError` instead; `idn` never touches `*ESE`.
   - Cost per session start, counted on the fake (each is one round trip, about
-    1.5-3 ms on the real unit, plus the 0.2 s quiet window both share): "ese" 6
+    1.5-3 ms on the real unit, plus the 0.05 s quiet window both share): "ese" 6
     (`*ESE?`, `*ESE n`, `*ESE?`, `*ESE orig`, `:SYST:ERR?`, `*IDN?`), "idn" 3
     (`*IDN?`, `:SYST:ERR?`, `*IDN?`). After a missed reply: "ese" 3 commands
     (`*ESE n`, `*ESE?`, `*ESE orig`), "idn" 1.
@@ -292,3 +292,16 @@ The reply-loss handling beyond the one measured case, the busy-scope paths (the 
 them; the unit was never busy long enough), the latch, the file confinement, and the
 `INITIATE_ABORT_BULK_IN` recovery as a means of recovery (it is sent after each timeout and
 did no harm).
+
+## Leftover transfer tails and coerced timebase values (review round 5)
+
+- **Abandoned-transfer tail.** A read killed mid-transfer leaves the rest of that transfer (up to 64 KiB)
+  in the bulk-IN pipe. The reader now skips such a tail in one session, bounded by bytes
+  (4 x `max_transfer`) rather than packets, accepting a header only if it carries the tag being
+  waited for once it is past the first 16 bytes (so sample bytes cannot pass for a header). Offline
+  tests use the measured device model (64-byte one-packet reads, ZLP) for tails of 1 byte to 140 kB.
+  Not exercised on hardware (needs a deliberately abandoned transfer).
+- **Timebase read-back.** A write is retried only while the read-back still equals the value from
+  before the write (silently ignored). A different value is the scope snapping or clipping the request:
+  it is reported with `coerced: true` and a note, not retried. Whether the real unit snaps off-grid
+  scale or delay values is TODO-VERIFY (not measured yet).

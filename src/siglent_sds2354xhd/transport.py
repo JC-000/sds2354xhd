@@ -204,7 +204,7 @@ class UsbtmcTransport(Transport):
         self.last_transfer: tuple[int, int] | None = None
         self._ifnum = 0
         self._ep_out, self._ep_in = 0x01, 0x81
-        self._mps = 512
+        self._mps = 64  # measured: 64-byte bulk-IN packets (a descriptor that says more is used when opening)
         self._lock = _FileLock(lock_timeout)
         self._lock.acquire()
         try:
@@ -327,6 +327,7 @@ class UsbtmcTransport(Transport):
         stalled transfer."""
         mps = self._mps
         stale = 0
+        junk = 0
         while True:
             buf = bytearray()
             empties = 0
@@ -343,10 +344,12 @@ class UsbtmcTransport(Transport):
                 if off is not None:
                     del buf[:off]  # bytes before a valid header (alignment padding or the tail of a
                     break          # transfer that was abandoned earlier) are dropped
-                stale += 1
-                if stale > 8:
+                # No header yet: this is the tail of a transfer abandoned earlier (a killed read).
+                # Keep skipping it, bounded by bytes (not packets): a tail can be a whole 64 KiB transfer.
+                junk += len(buf) - (_HEADER - 1 if len(buf) >= _HEADER else 0)
+                if junk > 4 * self.max_transfer:
                     raise TransportError("no valid USBTMC header in the bulk-IN data (out of step)")
-                buf = bytearray(buf[-(_HEADER - 1):]) if len(buf) > 2 * _HEADER else bytearray()
+                buf = bytearray(buf[-(_HEADER - 1):]) if len(buf) >= _HEADER else buf
             while len(buf) < _HEADER:  # a header found near the end of the chunk
                 buf += self._bulk(mps, t)
             msg_id, btag, inv, size, attr = struct.unpack("<BBBxIBxxx", bytes(buf[:_HEADER]))
@@ -371,16 +374,19 @@ class UsbtmcTransport(Transport):
                 raise TransportError(f"USBTMC replies out of step (tag {btag}, wanted {tag})")
 
     def _find_header(self, buf: bytearray) -> int | None:
-        """Offset (0..15) of a plausible DEV_DEP_MSG_IN header in `buf`, preferring one that
-        carries the tag being waited for; None if there is none."""
+        """Offset of a plausible DEV_DEP_MSG_IN header in `buf`, preferring one that carries the tag
+        being waited for; None if there is none. Near the start (offsets below 16: alignment padding,
+        a late answer to an older request) any plausible tag is accepted; deeper in the buffer (the
+        tail of an abandoned transfer being skipped) only the tag being waited for, so that sample
+        bytes cannot pass for a header."""
         best = None
-        for off in range(0, max(0, min(len(buf) - _HEADER + 1, 16))):
+        for off in range(0, max(0, len(buf) - _HEADER + 1)):
             msg_id, btag, inv, size = buf[off], buf[off + 1], buf[off + 2], struct.unpack_from("<I", buf, off + 4)[0]
             if msg_id == _REQUEST_DEV_DEP_MSG_IN and inv == 0xFF ^ btag and 1 <= btag and size <= self.max_transfer + 16 \
                     and buf[off + 3] == 0:
                 if btag == self._last_in_tag:
                     return off
-                if best is None:
+                if best is None and off < 16:
                     best = off
         return best
 

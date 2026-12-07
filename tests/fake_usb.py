@@ -25,8 +25,8 @@ import usb.core
 
 
 class FakeUsbDevice:
-    def __init__(self, responder, *, max_read: int | None = None, packet: int = 512,
-                 zlp: bool = False, pad: bool = True, one_packet_reads: bool = False, lose_next: bool = False):
+    def __init__(self, responder, *, max_read: int | None = None, packet: int = 64,
+                 zlp: bool = True, pad: bool = True, one_packet_reads: bool = True, lose_next: bool = False):
         self.responder = responder
         self.max_read = max_read  # cap bytes returned per read (a slow link)
         self.packet = packet

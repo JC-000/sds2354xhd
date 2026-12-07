@@ -39,6 +39,7 @@ from .errors import (BlockError, CommandRejected, InstrumentUnresponsive, NoRepl
 from .safety import check_raw
 from .scpi import (ScpiError, canon_reply, choose, fmt_num, onoff, parse_bool, parse_error,
                    parse_float, parse_float_or_none, parse_int, quote, unquote)
+
 from .transport import Transport, open_transport
 from .wavedesc import decode_preamble
 from .waveform import Waveform, decode_samples
@@ -145,9 +146,14 @@ class TimebaseState:
     reference_position: float
     zoom_enabled: bool
     zoom_scale: float
+    coerced: bool = False  # a value was snapped or clipped by the scope (see notes)
+    notes: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict:
-        return asdict(self)
+        d = asdict(self)
+        if not d["coerced"]:
+            del d["coerced"], d["notes"]
+        return d
 
 
 @dataclass
@@ -775,15 +781,15 @@ class Scope:
         times, and a ScopeError says so if the scope still reports another value.
         `zoom_delay` uses `:TIM:WIND:DEL` (accepted; its effect was not checked)."""
         cmds: list[str] = []
-        checks: list[tuple[str, str, float]] = []  # (command, query, wanted)
+        checks: list[tuple[str, str, float, float]] = []  # (command, query, wanted, value before)
         if scale is not None:
             if not scale > 0:
                 raise ValueError("timebase scale must be positive")
             cmds.append(f":TIM:SCAL {fmt_num(scale)}")
-            checks.append((cmds[-1], ":TIM:SCAL?", scale))
+            checks.append((cmds[-1], ":TIM:SCAL?", scale, self._f(":TIM:SCAL?")))
         if delay is not None:
             cmds.append(f":TIM:DEL {fmt_num(delay)}")
-            checks.append((cmds[-1], ":TIM:DEL?", delay))
+            checks.append((cmds[-1], ":TIM:DEL?", delay, self._f(":TIM:DEL?")))
         if reference_position is not None:
             if not 0 <= reference_position <= 100:
                 raise ValueError("reference position is a percentage, 0-100")
@@ -798,21 +804,34 @@ class Scope:
             cmds.append(f":TIM:WIND {onoff(zoom_enabled)}")
         for c in cmds:
             self.write(c)
+        notes: list[str] = []
         if checks:
             self.query("*OPC?")
-            for cmd, query, wanted in checks:
+
+            def same(a: float, b: float) -> bool:
+                return abs(a - b) <= 1e-6 * max(abs(b), 1e-12) + 1e-15
+
+            for cmd, query, wanted, before in checks:
                 for attempt in range(3):
                     got = self._f(query)
-                    if abs(got - wanted) <= 1e-6 * max(abs(wanted), 1e-12) + 1e-15:
+                    if same(got, wanted):
                         break
-                    if attempt < 2:
+                    if not same(got, before):
+                        # the scope changed it to another value: it snapped or clipped the request. That is
+                        # an answer, not a failed write: report it, do not retry
+                        notes.append(f"{query[:-1]}: asked {wanted:g}, the scope uses {got:g}")
+                        break
+                    if attempt < 2:  # still the old value: the write was silently ignored (settling)
                         self.sleep(0.3)
                         self.write(cmd)
                         self.query("*OPC?")
                 else:
                     raise ScopeError(f"{cmd!r} was accepted but the scope still reports {query[:-1]} = {got:g} "
-                                     f"after three tries; it may be settling (autoset, a mode change): try again")
-        return self.timebase()
+                                     f"(unchanged) after three tries; it may be settling (autoset, a mode change): try again")
+        st = self.timebase()
+        if notes:
+            st.coerced, st.notes = True, notes
+        return st
 
     # ----------------------------------------------------------- acquisition
     def acquisition(self) -> AcquisitionState:
