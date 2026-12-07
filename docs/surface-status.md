@@ -329,9 +329,9 @@ hung the instrument, never sent.
 | decode.manchester | bitorder | unverified |  |
 | decode.bus | format | unverified |  |
 | decode.bus | protocol | unverified |  |
-| search.edge | source | unverified |  |
-| search.edge | slope | unverified |  |
-| search.edge | level | unverified |  |
+| search.edge | source | verified | verified with a same-value write only (C1); written with search off |
+| search.edge | slope | verified |  |
+| search.edge | level | verified | verified with a same-value write only (0 V); written with search off |
 | search.slope | source | unverified |  |
 | search.slope | slope | unverified |  |
 | search.slope | hlevel | unverified |  |
@@ -427,15 +427,15 @@ hung the instrument, never sent.
 | mtest | function_cof | unverified | ON rejected with -200 (Execution error) in the default state (mask test off): nothing changed; not verified |
 | mtest | function_fth | unverified |  |
 | mtest | function_sof | unverified |  |
-| mtest | idisplay | unverified |  |
+| mtest | idisplay | unverified | accepted, read back unchanged (ignored while mask test is off): not verified |
 | mtest | operate | unverified |  |
 | mtest | reset | unverified |  |
-| mtest | source | unverified |  |
-| mtest | type | unverified |  |
-| counter | level | unverified |  |
-| counter | mode | unverified |  |
-| counter | source | unverified |  |
-| counter | statistics | unverified |  |
+| mtest | source | verified | verified with a same-value write only (C1) |
+| mtest | type | verified |  |
+| counter | level | verified | verified with a same-value write only (0 V) |
+| counter | mode | verified |  |
+| counter | source | verified | verified with a same-value write only (C1) |
+| counter | statistics | verified |  |
 | counter | statistics_reset | unverified |  |
 | counter | totalizer_gate | unverified |  |
 | counter | totalizer_gate_level | unverified |  |
@@ -443,18 +443,18 @@ hung the instrument, never sent.
 | counter | totalizer_gate_type | unverified |  |
 | counter | totalizer_reset | unverified |  |
 | counter | totalizer_slope | unverified |  |
-| dvm | alarm | unverified |  |
-| dvm | arange | unverified |  |
-| dvm | hold | unverified |  |
-| dvm | mode | unverified |  |
-| dvm | source | unverified |  |
+| dvm | alarm | unverified | accepted, read back unchanged (ignored while the DVM is off): not verified |
+| dvm | arange | unverified | accepted, read back unchanged (ignored while the DVM is off): not verified |
+| dvm | hold | unverified | accepted, read back unchanged (ignored while the DVM is off): not verified |
+| dvm | mode | verified |  |
+| dvm | source | verified | verified with a same-value write only (C1) |
 | digital | active | unverified |  |
 | digital | height | unverified |  |
 | digital | position | unverified |  |
 | digital | skew | unverified |  |
 | system | buzzer | verified |  |
 | system | ssaver | verified |  |
-| history | interval | unverified |  |
+| history | interval | verified | verified with a same-value write only (1e-06) |
 | history | play | unverified |  |
 | acquire | amode | verified |  |
 | acquire | interpolation | unverified |  |
@@ -466,7 +466,7 @@ hung the instrument, never sent.
 | acquire | sequence_count | unverified |  |
 | acquire | srate | unverified |  |
 | acquire | type | unverified |  |
-| search | mode | unverified |  |
+| search | mode | unverified | NOT verified: `:SEARch:MODE SLOPe` was accepted but read back EDGE while search was off (ignored) |
 | search | copy | unverified |  |
 
 | Command | Status | Note |

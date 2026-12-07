@@ -379,3 +379,13 @@ Self-calibration is implemented behind `confirm=true` and has never been run.
   `:MEASure:GATE ON` was **accepted without error but read back OFF** (ignored in the default state); `:MTESt:FUNCtion:BUZZer ON`
   likewise. `:MTESt:FUNCtion:COF ON` was **rejected with `-200,"Execution error"`** (no hang, nothing changed): mask-test function
   options appear to need mask test on or a mask. The run stopped there by design; the rest of stage 3 was not run.
+
+### Stage 3 outcome (measured on hardware)
+
+Accepted, read back, health ok, restored: mask-test SOURce (same value) and TYPE (ALL_OUT); search EDGE source, slope (FALLing) and level
+(same value); history INTerval (same value); counter LEVel, MODE (PERiod), SOURce and STATistics (on); DVM MODE (DCRMs) and SOURce (same).
+**Accepted without error but ignored (read back unchanged) while their feature is off:** `:MTESt:IDISplay ON`, `:SEARch:MODE SLOPe`
+(search off), `:DVM:ALARm ON`, `:DVM:ARANge ON`, `:DVM:HOLD ON` (DVM off), `:MEASure:GATE ON`, `:MTESt:FUNCtion:BUZZer ON`;
+`:MTESt:FUNCtion:COF ON` was rejected with `-200` (mask test off). These are candidates for a later "feature on" stage, not failures.
+The mode-gated search groups (slope, pulse, interval, runt) could not be reached because the search mode cannot be changed while
+search is off. Search, mask test, history and DVM were all left off, as found.

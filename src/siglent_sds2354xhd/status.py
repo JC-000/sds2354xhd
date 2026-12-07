@@ -28,6 +28,11 @@ VERIFIED: dict[str, set[str]] = {
     "system": {"buzzer", "ssaver"},
     # live stage 3, steps that completed before the first miss
     "measure": {"astrategy", "rdisplay", "threshold_source", "threshold_type"},
+    "mtest": {"source", "type"},
+    "search.edge": {"source", "slope", "level"},
+    "history": {"interval"},
+    "counter": {"level", "mode", "source", "statistics"},
+    "dvm": {"mode", "source"},
 }
 
 # (group, key) -> what happened
@@ -80,6 +85,18 @@ CMDS: dict[str, tuple[str, str]] = {
 }
 
 NOTES: dict[tuple[str, str], str] = {
+    ("mtest", "source"): "verified with a same-value write only (C1)",
+    ("search.edge", "source"): "verified with a same-value write only (C1); written with search off",
+    ("search.edge", "level"): "verified with a same-value write only (0 V); written with search off",
+    ("search", "mode"): "NOT verified: `:SEARch:MODE SLOPe` was accepted but read back EDGE while search was off (ignored)",
+    ("mtest", "idisplay"): "accepted, read back unchanged (ignored while mask test is off): not verified",
+    ("history", "interval"): "verified with a same-value write only (1e-06)",
+    ("counter", "level"): "verified with a same-value write only (0 V)",
+    ("counter", "source"): "verified with a same-value write only (C1)",
+    ("dvm", "source"): "verified with a same-value write only (C1)",
+    ("dvm", "alarm"): "accepted, read back unchanged (ignored while the DVM is off): not verified",
+    ("dvm", "arange"): "accepted, read back unchanged (ignored while the DVM is off): not verified",
+    ("dvm", "hold"): "accepted, read back unchanged (ignored while the DVM is off): not verified",
     ("display", "graticule"): "verified with a same-value write only (40)",
     ("display", "intensity"): "verified with a same-value write only (50)",
     ("display", "persistence"): "verified with a same-value write only (OFF)",
