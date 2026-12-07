@@ -1,0 +1,17 @@
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+dist/
+build/
+*.egg-info/
+CLAUDE.local.md
+# captured instrument data and probe logs
+captures/
+data/
+*.csv
+*.npy
+*.log
+sds2354xhd.lock

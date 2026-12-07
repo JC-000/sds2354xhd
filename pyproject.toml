@@ -1,0 +1,51 @@
+[project]
+name = "sds2354xhd"
+version = "0.1.0"
+description = "USB driver, CLI and MCP server for the Siglent SDS2354X HD oscilloscope"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "JC-000" }]
+requires-python = ">=3.11"
+keywords = ["oscilloscope", "siglent", "sds2354x-hd", "usbtmc", "scpi", "test-equipment", "mcp"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Topic :: Scientific/Engineering :: Electronic Design Automation (EDA)",
+    "Topic :: System :: Hardware",
+]
+
+dependencies = ["pyusb>=1.2", "libusb-package>=1.0.26"]
+
+[project.optional-dependencies]
+mcp = ["mcp>=2.3,<3"]
+
+[project.urls]
+Homepage = "https://github.com/JC-000/SDS2354XHD"
+Issues = "https://github.com/JC-000/SDS2354XHD/issues"
+Documentation = "https://github.com/JC-000/SDS2354XHD/tree/main/docs"
+
+[project.scripts]
+sds2354xhd = "siglent_sds2354xhd.cli:main"
+sds2354xhd-mcp = "siglent_sds2354xhd.mcp_server:main"
+
+[dependency-groups]
+dev = ["pytest>=8", "mcp>=2.3,<3"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/siglent_sds2354xhd"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["tests"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"

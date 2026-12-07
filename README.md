@@ -1,0 +1,95 @@
+# sds2354xhd
+
+Python driver, command-line tool and MCP server for the Siglent SDS2354X HD
+oscilloscope (4 channels, 350 MHz, 12-bit), over USB. Pure USBTMC through
+libusb (pyusb + `libusb-package`): no VISA install, aimed at macOS, where there
+is no kernel USBTMC driver (and Linux).
+
+Status: alpha, and **this package has not been run against the instrument**. The
+framing, the reply shapes, a real WAVEDESC descriptor and the waveform formats
+(BYTE and WORD) come from hardware sessions made with separate clients; the
+package itself has only run offline, against a fake scope and a fake USB device.
+The setters follow the programming guide. See
+[docs/protocol-notes.md](docs/protocol-notes.md), "Not yet verified on
+hardware".
+
+**Read this before using it on a real scope:** this firmware can hang its whole
+SCPI processor on a value query for a feature that is switched off (cursor
+queries while cursors were off did; the display froze, the front panel died, and only a forced power-off recovered
+it). The
+driver therefore never asks for a computed value without checking the feature
+is on, raw queries are allow-listed, and a scope that stops answering is
+reported once and then left alone (a busy scope is given time first). See [docs/safety.md](docs/safety.md).
+
+## Install
+
+```
+uv sync                  # driver, CLI, MCP SDK and tests
+uv sync --extra mcp      # the MCP server for a non-development install
+```
+
+Linux needs a udev rule that lets your user open `0xf4ec:0x100c`.
+
+## CLI
+
+```
+uv run sds2354xhd devices
+uv run sds2354xhd idn
+uv run sds2354xhd status
+uv run sds2354xhd screenshot -o screen.png
+uv run sds2354xhd waveform C1 --points 20000 -o c1.csv
+uv run sds2354xhd raw ":TIM:SCAL?"
+```
+
+Output files go inside the data directory (`SDS2354XHD_DATA_DIR`, default a
+`sds2354xhd` directory under the system temp directory); other paths are refused.
+
+## MCP server
+
+`sds2354xhd-mcp` speaks MCP over stdio and opens the scope per tool call. Tools
+are named `sds_*`; see [docs/mcp-tools.md](docs/mcp-tools.md) and
+[docs/safety.md](docs/safety.md). Waveforms are saved to files and returned as
+summary statistics, never as raw samples.
+
+## Library
+
+```python
+from siglent_sds2354xhd.scope import connect
+
+with connect() as scope:
+    print(scope.identify())
+    wf = scope.fetch_waveform("C1", width="BYTE")
+    print(wf.stats(), wf.sample_rate)
+```
+
+## Environment
+
+| Variable | Meaning |
+|---|---|
+| `SDS2354XHD_SERIAL` | USB serial to open (needed only when several scopes are attached; several matches are refused) |
+| `SDS2354XHD_LOCK` | cross-process lock file (default `/tmp/sds2354xhd.lock`) |
+| `SDS2354XHD_DATA_DIR` | the only place captured data is written |
+
+## Design notes
+
+- `transport.py`: abstract `Transport` plus a hand-written, tag-checked USBTMC
+  transport with chunked multi-transfer reads (packet-aware, so a reply that
+  ends exactly on a packet boundary needs no zero-length packet), per-call
+  timeouts, a distinct `NoReply` for the firmware's silent unknown queries
+  (followed by a USBTMC abort and `clear_halt`) and an flock held while open. A
+  LAN transport only needs `write`, `read_message` and `close`.
+- `scope.py`: typed methods; replies like `1.00E-06`, `ONEMeg`, `0,"No error"`;
+  definite-length blocks parsed by their declared length; every setter drains
+  the error queue and raises what the scope reported; an unresponsive scope
+  raises `InstrumentUnresponsive` and the object then refuses to send anything.
+- **No numpy.** The conversions are linear and the statistics are computed on
+  the integer codes with C-level builtins and scaled analytically, so the
+  dependency list stays at pyusb and libusb-package. Waveform files are CSV or
+  `.npy` (written without numpy) plus a `<file>.json` sidecar.
+- Tests (`uv run pytest`) run offline against a fake scope and a fake USB
+  device. The fake's `:WAV:PRE?` reply is the descriptor captured from the real
+  instrument, and it models the hang.
+
+## Licence
+
+MIT, see [LICENSE](LICENSE).
