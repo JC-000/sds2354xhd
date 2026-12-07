@@ -49,9 +49,11 @@ KNOWN_HANG: dict[tuple[str, str], str] = {
 # confirm=True, deliberately never exercised on this unit (self-calibration). Ids not listed are unverified.
 CMDS: dict[str, tuple[str, str]] = {
     "trigger.type": ("verified", "all 22 types accepted and read back"),
-    "decode.enable": ("verified", ":DECode ON|OFF and :DECode:BUS1 ON|OFF: accepted, read back; NOTE it rewrote the decode thresholds (see decode.uart)"),
+    "decode.enable": ("verified", ":DECode ON|OFF and :DECode:BUS1 ON|OFF (BUS 1 ONLY): accepted, read back; NOTE it rewrote the decode thresholds (see decode.uart)"),
+    "decode.enable.other_bus": ("unverified", ":DECode:BUS2 ON|OFF: never sent"),
     "decode.list_view": ("unverified", ":DECode:LIST OFF|D1|D2"),
-    "math.enable": ("verified", ":FUNCtion1 ON|OFF: accepted, read back"),
+    "math.enable": ("verified", ":FUNCtion1 ON|OFF (F1 ONLY): accepted, read back"),
+    "math.enable.other_function": ("unverified", ":FUNCtion2-4 ON|OFF: never sent"),
     "mask_test.enable": ("verified", ":MTESt ON|OFF: accepted, read back"),
     "history.enable": ("unverified", ":HISTory ON|OFF"),
     "digital.enable": ("unverified", ":DIGital ON|OFF"),
@@ -75,6 +77,10 @@ CMDS: dict[str, tuple[str, str]] = {
     "wavegen.output": ("unverified", "C1:OUTP ON|OFF (any state, including OFF); needs confirm_output_load to switch on"),
     # value / result queries: never sent to this unit yet (the matrix did not send them). Refused like setters.
     "query.advanced_value": ("verified", ":MEASure:ADVanced:P<n>:VALue? answered a number in NR3 form (7.708E-04 on an open input) with measurement on, ADVanced mode, item on, source on"),
+    "query.advanced_value.other_items": ("unverified", "items other than P1, or all items: never queried"),
+    "query.advanced_value.with_source2": ("unverified", "an item with a second source: never queried"),
+    "query.advanced_statistics.other_types": ("unverified", "CURRent, MAXimum, MINimum, STDev, COUNt: never sent (only MEAN)"),
+    "query.search_count.other_modes": ("unverified", ":SEARch:COUNt? in a mode other than EDGE: never sent"),
     "query.advanced_statistics": ("verified", ":MEASure:ADVanced:P<n>:STATistics? MEAN answered a number with more digits (8.93229E-04); other types not sent"),
     "query.cursor_values": ("unverified", ":CURSor:X1?/X2?/XDELta?/Y1?/Y2?/YDELta? (tested last; IXDelta?/MITem? never)"),
     "query.mask_counts": ("unverified", ":MTESt:COUNt?"),
@@ -112,19 +118,36 @@ NOTES: dict[tuple[str, str], str] = {
 }
 
 
-def setter_status(gname: str, key: str) -> str:
+# Groups whose verification covers only some indices (decode bus 1, math F1): the same setting of bus 2 / F2-F4 was never sent.
+VERIFIED_INDEX: dict[str, set[int]] = {"decode.bus": {1}, "decode.uart": {1}, "function": {1}}
+
+
+def same_value_only(gname: str, key: str) -> bool:
+    return NOTES.get((gname, key), "").startswith("verified with a same-value write only")
+
+
+def setter_status(gname: str, key: str, n: int | None = None) -> str:
+    """known-hang | unverified | verified | verified_same_value (the setting was verified only by writing back the value it
+    already had: other values are accepted, but the read-back / `applied` flag of the result is the safety net)."""
     if (gname, key) in KNOWN_HANG:
         return "known-hang"
-    return "verified" if key in VERIFIED.get(gname, ()) else "unverified"
+    if key not in VERIFIED.get(gname, ()):
+        return "unverified"
+    if gname in VERIFIED_INDEX and n is not None and n not in VERIFIED_INDEX[gname]:
+        return "unverified"
+    return "verified_same_value" if same_value_only(gname, key) else "verified"
 
 
-def refusal(gname: str, key: str) -> str | None:
+def refusal(gname: str, key: str, n: int | None = None) -> str | None:
     """None if the setter may be sent, else why not."""
-    st = setter_status(gname, key)
-    if st == "verified":
+    st = setter_status(gname, key, n)
+    if st in ("verified", "verified_same_value"):
         return None
     if st == "known-hang":
         return f"{gname} {key}: {KNOWN_HANG[(gname, key)]}"
+    if key in VERIFIED.get(gname, ()) and gname in VERIFIED_INDEX:
+        return (f"{gname} {key}: verified on this unit for index {sorted(VERIFIED_INDEX[gname])} only; index {n} is "
+                "unverified on this firmware (never sent): refused until it has been verified live")
     return (f"{gname} {key}: unverified on this firmware (implemented from the programming guide, never sent "
             "to the instrument): refused until it has been verified live")
 
@@ -150,7 +173,9 @@ def table() -> str:
         for f in g.fields:
             if not f.writable:
                 continue
-            st = setter_status(name, f.key)
+            st = setter_status(name, f.key, (sorted(VERIFIED_INDEX[name])[0] if name in VERIFIED_INDEX else None))
+            if name in VERIFIED_INDEX and st.startswith("verified"):
+                st += f" (index {','.join(map(str, sorted(VERIFIED_INDEX[name])))} only)"
             rows.append(f"| {name} | {f.key} | {st} | {NOTES.get((name, f.key), '')} |")
     rows += ["", "| Command | Status | Note |", "|---|---|---|"]
     for cid, (st, note) in CMDS.items():
@@ -161,7 +186,9 @@ def table() -> str:
 DOC_HEADER = """# Setter status (generated)
 
 Generated from `src/siglent_sds2354xhd/status.py` (`python -m siglent_sds2354xhd.status > docs/surface-status.md`);
-a test keeps it in step. **verified**: sent live on this unit, read back, health check passed. **unverified**:
+a test keeps it in step. **verified**: sent live on this unit, read back, health check passed. **verified_same_value**: verified only by
+writing back the value the setting already had; other values are accepted, but the result's read-back / `applied` flag is the safety net and the
+first use of a new value carries a caution. `(index 1 only)`: decode bus 1 / math F1 only. **unverified**:
 implemented from the programming guide, refused by every tool and raw path until verified. **known-hang**:
 hung the instrument, never sent.
 

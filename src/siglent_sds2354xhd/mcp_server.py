@@ -502,12 +502,13 @@ async def sds_measure_advanced(
 
 @mcp.tool(annotations=ACTION)
 async def sds_measure_advanced_values(
-    items: list[int] | None = Field(default=None, description="Items 1-12 (default: every item that is on)"),
-    stats: list[str] | None = Field(default=None, description="Statistics to add: CURRent MEAN MAXimum MINimum STDev COUNt"),
+    items: list[int] = Field(default_factory=lambda: [1], description="Only item 1 is verified on this unit; other items are refused as unverified"),
+    stats: list[str] | None = Field(default=None, description="Only MEAN is verified; CURRent MAXimum MINimum STDev COUNt are refused as unverified"),
 ) -> dict[str, Any]:
-    """Values of advanced measurement items, each asked for only while measurement is on, in ADVanced mode, with the
-    item on and its source channel on (otherwise refused: such queries can hang the scope). Statistics need
-    statistics switched on."""
+    """Value of advanced measurement item P1 (and optionally its MEAN statistic), asked for only while measurement is on, in
+    ADVanced mode, with the item on, ONE analog source that is on and no second source (otherwise refused: such queries can
+    hang the scope). Other items, items with a second source and the other statistics are refused as unverified. Statistics
+    need statistics switched on and are asked for after a 2 s settle wait."""
     return await _run(lambda s: s.advanced_values(items, stats))
 
 
@@ -570,7 +571,8 @@ async def sds_search_results(include_event: bool = Field(default=False, descript
 
 @mcp.tool(annotations=ACTION)
 async def sds_history_frames(frame: int | None = Field(default=None, ge=1), timestamp: bool = True) -> dict[str, Any]:
-    """Current history frame (optionally select one) and its acquisition timestamp; refused unless history is on."""
+    """Current history frame (optionally select one) and its acquisition timestamp (HH:MM:SS.uuuuuu); refused unless history is on.
+    The queries were verified with the acquisition stopped: a running acquisition is stopped first and set running again."""
     return await _run(lambda s: s.history_frames(frame, timestamp))
 
 

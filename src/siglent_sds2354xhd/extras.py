@@ -118,7 +118,8 @@ class ExtrasMixin(AreasMixin):
         return self.advanced_state()
 
     def _advanced_gate(self, n: int) -> str:
-        """Everything that must hold before a value of item n is asked for; returns its source."""
+        """Everything that must hold before a value of item n is asked for, equal to the state the query was verified in:
+        measurement on, ADVanced mode, the item on, ONE analog source that is on and no second source. Returns the source."""
         if not self._b(":MEAS?"):
             raise NotAllowed("measurement is switched off: a value query for an off measurement can hang the scope")
         if not self.query(":MEAS:MODE?").strip().upper().startswith("ADV"):
@@ -127,25 +128,32 @@ class ExtrasMixin(AreasMixin):
             raise NotAllowed(f"measurement item P{n} is off: switch it on first")
         src = self.query(f":MEAS:ADV:P{n}:SOUR1?").strip()
         m = re.fullmatch(r"C([1-4])", src.upper())
-        f = re.fullmatch(r"F([1-4])", src.upper())
-        if m:
-            if not self._channel_on(int(m.group(1))):
-                raise NotAllowed(f"P{n} measures {src}, which is off")
-        elif f:
-            if not self._b(f":FUNC{f.group(1)}?"):
-                raise NotAllowed(f"P{n} measures {src}, which is off")
-        else:
-            raise NotAllowed(f"P{n} measures {src!r}, a source this driver does not read values for")
+        if not m:
+            raise NotAllowed(f"P{n} measures {src!r}: only a single analog channel source was verified (math, memory and "
+                             "reference sources were not)")
+        if not self._channel_on(int(m.group(1))):
+            raise NotAllowed(f"P{n} measures {src}, which is off")
+        src2 = self.query(f":MEAS:ADV:P{n}:SOUR2?").strip()
+        if src2 and not re.fullmatch(r"\*+", src2):
+            self._require_verified("query.advanced_value.with_source2")  # a two-source item was never queried
         return src
 
     def advanced_values(self, items: list[int] | None = None, stats: list[str] | None = None) -> dict:
-        """Values (and optionally statistics) of advanced items, each after its own gate."""
+        """Value (and optionally the MEAN statistic) of advanced item P1, with its gate: measurement on, ADVanced mode, item on,
+        one analog source that is on, no second source. Verified on this unit for exactly that; other items (and "all items"),
+        items with a second source, and the other statistics (CURRent, MAXimum, MINimum, STDev, COUNt) are refused as unverified.
+        Statistics are asked for after a 2 s settle wait (what the live run used)."""
         self._require_verified("query.advanced_value")
-        want = [_item(i) for i in (items or range(1, ADV_LINES + 1))]
+        want = [_item(i) for i in (items if items is not None else [])]
+        if items is None or sorted(set(want)) != [1]:
+            self._require_verified("query.advanced_value.other_items")
+        want = want or list(range(1, ADV_LINES + 1))
         stat_types = [choose(s, ADV_STATS, "statistic") for s in (stats or [])]
-        out: dict[str, Any] = {"values": {}, "statistics": {}, "skipped": {}}
         if stat_types:
             self._require_verified("query.advanced_statistics")
+            if any(s != "MEAN" for s in stat_types):
+                self._require_verified("query.advanced_statistics.other_types")
+        out: dict[str, Any] = {"values": {}, "statistics": {}, "skipped": {}}
         if stat_types and not self._b(":MEAS:ADV:STATistics?"):
             raise NotAllowed("statistics are switched off: a statistics query for an off feature can hang the scope")
         for n in want:
@@ -157,6 +165,8 @@ class ExtrasMixin(AreasMixin):
                 out["skipped"][f"P{n}"] = str(e)
                 continue
             out["values"][f"P{n}"] = {"source": src, "value": parse_float_or_none(self.query(f":MEAS:ADV:P{n}:VAL?"))}
+            if stat_types:
+                self.sleep(2.0)  # measured live: a short wait after statistics ON before the first statistics query
             for st in stat_types:
                 out["statistics"].setdefault(f"P{n}", {})[st] = parse_float_or_none(
                     self.query(f":MEAS:ADV:P{n}:STAT? {st}"))
@@ -315,6 +325,8 @@ class ExtrasMixin(AreasMixin):
         if not self._b(":SEAR?"):
             raise NotAllowed("search is switched off: its result queries can hang the scope")
         mode = canon_reply(self.query(":SEAR:MODE?"), ("EDGE", "SLOPe", "PULSe", "INTerval", "RUNT"))
+        if mode != "EDGE":
+            self._require_verified("query.search_count.other_modes")  # verified in EDGE mode only
         src = self.query(f":SEAR:{mode}:SOUR?").strip()  # the long spelling: INTerval has no 4-letter form
         if not self._source_on(src):
             raise NotAllowed(f"the search source {src!r} is not a channel that is on")
@@ -324,20 +336,38 @@ class ExtrasMixin(AreasMixin):
         return out
 
     def history_frames(self, frame: int | None = None, timestamp: bool = True) -> dict:
-        """Number of the current history frame and its acquisition timestamp; only while history is on."""
+        """Number of the current history frame and its acquisition timestamp; only while history is on, and only with the
+        acquisition STOPPED, the state the queries were verified in: if it is running the driver stops it first and puts it
+        running again afterwards (it is left as it was found)."""
         self._require_verified("query.history_frame")
         if timestamp:
             self._require_verified("query.history_time")
         if not self._b(":HISTory?"):
             raise NotAllowed("history is switched off: its frame and time queries can hang the scope")
+        was_running = self.trigger_status().strip().lower() not in ("stop", "fstop")
         if frame is not None:
             if isinstance(frame, bool) or int(frame) < 1:
                 raise ValueError("frame must be a positive integer")
             self._require_verified("history.frame")
-            self.write(f":HISTory:FRAMe {int(frame)}")
-        out: dict[str, Any] = {"frame": int(self._f(":HISTory:FRAMe?"))}
-        if timestamp:
-            out["time"] = re.sub(r"\s+", "", self.query(":HISTory:TIME?"))  # measured: "HH: MM: SS. uuuuuu", spaces inside
+        out: dict[str, Any] = {}
+        try:
+            if was_running:
+                self.stop()
+                if self.trigger_status().strip().lower() not in ("stop", "fstop"):
+                    raise ScopeError("the acquisition did not stop: the history queries were verified only with it stopped")
+            if frame is not None:
+                self.write(f":HISTory:FRAMe {int(frame)}")
+            out["frame"] = int(self._f(":HISTory:FRAMe?"))
+            if timestamp:
+                raw = self.query(":HISTory:TIME?")
+                m = re.fullmatch(r"\s*(\d{1,2}):\s*(\d{2}):\s*(\d{2})\.\s*(\d{1,6})\s*", raw)
+                if not m:
+                    raise ScopeError(f"unexpected :HISTory:TIME? reply {raw!r} (expected HH: MM: SS. uuuuuu)")
+                out["time"] = f"{int(m.group(1)):02d}:{m.group(2)}:{m.group(3)}.{m.group(4)}"
+        finally:
+            if was_running and not self.dead:
+                self.run()
+                out["acquisition"] = "running again (it was running when found)"
         return out
 
     # ------------------------------------------------------------- storage

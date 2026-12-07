@@ -1,7 +1,9 @@
 # Setter status (generated)
 
 Generated from `src/siglent_sds2354xhd/status.py` (`python -m siglent_sds2354xhd.status > docs/surface-status.md`);
-a test keeps it in step. **verified**: sent live on this unit, read back, health check passed. **unverified**:
+a test keeps it in step. **verified**: sent live on this unit, read back, health check passed. **verified_same_value**: verified only by
+writing back the value the setting already had; other values are accepted, but the result's read-back / `applied` flag is the safety net and the
+first use of a new value carries a caution. `(index 1 only)`: decode bus 1 / math F1 only. **unverified**:
 implemented from the programming guide, refused by every tool and raw path until verified. **known-hang**:
 hung the instrument, never sent.
 
@@ -46,60 +48,60 @@ hung the instrument, never sent.
 | trigger.video | field | verified |  |
 | trigger.video | frate | verified |  |
 | trigger.video | interlace | verified |  |
-| trigger.video | lcnt | verified | verified with a same-value write only |
-| trigger.video | level | verified | verified with a same-value write only |
-| trigger.video | line | verified | verified with a same-value write only |
-| trigger.video | source | verified | verified with a same-value write only |
+| trigger.video | lcnt | verified_same_value | verified with a same-value write only |
+| trigger.video | level | verified_same_value | verified with a same-value write only |
+| trigger.video | line | verified_same_value | verified with a same-value write only |
+| trigger.video | source | verified_same_value | verified with a same-value write only |
 | trigger.video | standard | verified |  |
 | trigger.video | sync | verified |  |
 | trigger.window | clevel | unverified |  |
 | trigger.window | coupling | verified |  |
 | trigger.window | dlevel | unverified |  |
-| trigger.window | hldevent | verified | verified with a same-value write only |
-| trigger.window | hldtime | verified | verified with a same-value write only |
-| trigger.window | hlevel | verified | verified with a same-value write only |
+| trigger.window | hldevent | verified_same_value | verified with a same-value write only |
+| trigger.window | hldtime | verified_same_value | verified with a same-value write only |
+| trigger.window | hlevel | verified_same_value | verified with a same-value write only |
 | trigger.window | holdoff | verified |  |
 | trigger.window | hstart | verified |  |
-| trigger.window | llevel | verified | verified with a same-value write only |
+| trigger.window | llevel | verified_same_value | verified with a same-value write only |
 | trigger.window | nreject | verified |  |
-| trigger.window | source | verified | verified with a same-value write only |
+| trigger.window | source | verified_same_value | verified with a same-value write only |
 | trigger.window | type | verified |  |
 | trigger.interval | coupling | verified |  |
-| trigger.interval | hldevent | verified | verified with a same-value write only |
-| trigger.interval | hldtime | verified | verified with a same-value write only |
+| trigger.interval | hldevent | verified_same_value | verified with a same-value write only |
+| trigger.interval | hldtime | verified_same_value | verified with a same-value write only |
 | trigger.interval | holdoff | verified |  |
 | trigger.interval | hstart | verified |  |
-| trigger.interval | level | verified | verified with a same-value write only |
+| trigger.interval | level | verified_same_value | verified with a same-value write only |
 | trigger.interval | limit | verified |  |
 | trigger.interval | nreject | verified |  |
 | trigger.interval | slope | verified |  |
-| trigger.interval | source | verified | verified with a same-value write only |
-| trigger.interval | tlower | verified | verified with a same-value write only |
-| trigger.interval | tupper | verified | verified with a same-value write only |
+| trigger.interval | source | verified_same_value | verified with a same-value write only |
+| trigger.interval | tlower | verified_same_value | verified with a same-value write only |
+| trigger.interval | tupper | verified_same_value | verified with a same-value write only |
 | trigger.dropout | coupling | verified |  |
-| trigger.dropout | hldevent | verified | verified with a same-value write only |
-| trigger.dropout | hldtime | verified | verified with a same-value write only |
+| trigger.dropout | hldevent | verified_same_value | verified with a same-value write only |
+| trigger.dropout | hldtime | verified_same_value | verified with a same-value write only |
 | trigger.dropout | holdoff | verified |  |
 | trigger.dropout | hstart | verified |  |
-| trigger.dropout | level | verified | verified with a same-value write only |
+| trigger.dropout | level | verified_same_value | verified with a same-value write only |
 | trigger.dropout | nreject | verified |  |
 | trigger.dropout | slope | verified |  |
-| trigger.dropout | source | verified | verified with a same-value write only |
-| trigger.dropout | time | verified | verified with a same-value write only |
+| trigger.dropout | source | verified_same_value | verified with a same-value write only |
+| trigger.dropout | time | verified_same_value | verified with a same-value write only |
 | trigger.dropout | type | verified |  |
 | trigger.runt | coupling | verified |  |
-| trigger.runt | hldevent | verified | verified with a same-value write only |
-| trigger.runt | hldtime | verified | verified with a same-value write only |
-| trigger.runt | hlevel | verified | verified with a same-value write only |
+| trigger.runt | hldevent | verified_same_value | verified with a same-value write only |
+| trigger.runt | hldtime | verified_same_value | verified with a same-value write only |
+| trigger.runt | hlevel | verified_same_value | verified with a same-value write only |
 | trigger.runt | holdoff | verified |  |
 | trigger.runt | hstart | verified |  |
 | trigger.runt | limit | verified |  |
-| trigger.runt | llevel | verified | verified with a same-value write only |
+| trigger.runt | llevel | verified_same_value | verified with a same-value write only |
 | trigger.runt | nreject | verified |  |
 | trigger.runt | polarity | verified |  |
-| trigger.runt | source | verified | verified with a same-value write only |
-| trigger.runt | tlower | verified | verified with a same-value write only |
-| trigger.runt | tupper | verified | verified with a same-value write only |
+| trigger.runt | source | verified_same_value | verified with a same-value write only |
+| trigger.runt | tlower | verified_same_value | verified with a same-value write only |
+| trigger.runt | tupper | verified_same_value | verified with a same-value write only |
 | trigger.pattern | hldevent | unverified |  |
 | trigger.pattern | hldtime | unverified |  |
 | trigger.pattern | holdoff | unverified |  |
@@ -110,23 +112,23 @@ hung the instrument, never sent.
 | trigger.pattern | logic | unverified |  |
 | trigger.pattern | tlower | unverified |  |
 | trigger.pattern | tupper | unverified |  |
-| trigger.qualified | elevel | verified | verified with a same-value write only |
+| trigger.qualified | elevel | verified_same_value | verified with a same-value write only |
 | trigger.qualified | eslope | verified |  |
-| trigger.qualified | esource | verified | verified with a same-value write only |
+| trigger.qualified | esource | verified_same_value | verified with a same-value write only |
 | trigger.qualified | limit | verified |  |
-| trigger.qualified | qlevel | verified | verified with a same-value write only |
-| trigger.qualified | qsource | verified | verified with a same-value write only |
-| trigger.qualified | tlower | verified | verified with a same-value write only |
-| trigger.qualified | tupper | verified | verified with a same-value write only |
-| trigger.qualified | type | verified | verified with a same-value write only |
-| trigger.nedge | source | verified | verified with a same-value write only |
+| trigger.qualified | qlevel | verified_same_value | verified with a same-value write only |
+| trigger.qualified | qsource | verified_same_value | verified with a same-value write only |
+| trigger.qualified | tlower | verified_same_value | verified with a same-value write only |
+| trigger.qualified | tupper | verified_same_value | verified with a same-value write only |
+| trigger.qualified | type | verified_same_value | verified with a same-value write only |
+| trigger.nedge | source | verified_same_value | verified with a same-value write only |
 | trigger.nedge | slope | verified |  |
-| trigger.nedge | idle | verified | verified with a same-value write only |
-| trigger.nedge | edge | verified | verified with a same-value write only |
-| trigger.nedge | level | verified | verified with a same-value write only |
+| trigger.nedge | idle | verified_same_value | verified with a same-value write only |
+| trigger.nedge | edge | verified_same_value | verified with a same-value write only |
+| trigger.nedge | level | verified_same_value | verified with a same-value write only |
 | trigger.nedge | holdoff | verified |  |
-| trigger.nedge | hldtime | verified | verified with a same-value write only |
-| trigger.nedge | hldevent | verified | verified with a same-value write only |
+| trigger.nedge | hldtime | verified_same_value | verified with a same-value write only |
+| trigger.nedge | hldevent | verified_same_value | verified with a same-value write only |
 | trigger.nedge | hstart | unverified |  |
 | trigger.nedge | nreject | verified |  |
 | trigger.delay | source | known-hang |  |
@@ -139,78 +141,78 @@ hung the instrument, never sent.
 | trigger.delay | tupper | unverified |  |
 | trigger.delay | tlower | unverified |  |
 | trigger.shold | type | verified |  |
-| trigger.shold | csource | verified | verified with a same-value write only |
-| trigger.shold | cthreshold | verified | verified with a same-value write only |
+| trigger.shold | csource | verified_same_value | verified with a same-value write only |
+| trigger.shold | cthreshold | verified_same_value | verified with a same-value write only |
 | trigger.shold | slope | verified |  |
 | trigger.shold | dsource | unverified |  |
-| trigger.shold | dthreshold | verified | verified with a same-value write only |
+| trigger.shold | dthreshold | verified_same_value | verified with a same-value write only |
 | trigger.shold | level | verified |  |
 | trigger.shold | limit | verified |  |
-| trigger.shold | tupper | verified | verified with a same-value write only |
-| trigger.shold | tlower | verified | verified with a same-value write only |
-| trigger.iic | address | verified | verified with a same-value write only |
+| trigger.shold | tupper | verified_same_value | verified with a same-value write only |
+| trigger.shold | tlower | verified_same_value | verified with a same-value write only |
+| trigger.iic | address | verified_same_value | verified with a same-value write only |
 | trigger.iic | alength | unverified |  |
 | trigger.iic | condition | verified |  |
-| trigger.iic | dat2 | verified | verified with a same-value write only |
-| trigger.iic | data | verified | verified with a same-value write only |
-| trigger.iic | dlength | verified | verified with a same-value write only |
+| trigger.iic | dat2 | verified_same_value | verified with a same-value write only |
+| trigger.iic | data | verified_same_value | verified with a same-value write only |
+| trigger.iic | dlength | verified_same_value | verified with a same-value write only |
 | trigger.iic | limit | verified |  |
 | trigger.iic | rwbit | verified |  |
-| trigger.iic | sclsource | verified | verified with a same-value write only |
-| trigger.iic | sclthreshold | verified | verified with a same-value write only |
+| trigger.iic | sclsource | verified_same_value | verified with a same-value write only |
+| trigger.iic | sclthreshold | verified_same_value | verified with a same-value write only |
 | trigger.iic | sdasource | unverified |  |
-| trigger.iic | sdathreshold | verified | verified with a same-value write only |
+| trigger.iic | sdathreshold | verified_same_value | verified with a same-value write only |
 | trigger.spi | bitorder | verified |  |
-| trigger.spi | clksource | verified | verified with a same-value write only |
-| trigger.spi | clkthreshold | verified | verified with a same-value write only |
+| trigger.spi | clksource | verified_same_value | verified with a same-value write only |
+| trigger.spi | clkthreshold | verified_same_value | verified with a same-value write only |
 | trigger.spi | cssource | unverified |  |
-| trigger.spi | csthreshold | verified | verified with a same-value write only |
-| trigger.spi | cstype | verified | verified with a same-value write only |
+| trigger.spi | csthreshold | verified_same_value | verified with a same-value write only |
+| trigger.spi | cstype | verified_same_value | verified with a same-value write only |
 | trigger.spi | data | unverified |  |
-| trigger.spi | dlength | verified | verified with a same-value write only |
+| trigger.spi | dlength | verified_same_value | verified with a same-value write only |
 | trigger.spi | latchedge | verified |  |
 | trigger.spi | misosource | unverified |  |
-| trigger.spi | misothreshold | verified | verified with a same-value write only |
+| trigger.spi | misothreshold | verified_same_value | verified with a same-value write only |
 | trigger.spi | mosisource | unverified |  |
-| trigger.spi | mosithreshold | verified | verified with a same-value write only |
+| trigger.spi | mosithreshold | verified_same_value | verified with a same-value write only |
 | trigger.spi | ncssource | unverified |  |
-| trigger.spi | ncsthreshold | verified | verified with a same-value write only |
+| trigger.spi | ncsthreshold | verified_same_value | verified with a same-value write only |
 | trigger.spi | ttype | verified |  |
-| trigger.uart | baud | verified | verified with a same-value write only |
+| trigger.uart | baud | verified_same_value | verified with a same-value write only |
 | trigger.uart | bitorder | verified |  |
 | trigger.uart | condition | verified |  |
-| trigger.uart | data | verified | verified with a same-value write only |
-| trigger.uart | dlength | verified | verified with a same-value write only |
+| trigger.uart | data | verified_same_value | verified with a same-value write only |
+| trigger.uart | dlength | verified_same_value | verified with a same-value write only |
 | trigger.uart | idle | verified |  |
 | trigger.uart | limit | verified |  |
 | trigger.uart | parity | verified |  |
-| trigger.uart | rxsource | verified | verified with a same-value write only |
-| trigger.uart | rxthreshold | verified | verified with a same-value write only |
-| trigger.uart | stop | verified | verified with a same-value write only |
+| trigger.uart | rxsource | verified_same_value | verified with a same-value write only |
+| trigger.uart | rxthreshold | verified_same_value | verified with a same-value write only |
+| trigger.uart | stop | verified_same_value | verified with a same-value write only |
 | trigger.uart | ttype | unverified |  |
 | trigger.uart | txsource | unverified |  |
-| trigger.uart | txthreshold | verified | verified with a same-value write only |
-| trigger.lin | baud | verified | verified with a same-value write only |
+| trigger.uart | txthreshold | verified_same_value | verified with a same-value write only |
+| trigger.lin | baud | verified_same_value | verified with a same-value write only |
 | trigger.lin | condition | verified |  |
-| trigger.lin | dat2 | verified | verified with a same-value write only |
-| trigger.lin | data | verified | verified with a same-value write only |
+| trigger.lin | dat2 | verified_same_value | verified with a same-value write only |
+| trigger.lin | data | verified_same_value | verified with a same-value write only |
 | trigger.lin | error_checksum | verified |  |
-| trigger.lin | error_dlength | verified | verified with a same-value write only |
-| trigger.lin | error_id | verified | verified with a same-value write only |
+| trigger.lin | error_dlength | verified_same_value | verified with a same-value write only |
+| trigger.lin | error_id | verified_same_value | verified with a same-value write only |
 | trigger.lin | error_parity | verified |  |
 | trigger.lin | error_sync | verified |  |
-| trigger.lin | id | verified | verified with a same-value write only |
-| trigger.lin | source | verified | verified with a same-value write only |
+| trigger.lin | id | verified_same_value | verified with a same-value write only |
+| trigger.lin | source | verified_same_value | verified with a same-value write only |
 | trigger.lin | standard | verified |  |
-| trigger.lin | threshold | verified | verified with a same-value write only |
-| trigger.can | baud | verified | verified with a same-value write only |
+| trigger.lin | threshold | verified_same_value | verified with a same-value write only |
+| trigger.can | baud | verified_same_value | verified with a same-value write only |
 | trigger.can | condition | verified |  |
-| trigger.can | dat2 | verified | verified with a same-value write only |
-| trigger.can | data | verified | verified with a same-value write only |
-| trigger.can | id | verified | verified with a same-value write only |
+| trigger.can | dat2 | verified_same_value | verified with a same-value write only |
+| trigger.can | data | verified_same_value | verified with a same-value write only |
+| trigger.can | id | verified_same_value | verified with a same-value write only |
 | trigger.can | idlength | unverified |  |
-| trigger.can | source | verified | verified with a same-value write only |
-| trigger.can | threshold | verified | verified with a same-value write only |
+| trigger.can | source | verified_same_value | verified with a same-value write only |
+| trigger.can | threshold | verified_same_value | verified with a same-value write only |
 | trigger.flexray | baud | unverified |  |
 | trigger.flexray | condition | unverified |  |
 | trigger.flexray | frame_compare | unverified |  |
@@ -265,15 +267,15 @@ hung the instrument, never sent.
 | decode.spi | mosithreshold | unverified |  |
 | decode.spi | ncssource | unverified |  |
 | decode.spi | ncsthreshold | unverified |  |
-| decode.uart | baud | verified | verified with a same-value write only |
-| decode.uart | bitorder | verified |  |
-| decode.uart | dlength | verified | verified with a same-value write only |
-| decode.uart | idle | verified |  |
-| decode.uart | parity | verified |  |
-| decode.uart | rxsource | verified | verified with a same-value write only |
+| decode.uart | baud | verified_same_value (index 1 only) | verified with a same-value write only |
+| decode.uart | bitorder | verified (index 1 only) |  |
+| decode.uart | dlength | verified_same_value (index 1 only) | verified with a same-value write only |
+| decode.uart | idle | verified (index 1 only) |  |
+| decode.uart | parity | verified (index 1 only) |  |
+| decode.uart | rxsource | verified_same_value (index 1 only) | verified with a same-value write only |
 | decode.uart | rxthreshold | unverified | NOT verified: switching decode and the bus on and the protocol to UART rewrote the decode thresholds (0.2 V -> 0.041 V) and restoring the protocol did not undo it |
-| decode.uart | stop | verified | verified with a same-value write only |
-| decode.uart | txsource | verified | verified with a same-value write only |
+| decode.uart | stop | verified_same_value (index 1 only) | verified with a same-value write only |
+| decode.uart | txsource | verified_same_value (index 1 only) | verified with a same-value write only |
 | decode.uart | txthreshold | unverified | NOT verified: switching decode and the bus on and the protocol to UART rewrote the decode thresholds (0.2 V -> 0.041 V) and restoring the protocol did not undo it |
 | decode.can | baud | unverified |  |
 | decode.can | source | unverified |  |
@@ -327,60 +329,60 @@ hung the instrument, never sent.
 | decode.manchester | dsize | unverified |  |
 | decode.manchester | display | unverified |  |
 | decode.manchester | bitorder | unverified |  |
-| decode.bus | format | verified |  |
-| decode.bus | protocol | verified |  |
-| search.edge | source | verified | verified with a same-value write only (C1); written with search off |
+| decode.bus | format | verified (index 1 only) |  |
+| decode.bus | protocol | verified (index 1 only) |  |
+| search.edge | source | verified_same_value | verified with a same-value write only (C1); written with search off |
 | search.edge | slope | verified |  |
-| search.edge | level | verified | verified with a same-value write only (0 V); written with search off |
-| search.slope | source | verified | verified with a same-value write only |
+| search.edge | level | verified_same_value | verified with a same-value write only (0 V); written with search off |
+| search.slope | source | verified_same_value | verified with a same-value write only |
 | search.slope | slope | unverified |  |
-| search.slope | hlevel | verified | verified with a same-value write only |
-| search.slope | llevel | verified | verified with a same-value write only |
+| search.slope | hlevel | verified_same_value | verified with a same-value write only |
+| search.slope | llevel | verified_same_value | verified with a same-value write only |
 | search.slope | limit | verified |  |
-| search.slope | tupper | verified | verified with a same-value write only |
-| search.slope | tlower | verified | verified with a same-value write only |
-| search.pulse | source | verified | verified with a same-value write only |
+| search.slope | tupper | verified_same_value | verified with a same-value write only |
+| search.slope | tlower | verified_same_value | verified with a same-value write only |
+| search.pulse | source | verified_same_value | verified with a same-value write only |
 | search.pulse | polarity | unverified | accepted but read back unchanged EVEN with the feature on: not verified |
-| search.pulse | level | verified | verified with a same-value write only |
+| search.pulse | level | verified_same_value | verified with a same-value write only |
 | search.pulse | limit | verified |  |
-| search.pulse | tupper | verified | verified with a same-value write only |
-| search.pulse | tlower | verified | verified with a same-value write only |
-| search.interval | source | verified | verified with a same-value write only |
+| search.pulse | tupper | verified_same_value | verified with a same-value write only |
+| search.pulse | tlower | verified_same_value | verified with a same-value write only |
+| search.interval | source | verified_same_value | verified with a same-value write only |
 | search.interval | slope | unverified |  |
-| search.interval | level | verified | verified with a same-value write only |
+| search.interval | level | verified_same_value | verified with a same-value write only |
 | search.interval | limit | verified |  |
-| search.interval | tupper | verified | verified with a same-value write only |
-| search.interval | tlower | verified | verified with a same-value write only |
-| search.runt | source | verified | verified with a same-value write only |
+| search.interval | tupper | verified_same_value | verified with a same-value write only |
+| search.interval | tlower | verified_same_value | verified with a same-value write only |
+| search.runt | source | verified_same_value | verified with a same-value write only |
 | search.runt | polarity | unverified | accepted but read back unchanged EVEN with the feature on: not verified |
-| search.runt | hlevel | verified | verified with a same-value write only |
-| search.runt | llevel | verified | verified with a same-value write only |
+| search.runt | hlevel | verified_same_value | verified with a same-value write only |
+| search.runt | llevel | verified_same_value | verified with a same-value write only |
 | search.runt | limit | verified |  |
-| search.runt | tupper | verified | verified with a same-value write only |
-| search.runt | tlower | verified | verified with a same-value write only |
+| search.runt | tupper | verified_same_value | verified with a same-value write only |
+| search.runt | tlower | verified_same_value | verified with a same-value write only |
 | function | average_num | unverified |  |
 | function | diff_dx | unverified |  |
 | function | eres_bits | unverified |  |
 | function | fft_autoset | unverified |  |
-| function | fft_hcenter | verified | verified with a same-value write only |
-| function | fft_span | verified | verified with a same-value write only |
+| function | fft_hcenter | verified_same_value (index 1 only) | verified with a same-value write only |
+| function | fft_span | verified_same_value (index 1 only) | verified with a same-value write only |
 | function | fft_load | unverified |  |
-| function | fft_mode | verified | verified with a same-value write only |
-| function | fft_points | verified | verified with a same-value write only |
+| function | fft_mode | verified_same_value (index 1 only) | verified with a same-value write only |
+| function | fft_points | verified_same_value (index 1 only) | verified with a same-value write only |
 | function | fft_reset | unverified |  |
-| function | fft_rlevel | verified | verified with a same-value write only |
-| function | fft_scale | verified | verified with a same-value write only |
-| function | fft_search | verified |  |
-| function | fft_search_excursion | verified | verified with a same-value write only |
+| function | fft_rlevel | verified_same_value (index 1 only) | verified with a same-value write only |
+| function | fft_scale | verified_same_value (index 1 only) | verified with a same-value write only |
+| function | fft_search | verified (index 1 only) |  |
+| function | fft_search_excursion | verified_same_value (index 1 only) | verified with a same-value write only |
 | function | fft_search_mon | unverified |  |
-| function | fft_search_porder | verified |  |
-| function | fft_search_table | verified |  |
-| function | fft_search_table_delta | verified |  |
-| function | fft_search_table_frequency | verified |  |
-| function | fft_search_threshold | verified | verified with a same-value write only |
+| function | fft_search_porder | verified (index 1 only) |  |
+| function | fft_search_table | verified (index 1 only) |  |
+| function | fft_search_table_delta | verified (index 1 only) |  |
+| function | fft_search_table_frequency | verified (index 1 only) |  |
+| function | fft_search_threshold | verified_same_value (index 1 only) | verified with a same-value write only |
 | function | fft_unit | unverified |  |
-| function | fft_window | verified |  |
-| function | filter_type | verified |  |
+| function | fft_window | verified (index 1 only) |  |
+| function | filter_type | verified (index 1 only) |  |
 | function | integrate_gate | unverified |  |
 | function | integrate_offset | unverified |  |
 | function | interpolate_coef | unverified |  |
@@ -389,7 +391,7 @@ hung the instrument, never sent.
 | function | label_text | unverified |  |
 | function | maxhold_sweeps | unverified |  |
 | function | minhold_sweeps | unverified |  |
-| function | operation | verified | verified (FFT, FILTer, ADD) only while the function is ON: ignored while it is off |
+| function | operation | verified (index 1 only) | verified (FFT, FILTer, ADD) only while the function is ON: ignored while it is off |
 | function | position | unverified |  |
 | function | scale | unverified |  |
 | function | source1 | unverified |  |
@@ -398,11 +400,11 @@ hung the instrument, never sent.
 | measure | astrategy_base | unverified |  |
 | measure | astrategy_top | unverified |  |
 | measure | gate | verified | accepted without error but read back OFF after ON (ignored in the default state): not verified |
-| measure | gate_ga | verified | verified with a same-value write only |
-| measure | gate_gb | verified | verified with a same-value write only |
+| measure | gate_ga | verified_same_value | verified with a same-value write only |
+| measure | gate_gb | verified_same_value | verified with a same-value write only |
 | measure | mode | unverified |  |
 | measure | rdisplay | verified |  |
-| measure | threshold_source | verified | verified with a same-value write only (C1) |
+| measure | threshold_source | verified_same_value | verified with a same-value write only (C1) |
 | measure | threshold_type | verified |  |
 | measure | threshold_absolute | unverified |  |
 | measure | threshold_percent | unverified |  |
@@ -414,14 +416,14 @@ hung the instrument, never sent.
 | display | backlight | unverified |  |
 | display | clear | unverified |  |
 | display | color | verified |  |
-| display | graticule | verified | verified with a same-value write only (40) |
+| display | graticule | verified_same_value | verified with a same-value write only (40) |
 | display | gridstyle | verified |  |
 | display | hidemenu | unverified |  |
-| display | intensity | verified | verified with a same-value write only (50) |
+| display | intensity | verified_same_value | verified with a same-value write only (50) |
 | display | menu | verified |  |
 | display | menu_hide | verified |  |
-| display | persistence | verified | verified with a same-value write only (OFF) |
-| display | transparence | verified | verified with a same-value write only (80) |
+| display | persistence | verified_same_value | verified with a same-value write only (OFF) |
+| display | transparence | verified_same_value | verified with a same-value write only (80) |
 | display | type | verified |  |
 | mtest | function_buzzer | verified | accepted without error but read back OFF after ON (ignored while mask test is off): not verified |
 | mtest | function_cof | unverified | rejected with -200,Execution error even with the feature on: not verified |
@@ -430,11 +432,11 @@ hung the instrument, never sent.
 | mtest | idisplay | verified | accepted, read back unchanged (ignored while mask test is off): not verified |
 | mtest | operate | unverified |  |
 | mtest | reset | unverified |  |
-| mtest | source | verified | verified with a same-value write only (C1) |
+| mtest | source | verified_same_value | verified with a same-value write only (C1) |
 | mtest | type | verified |  |
-| counter | level | verified | verified with a same-value write only (0 V) |
+| counter | level | verified_same_value | verified with a same-value write only (0 V) |
 | counter | mode | verified |  |
-| counter | source | verified | verified with a same-value write only (C1) |
+| counter | source | verified_same_value | verified with a same-value write only (C1) |
 | counter | statistics | verified |  |
 | counter | statistics_reset | unverified |  |
 | counter | totalizer_gate | unverified |  |
@@ -447,14 +449,14 @@ hung the instrument, never sent.
 | dvm | arange | verified | accepted, read back unchanged (ignored while the DVM is off): not verified |
 | dvm | hold | verified | accepted, read back unchanged (ignored while the DVM is off): not verified |
 | dvm | mode | verified |  |
-| dvm | source | verified | verified with a same-value write only (C1) |
+| dvm | source | verified_same_value | verified with a same-value write only (C1) |
 | digital | active | unverified |  |
 | digital | height | unverified |  |
 | digital | position | unverified |  |
 | digital | skew | unverified |  |
 | system | buzzer | verified |  |
 | system | ssaver | verified |  |
-| history | interval | verified | verified with a same-value write only (1e-06) |
+| history | interval | verified_same_value | verified with a same-value write only (1e-06) |
 | history | play | unverified |  |
 | acquire | amode | verified |  |
 | acquire | interpolation | unverified |  |
@@ -472,9 +474,11 @@ hung the instrument, never sent.
 | Command | Status | Note |
 |---|---|---|
 | trigger.type | verified | all 22 types accepted and read back |
-| decode.enable | verified | :DECode ON|OFF and :DECode:BUS1 ON|OFF: accepted, read back; NOTE it rewrote the decode thresholds (see decode.uart) |
+| decode.enable | verified | :DECode ON|OFF and :DECode:BUS1 ON|OFF (BUS 1 ONLY): accepted, read back; NOTE it rewrote the decode thresholds (see decode.uart) |
+| decode.enable.other_bus | unverified | :DECode:BUS2 ON|OFF: never sent |
 | decode.list_view | unverified | :DECode:LIST OFF|D1|D2 |
-| math.enable | verified | :FUNCtion1 ON|OFF: accepted, read back |
+| math.enable | verified | :FUNCtion1 ON|OFF (F1 ONLY): accepted, read back |
+| math.enable.other_function | unverified | :FUNCtion2-4 ON|OFF: never sent |
 | mask_test.enable | verified | :MTESt ON|OFF: accepted, read back |
 | history.enable | unverified | :HISTory ON|OFF |
 | digital.enable | unverified | :DIGital ON|OFF |
@@ -497,6 +501,10 @@ hung the instrument, never sent.
 | wavegen.config | unverified | C1:BSWV waveform, frequency, amplitude, offset |
 | wavegen.output | unverified | C1:OUTP ON|OFF (any state, including OFF); needs confirm_output_load to switch on |
 | query.advanced_value | verified | :MEASure:ADVanced:P<n>:VALue? answered a number in NR3 form (7.708E-04 on an open input) with measurement on, ADVanced mode, item on, source on |
+| query.advanced_value.other_items | unverified | items other than P1, or all items: never queried |
+| query.advanced_value.with_source2 | unverified | an item with a second source: never queried |
+| query.advanced_statistics.other_types | unverified | CURRent, MAXimum, MINimum, STDev, COUNt: never sent (only MEAN) |
+| query.search_count.other_modes | unverified | :SEARch:COUNt? in a mode other than EDGE: never sent |
 | query.advanced_statistics | verified | :MEASure:ADVanced:P<n>:STATistics? MEAN answered a number with more digits (8.93229E-04); other types not sent |
 | query.cursor_values | unverified | :CURSor:X1?/X2?/XDELta?/Y1?/Y2?/YDELta? (tested last; IXDelta?/MITem? never) |
 | query.mask_counts | unverified | :MTESt:COUNt? |

@@ -207,7 +207,7 @@ class GroupMixin:
             f = g.field(key)
             if not f.writable:
                 raise ValueError(f"{gname}: {key} is read-only")
-            why = refusal(gname, key)
+            why = refusal(gname, key, n)
             if why and not (getattr(self, "allow_unverified", False) and (gname, key) not in KNOWN_HANG):
                 raise NotAllowed(why)
             if allowed is not None and key not in allowed:
@@ -245,6 +245,39 @@ class GroupMixin:
                 continue
             out[f.key] = self._parse_value(f, self.query(g.header(f, n) + "?"))
         return out
+
+    def _gapply(self, gname: str, plan: list, values: dict[str, Any], n: int | None = None) -> tuple[dict[str, Any], list[str]]:
+        """Write `plan` and report, per setting, whether it took effect: `applied` is True when the read-back is the request (or
+        the scope coerced it to something else), False when the scope accepted the command but the read-back is still the OLD value
+        (this firmware silently ignores some settings in the current state: feature off, wrong mode). Also a caution when a
+        setting that was verified only with a same-value write gets a new value."""
+        from .status import setter_status
+
+        g = group(gname)
+        before = {f.key: self._parse_value(f, self.query(g.header(f, n) + "?")) for f, _, _ in plan if f.readable}
+        self._gwrite(plan)
+        after = self._gread(gname, n, only={f.key for f, _, _ in plan})
+        applied: dict[str, Any] = {}
+        notes: list[str] = []
+        for f, _cmd, _arg in plan:
+            k = f.key
+            if k not in after:
+                applied[k] = None
+                continue
+            want = values[k]
+            if not self._gcheck(gname, {k: want}, {k: after[k]}):
+                applied[k] = True
+            elif k in before and before[k] == after[k]:
+                applied[k] = False
+                notes.append(f"{k}: NOT applied: the scope accepted the command without error but the read-back is unchanged "
+                             f"({after[k]!r}); this firmware ignores some settings in the current state (the feature is off, or "
+                             "another mode is selected)")
+            else:
+                applied[k] = True  # coerced: _gcheck's note says what the scope uses
+            if setter_status(gname, k, n) == "verified_same_value" and k in before and self._gcheck(gname, {k: want}, {k: before[k]}):
+                notes.append(f"{k}: caution: this setting was verified on the unit only by writing back the value it already had; "
+                             f"{want!r} was sent for the first time (check the read-back)")
+        return applied, notes
 
     def _gcheck(self, gname: str, values: dict[str, Any], readback: dict[str, Any]) -> list[str]:
         """Notes for requested values the scope reports differently (clipped, coerced, ignored)."""

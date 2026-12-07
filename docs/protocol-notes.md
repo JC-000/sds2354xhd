@@ -463,3 +463,10 @@ settings and the buzzer/screen saver were unchanged (as measured before). The II
 F1 on first, then the operation: FFT accepted and read back, 14 FFT fields (centre, mode, points, reference level, scale, search mode and order, table options,
 excursion, threshold, span, window; eight of them with a same-value write only), operation FILTer and `filter_type`, then operation back to ADD and F1 off.
 The filter HF/LF frequency queries and `fft_unit` were not sent. No rejection, no side effect, health checks 4-16 ms (no slowdown with FFT at 2M points).
+
+### Correction: search settings (round 12)
+
+The feature-on stage verified the search mode and the settings of the SLOPe, PULSe, INTerval and RUNT groups **except the two slope settings (`search.slope.slope` and
+`search.interval.slope`), which were skipped by the runner as changed since the plan and never sent**, and except the pulse and runt polarity (ignored). Values read
+while search is off may not be the ones in force: a search slope read RISing with search off and FALLing with search on, so the tools do not read the mode
+settings while search is off. Several verifications are same-value-only; the status table lists them as `verified_same_value`.

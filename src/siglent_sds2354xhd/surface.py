@@ -29,6 +29,15 @@ def _bus(bus: int) -> int:
     return bus
 
 
+def merge_applied(out: dict, applied: dict, notes: list[str]) -> None:
+    """Put the per-setting `applied` flags (and the notes that explain a False) into a tool result."""
+    if applied:
+        out["applied_detail"] = applied
+        out["applied"] = False if any(v is False for v in applied.values()) else True
+    if notes:
+        out.setdefault("notes", []).extend(notes)
+
+
 class SurfaceMixin(GroupMixin):
     # ------------------------------------------------------------ triggers
     def trigger_config(self, type: str | None = None, settings: dict[str, Any] | None = None,
@@ -48,10 +57,11 @@ class SurfaceMixin(GroupMixin):
             now = canon_reply(self.query(":TRIG:TYPE?"), TRIGGER_TYPES)
             if now != want:
                 raise ScopeError(f"asked for trigger type {want}, the scope reports {now}")
-        self._gwrite(plan)
+        applied, anotes = self._gapply(gname, plan, settings or {}) if plan else ({}, [])
         out: dict[str, Any] = {"type": want, "mode": self.query(":TRIG:MODE?").strip(),
                                "status": self.trigger_status(), "settings": self._gread(gname)}
-        notes = self._gcheck(gname, settings or {}, out["settings"])
+        notes = self._gcheck(gname, settings or {}, out["settings"]) + anotes
+        merge_applied(out, applied, [])
         src = out["settings"].get("source")
         if frequency:
             if isinstance(src, str) and self._source_on(src):
@@ -100,6 +110,8 @@ class SurfaceMixin(GroupMixin):
             raise ScopeError(f"decode bus {n} is off: switch it on (enabled=true) before configuring its protocol")
         if enabled is not None:
             self._require_verified("decode.enable")
+            if n != 1:
+                self._require_verified("decode.enable.other_bus")  # verified for bus 1 only
         if list_view is not None:
             self._require_verified("decode.list_view")
         if decode_enabled is not None:
@@ -107,13 +119,19 @@ class SurfaceMixin(GroupMixin):
             self.write(f":DEC {onoff(bool(coerce_bool(decode_enabled)))}")
         if enabled is not None and enabled and not was_on:
             self.write(f":DEC:BUS{n} ON")
-        self._gwrite(bus_plan)
-        self._gwrite(proto_plan)
+        applied: dict[str, Any] = {}
+        anotes: list[str] = []
+        for gname_, plan_, vals_ in (("decode.bus", bus_plan, bus_values), (f"decode.{proto.lower()}", proto_plan, settings or {})):
+            if plan_:
+                a_, n_ = self._gapply(gname_, plan_, vals_, n)
+                applied.update(a_)
+                anotes += n_
         if enabled is not None and not enabled and was_on:
             self.write(f":DEC:BUS{n} OFF")
         if list_view is not None:
             self.write(f":DEC:LIST {lv}")
         st = self.decode_state()
+        merge_applied(st, applied, anotes)
         if enabled or decode_enabled or protocol is not None:
             st["note"] = ("measured on this unit: switching decode and a bus on and the protocol to UART rewrote the decode "
                           "thresholds from 0.2 V to 0.041 V on an open input, and switching back did not undo it (cause unknown, "
@@ -187,14 +205,15 @@ class AreasMixin(SurfaceMixin):
                 raise ValueError(f"{area} has no on/off switch")
             self._require_verified(f"{area}.enable")
             self.write(f"{on_cmd} {onoff(bool(coerce_bool(enabled)))}")
-        self._gwrite(plan)
+        applied, anotes = self._gapply(gname, plan, settings or {}) if plan else ({}, [])
         on = self._b(f"{on_cmd}?") if on_cmd else None
         out: dict[str, Any] = {"area": area}
+        merge_applied(out, applied, anotes)
         if on is not None:
             out["enabled"] = on
         if needs_on and not on:
             out["settings"] = {}
-            out["note"] = f"{area} is off: its settings are not read while it is off"
+            out["note"] = f"{area} is off: its settings are not read while it is off (values read while a feature is off may not be the ones in force when it is on)"
             return out
         skip: set[str] = set()
         if area == "measure_setup":
@@ -210,6 +229,10 @@ class AreasMixin(SurfaceMixin):
                 self.query(":COUN:MODE?").strip().upper().startswith("TOT"):
             skip |= {k for k in group(gname).keys(False) if k.startswith("totalizer_")}
         out["settings"] = self._gread(gname, skip=skip, only=AREA_ONLY.get(area))
+        if area == "search" and not on:
+            out.setdefault("notes", []).append("search is off: values read while it is off may not be the ones in force when it is on "
+                                               "(measured: a search slope read RISing with search off and FALLing with it on); the mode "
+                                               "settings are not read while it is off")
         if area == "search" and on:
             mode = canon_reply(out["settings"].get("mode", ""), ("EDGE", "SLOPe", "PULSe", "INTerval", "RUNT"))
             if mode in ("EDGE", "SLOPe", "PULSe", "INTerval", "RUNT"):
@@ -239,8 +262,10 @@ class AreasMixin(SurfaceMixin):
         plan = self._plan("function", settings, n)
         if enabled is not None:
             self._require_verified("math.enable")
+            if n != 1:
+                self._require_verified("math.enable.other_function")  # verified for F1 only
             self.write(f":FUNC{n} {onoff(bool(coerce_bool(enabled)))}")
-        self._gwrite(plan)
+        applied, anotes = self._gapply("function", plan, settings, n) if plan else ({}, [])
         on = self._b(f":FUNC{n}?")
         op_now = self.query(f":FUNC{n}:OPER?").strip()
         skip = set()
@@ -253,4 +278,5 @@ class AreasMixin(SurfaceMixin):
                "settings": self._gread("function", n, skip=skip)}
         if skip:
             out["not_read"] = sorted(skip)
+        merge_applied(out, applied, anotes)
         return out

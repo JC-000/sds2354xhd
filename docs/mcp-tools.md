@@ -120,3 +120,26 @@ source channel that is off.
 Tools built on the spec tables (`sds_trigger_config`, `sds_decode`, ...) read freely but send only setters that
 were verified live on this unit. The per-setter table is [surface-status.md](surface-status.md), generated from
 `src/siglent_sds2354xhd/status.py`. The two list-valued trigger setters that hung the instrument are never sent.
+
+## Results of setters: `applied`
+
+Tools built on the settings engine return the value read back for every setting plus `applied` (and `applied_detail` per setting). `applied: false` means the
+scope accepted the command without error but the read-back still shows the OLD value: this firmware silently ignores a setting in the current state (feature off,
+wrong mode). A `notes` entry says so. Settings marked `verified_same_value` in [surface-status.md](surface-status.md) were verified only by writing back the value
+they already had; a new value carries a caution in `notes` on its first use. Values read while a feature is off may not be the ones in force when it is on (a search
+slope read RISing with search off and FALLing with search on), so features that are off are not read beyond their on/off state and mode.
+
+## Value queries verified on this unit (exactly these)
+
+- `sds_measure_advanced_values`: item **P1 only**, one analog source that is on, no second source, mode ADVanced, measurement on; statistics: **MEAN only**, asked for after
+  a 2 s settle wait. Other items and statistics are refused as unverified.
+- `sds_search_results`: the event **count** in **EDGE** mode (the central event index and other modes are unverified).
+- `sds_history_frames`: frame and time with history on and the acquisition **stopped**; the driver stops a running acquisition first and sets it running again. The time
+  reply (`HH: MM: SS. uuuuuu`, spaces inside) is validated strictly and returned as `HH:MM:SS.uuuuuu`.
+- Not verified: mask counts, decode result, cursor values.
+
+## Decode: a side effect on the thresholds
+
+Switching decode, a bus and the UART protocol on rewrote the decode thresholds of bus 1 from 0.2 V to 0.041 V on an open input; switching back did not undo it. The IIC
+thresholds returned to 0.2 V after a factory default, the **UART thresholds stayed at 0.041 V**, and **no verified setter restores them** (the decode threshold setters are
+ignored while decode is off and were not verified with decode on). Decode and math verification covers bus 1 and F1 only.
