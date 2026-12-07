@@ -130,7 +130,7 @@ def test_allow_lists_hold_nothing_that_was_never_answered():
     """READ_ALLOW only has queries from the probe table (docs/research/probe-findings.md)."""
     never_probed = ("COUNter:CURRent", "MEASure:SIMPle:VALue", "CURSor", "TRIGger:RUN")
     for pattern, _ in READ_ALLOW:
-        assert not any(pattern.startswith(n) for n in never_probed), pattern
+        assert not any(pattern == n or pattern.startswith(n + ":") for n in never_probed), pattern
 
 
 @pytest.mark.parametrize("cmd", [

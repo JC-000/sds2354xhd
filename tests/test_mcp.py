@@ -51,6 +51,12 @@ EXPECTED = {
     "sds_trigger_config": "safe", "sds_decode_state": "ro", "sds_decode": "safe", "sds_decode_result": "ro",
     "sds_display": "safe", "sds_mask_test": "safe", "sds_history": "safe", "sds_digital": "safe", "sds_system": "safe",
     "sds_search": "safe", "sds_measure_setup": "safe", "sds_math": "safe",
+    "sds_counter_settings": "safe", "sds_dvm_settings": "safe", "sds_acquisition_extras": "safe",
+    "sds_measure_advanced": "safe", "sds_measure_advanced_values": "ro", "sds_cursors": "safe", "sds_cursor_values": "ro",
+    "sds_reference": "safe", "sds_mask_counts": "ro", "sds_mask_create": "safe", "sds_search_results": "ro",
+    "sds_history_frames": "safe", "sds_save_setup": "destructive", "sds_recall_setup": "destructive",
+    "sds_save_waveform": "destructive", "sds_clock": "ro", "sds_set_clock": "safe", "sds_self_cal": "destructive",
+    "sds_clear_sweeps": "action", "sds_wavegen": "destructive",
 }
 
 

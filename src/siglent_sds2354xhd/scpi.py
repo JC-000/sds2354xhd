@@ -11,6 +11,16 @@ import re
 from dataclasses import dataclass
 
 
+# Simple-mode measurement items, guide EN11D pp.278-280.
+MEASURE_ITEMS = (
+    "PKPK", "MAX", "MIN", "AMPL", "TOP", "BASE", "MEAN", "CMEAN", "STDEV", "VSTD", "RMS", "CRMS",
+    "MEDIAN", "OVSN", "FPRE", "OVSP", "RPRE", "PER", "FREQ", "TMAX", "TMIN", "PWID", "NWID", "DUTY",
+    "NDUTY", "WID", "NBWID", "DELAY", "TIMEL", "RISE", "FALL", "RISE20T80", "FALL80T20", "CCJ",
+    "PAREA", "NAREA", "AREA", "ABSAREA", "CYCLES", "REDGES", "FEDGES", "EDGES", "PPULSES",
+    "NPULSES", "PACAREA", "NACAREA", "ACAREA", "ABSACAREA",
+)
+
+
 def forms(spelling: str) -> tuple[str, str]:
     """(short, long) forms of a mnemonic written in SCPI style, e.g.
     `ONEMeg` -> (`ONEM`, `ONEMEG`). The short form is the leading run of

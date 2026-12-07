@@ -30,6 +30,7 @@ import re
 
 from .errors import NotAllowed
 from .scpi import forms, header_matches, header_parts
+from .specs import SPECS
 
 # (pattern, kind, why): refused first, with a specific reason. "any" = command
 # and query forms, "set" = write form only. Matched leniently (any abbreviation of
@@ -109,9 +110,37 @@ READ_ALLOW: tuple[tuple[str, str | None], ...] = (
     ("DISPlay:COLor", None),
     ("DIGital", None), ("DIGital:THReshold", None), ("DECode", None), ("SEARch", None), ("MTESt", None),
     ("FUNCtion<1>", None), ("FUNCtion<1>:OPERation", None), ("FUNCtion<1>:SOURce", None),
-    # read-only: these answered (20 X/L/H entries on this unit); the setters hung it and are denied above
-    ("TRIGger:PATTern:INPut", None), ("TRIGger:DELay:SOURce", None),
+    # (TRIGger:PATTern:INPut and TRIGger:DELay:SOURce are readable through the generated, type-gated entries;
+    # their setters hung the instrument and are denied above)
 )
+
+def _generated_reads() -> tuple[tuple[str, str | None], ...]:
+    """Setting queries the matrix shows answered, from the spec tables. Trigger-type fields are gated on that
+    type being the active one; the fields of features with an on/off (history, digital, counter, DVM) on the
+    feature being on. Value, result and srcval (argument-taking) queries are never generated."""
+    out: list[tuple[str, str | None]] = []
+    plain = {"display": None, "mtest": None, "measure": None, "acquire": None, "system": None,
+             "history": "on:HISTory", "digital": "on:DIGital", "counter": "on:COUNter", "dvm": "on:DVM", "search": None}
+    for name, (prefix, fields) in SPECS.items():
+        for key, tail, kind, opts, flags in fields:
+            if "w" in flags or "n" in flags or kind == "srcval" or "{" in prefix and not name.startswith(("decode.bus",)):
+                if not (name == "function" and key in ("operation", "source1", "source2", "scale", "position", "invert", "label")):
+                    if not name.startswith("decode.bus"):
+                        continue
+            if name.startswith("trigger."):
+                out.append((f"{prefix}:{tail}", "trigtype:" + prefix.split(":")[1]))
+            elif name == "function":
+                out.append((f"FUNCtion<1-4>:{tail}", None))
+            elif name == "decode.bus":
+                out.append((f"DECode:BUS<1-2>:{tail}", None))
+            elif name in plain and "{" not in prefix and kind != "ro" or (name in plain and key in ("numacq", "points", "srate")):
+                out.append((f"{prefix}:{tail}", plain[name]))
+    fixed = [(re.sub(r"([A-Za-z])(\d)(?=:|$)", r"\1<\2>", e), g) for e, g in out]  # SOURce2 -> SOURce<2>
+    return tuple(dict.fromkeys(fixed))
+
+
+_have = {e for e, _ in READ_ALLOW}
+READ_ALLOW = READ_ALLOW + tuple(x for x in _generated_reads() if x[0] not in _have)
 
 # Writes: the configuration setters the driver uses (measured on hardware, except where noted in docs/protocol-notes.md).
 # Not here, on purpose (typed methods only): impedance, autoset, waveform interval and byte

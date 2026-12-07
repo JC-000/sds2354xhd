@@ -463,6 +463,170 @@ sds_math.__doc__ = _doc(sds_math.__doc__ or "", ["function"])
 mcp.tool(annotations=SAFE_CHANGE)(sds_math)
 
 
+_area_tool("sds_counter_settings", "counter", ["counter"],
+           "Frequency counter extras: level, mode, source, statistics, totalizer gate/slope/type. Settings are read "
+           "only while the counter is on (totalizer ones only in totalizer mode). Use sds_counter for the reading.", True)
+_area_tool("sds_dvm_settings", "dvm", ["dvm"],
+           "Digital voltmeter extras: hold, alarm, auto range, mode, source (read only while the DVM is on). "
+           "Use sds_dvm for the reading.", True)
+_area_tool("sds_acquisition_extras", "acquire_extra", ["acquire"],
+           "Acquisition extras: acquire mode (fast/slow), memory management and the read-only sample rate and "
+           "resolution. Type, memory depth, interpolation and sequence are in sds_set_acquisition.", False)
+
+
+# ---------------------------------------------------- the rest of the surface (extras.py)
+@mcp.tool(annotations=SAFE_CHANGE)
+async def sds_measure_advanced(
+    items: list[dict[str, Any]] | None = Field(default=None, description='Items to set, e.g. [{"item": 1, "type": "PKPK", "source1": "C1", "enabled": true}] (items 1-12; sources must be channels that are on)'),
+    statistics: bool | None = None,
+    reset_statistics: bool = False,
+    settings: dict[str, Any] | None = Field(default=None, description="Advanced-measurement style / statistics settings"),
+) -> dict[str, Any]:
+    """Advanced measurement setup (mode ADVanced): read the items and statistics state, or configure item type,
+    sources and on/off, statistics on/off and reset. Values are read with sds_measure_advanced_values."""
+    return await _run(lambda s: s.advanced_config(items, statistics, reset_statistics, settings)
+                      if (items or statistics is not None or reset_statistics or settings) else s.advanced_state())
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def sds_measure_advanced_values(
+    items: list[int] | None = Field(default=None, description="Items 1-12 (default: every item that is on)"),
+    stats: list[str] | None = Field(default=None, description="Statistics to add: CURRent MEAN MAXimum MINimum STDev COUNt"),
+) -> dict[str, Any]:
+    """Values of advanced measurement items, each asked for only while measurement is on, in ADVanced mode, with the
+    item on and its source channel on (otherwise refused: such queries can hang the scope). Statistics need
+    statistics switched on."""
+    return await _run(lambda s: s.advanced_values(items, stats))
+
+
+@mcp.tool(annotations=SAFE_CHANGE)
+async def sds_cursors(
+    enabled: bool | None = None,
+    mode: Literal["TRACk", "MANual", "MEASure"] | None = None,
+    axis: Literal["X", "Y", "XY"] | None = Field(default=None, description="With mode MANual"),
+    source1: Literal["C1", "C2", "C3", "C4"] | None = None,
+    source2: Literal["C1", "C2", "C3", "C4"] | None = None,
+    x1: float | None = Field(default=None, description="Seconds (manual mode)"),
+    x2: float | None = None,
+    y1: float | None = Field(default=None, description="Volts (manual mode)"),
+    y2: float | None = None,
+) -> dict[str, Any]:
+    """Cursor setup. With no arguments it reads the state (on/off and style; mode and sources only while on).
+    Changes need cursors on; positions need manual mode. Values: sds_cursor_values."""
+    return await _run(lambda s: s.cursor_config(enabled, mode, axis, source1, source2, x1, x2, y1, y2)
+                      if any(v is not None for v in (enabled, mode, axis, source1, source2, x1, x2, y1, y2)) else s.cursor_state())
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def sds_cursor_values() -> dict[str, Any]:
+    """Manual cursor positions and deltas. Refused unless cursors are on, in manual mode, with both sources on:
+    cursor value queries hung this firmware when cursors were off."""
+    return await _run(lambda s: s.cursor_values())
+
+
+@mcp.tool(annotations=SAFE_CHANGE)
+async def sds_reference(
+    ref: Literal["A", "B", "C", "D"] | None = None,
+    scale: float | None = None, position: float | None = None, label: bool | None = None,
+    label_text: str | None = None,
+    save_from: Literal["C1", "C2", "C3", "C4"] | None = Field(default=None, description="Save this channel (must be on) as the reference"),
+) -> dict[str, Any]:
+    """Reference waveforms A-D: read all four (no arguments) or change one (scale, position, label, or save a channel into it)."""
+    return await _run(lambda s: s.reference_config(ref, scale=scale, position=position, label=label,
+                                                   label_text=label_text, save_from=save_from)
+                      if ref else s.reference_state())
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def sds_mask_counts() -> dict[str, Any]:
+    """Mask test pass/fail counts; refused unless mask test is on and its source channel is on."""
+    return await _run(lambda s: s.mask_counts())
+
+
+@mcp.tool(annotations=SAFE_CHANGE)
+async def sds_mask_create(x_margin: float = Field(ge=0.08, le=4.0), y_margin: float = Field(ge=0.08, le=4.0)) -> dict[str, Any]:
+    """Create the mask from the current trace with the given horizontal and vertical margins (divisions). Mask test must be on."""
+    return await _run(lambda s: s.mask_create(x_margin, y_margin))
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def sds_search_results() -> dict[str, Any]:
+    """Search event count and the central event index; refused unless search is on and its source channel is on."""
+    return await _run(lambda s: s.search_results())
+
+
+@mcp.tool(annotations=SAFE_CHANGE)
+async def sds_history_frames(frame: int | None = Field(default=None, ge=1), timestamp: bool = True) -> dict[str, Any]:
+    """Current history frame (optionally select one) and its acquisition timestamp; refused unless history is on."""
+    return await _run(lambda s: s.history_frames(frame, timestamp))
+
+
+@mcp.tool(annotations=DESTRUCTIVE)
+async def sds_save_setup(slot: int = Field(ge=1, le=10), confirm: bool = False) -> dict[str, Any]:
+    """Save the current setup to internal slot 1-10, overwriting it. Needs confirm=true."""
+    return await _run(lambda s: s.save_setup(slot, confirm=confirm))
+
+
+@mcp.tool(annotations=DESTRUCTIVE)
+async def sds_recall_setup(slot: int = Field(ge=1, le=10), confirm: bool = False) -> dict[str, Any]:
+    """Replace the current setup with internal slot 1-10. Needs confirm=true."""
+    return await _run(lambda s: s.recall_setup(slot, confirm=confirm))
+
+
+@mcp.tool(annotations=DESTRUCTIVE)
+async def sds_save_waveform(source: Literal["C1", "C2", "C3", "C4"], name: str,
+                            format: Literal["bin", "csv", "ref"] = "bin", confirm: bool = False) -> dict[str, Any]:
+    """Save a channel's waveform to the scope's internal storage as local/<name>.<format> (never USB or network
+    paths). May overwrite a file of that name: needs confirm=true. Use sds_waveform to get data to the host."""
+    return await _run(lambda s: s.save_waveform(source, name, format, confirm=confirm))
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def sds_clock() -> dict[str, Any]:
+    """The scope's date (YYYYMMDD) and time (HHMMSS)."""
+    return await _run(lambda s: s.clock())
+
+
+@mcp.tool(annotations=SAFE_CHANGE)
+async def sds_set_clock() -> dict[str, Any]:
+    """Set the scope's clock to this computer's current local time (the scope has no time-zone setting).
+    Returns the time before and after."""
+    return await _run(lambda s: s.set_clock())
+
+
+@mcp.tool(annotations=DESTRUCTIVE)
+async def sds_self_cal(confirm: bool = False) -> dict[str, Any]:
+    """Self-calibration. Preconditions: warm-up of at least 30 minutes, EVERY input disconnected (and nothing on
+    the probe compensation output), several minutes during which the instrument ignores its inputs. Needs
+    confirm=true, only after the user has confirmed all of that."""
+    return await _run(lambda s: s.self_calibrate(confirm=confirm))
+
+
+@mcp.tool(annotations=ACTION)
+async def sds_clear_sweeps() -> dict[str, Any]:
+    """Clear the accumulated sweeps (persistence, averaging) and restart the acquisition statistics."""
+    return await _run(lambda s: s.clear_sweeps())
+
+
+@mcp.tool(annotations=DESTRUCTIVE)
+async def sds_wavegen(
+    waveform: Literal["SINE", "SQUARE", "RAMP", "PULSE", "NOISE", "DC"] | None = None,
+    frequency_hz: float | None = Field(default=None, gt=0, le=1e6),
+    amplitude_vpp: float | None = Field(default=None, gt=0, le=5.0),
+    offset_v: float | None = Field(default=None, ge=-2.5, le=2.5),
+    output: bool | None = Field(default=None, description="Switch the generator output on or off"),
+    load: Literal["HZ", "50"] = "HZ",
+    confirm_output_load: bool = Field(default=False, description="Required to switch the output ON: only after the user confirmed what is connected to it"),
+) -> dict[str, Any]:
+    """Waveform generator (answers SDG-style commands although *OPT? lists no option). No arguments: report its state.
+    Amplitude is limited to 5 Vpp. Switching the output on needs confirm_output_load=true. Whether the generator
+    is usable on this unit is stated in docs/protocol-notes.md."""
+    return await _run(lambda s: s.wavegen_config(waveform=waveform, frequency_hz=frequency_hz, amplitude_vpp=amplitude_vpp,
+                                                 offset_v=offset_v, output=output, load=load,
+                                                 confirm_output_load=confirm_output_load)
+                      if any(v is not None for v in (waveform, frequency_hz, amplitude_vpp, offset_v, output)) else s.wavegen_status())
+
+
 # ------------------------------------------------------------------ captures
 @mcp.tool(annotations=FILE_WRITE)
 async def sds_screenshot(

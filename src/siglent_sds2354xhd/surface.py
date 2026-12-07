@@ -98,8 +98,10 @@ class SurfaceMixin(GroupMixin):
         will_be_on = was_on if enabled is None else bool(coerce_bool(enabled))
         if proto_plan and not will_be_on:
             raise ScopeError(f"decode bus {n} is off: switch it on (enabled=true) before configuring its protocol")
-        if enabled is not None or list_view is not None:
-            self._require_verified("decode on/off and list view")
+        if enabled is not None:
+            self._require_verified("decode.enable")
+        if list_view is not None:
+            self._require_verified("decode.list_view")
         if enabled is not None and enabled and not was_on:
             self.write(f":DEC:BUS{n} ON")
         self._gwrite(bus_plan)
@@ -153,7 +155,11 @@ AREAS: dict[str, tuple[str, str | None, bool]] = {
     "system": ("system", None, False),
     "search": ("search", ":SEAR", False),
     "measure_setup": ("measure", None, False),
+    "counter": ("counter", ":COUN", True),
+    "dvm": ("dvm", ":DVM", True),
+    "acquire_extra": ("acquire", None, False),
 }
+AREA_ONLY: dict[str, set[str]] = {"acquire_extra": {"amode", "mmanagement", "mode", "resolution", "numacq", "srate"}}
 
 
 class AreasMixin(SurfaceMixin):
@@ -163,11 +169,13 @@ class AreasMixin(SurfaceMixin):
         if area not in AREAS:
             raise ValueError(f"unknown area {area!r}; one of {', '.join(AREAS)}")
         gname, on_cmd, needs_on = AREAS[area]
+        if area in AREA_ONLY and settings and not set(settings) <= AREA_ONLY[area]:
+            raise ValueError(f"{area}: settings are {sorted(AREA_ONLY[area])}; use sds_set_acquisition for the rest")
         plan = self._plan(gname, settings)
         if enabled is not None:
             if on_cmd is None:
                 raise ValueError(f"{area} has no on/off switch")
-            self._require_verified(f"{area} on/off")
+            self._require_verified(f"{area}.enable")
             self.write(f"{on_cmd} {onoff(bool(coerce_bool(enabled)))}")
         self._gwrite(plan)
         on = self._b(f"{on_cmd}?") if on_cmd else None
@@ -188,7 +196,10 @@ class AreasMixin(SurfaceMixin):
             if mode.upper().startswith("ADV"):
                 out["advanced"] = self._gread("measure.adv")
             return out
-        out["settings"] = self._gread(gname, skip=skip)
+        if area == "counter" and self.query(":COUN:MODE?").strip().upper() != "TOTALIZER" and not \
+                self.query(":COUN:MODE?").strip().upper().startswith("TOT"):
+            skip |= {k for k in group(gname).keys(False) if k.startswith("totalizer_")}
+        out["settings"] = self._gread(gname, skip=skip, only=AREA_ONLY.get(area))
         if area == "search" and on:
             mode = canon_reply(out["settings"].get("mode", ""), ("EDGE", "SLOPe", "PULSe", "INTerval", "RUNT"))
             if mode in ("EDGE", "SLOPe", "PULSe", "INTerval", "RUNT"):
@@ -217,7 +228,7 @@ class AreasMixin(SurfaceMixin):
                                      "operation first")
         plan = self._plan("function", settings, n)
         if enabled is not None:
-            self._require_verified(f"function {n} on/off")
+            self._require_verified("math.enable")
             self.write(f":FUNC{n} {onoff(bool(coerce_bool(enabled)))}")
         self._gwrite(plan)
         on = self._b(f":FUNC{n}?")

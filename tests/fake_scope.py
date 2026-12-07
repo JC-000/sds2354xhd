@@ -160,8 +160,17 @@ _ENTRIES += [
     ("MEASure:MODE", "SIMPle", ("SIMPle", "ADVanced"), True),
     ("MEASure:SIMPle:SOURce", "C1", _OFF_ON_CH, True),
     ("MEASure:ADVanced:STATus", False, "bool", True),
-    ("CURSor:MODE", "MANual,X", "str", False),
-    ("CURSor:SOURce", "C1", _OFF_ON_CH, True),
+    ("MEASure:ADVanced:STATistics", False, "bool", True),
+    ("CURSor", False, "bool", True),
+    ("CURSor:TAGStyle", "FOLLowing", ("FIXed", "FOLLowing"), True),
+    ("CURSor:XREFerence", "DELay", ("DELay", "POSition"), True),
+    ("CURSor:YREFerence", "OFFSet", ("OFFSet", "POSition"), True),
+    ("CURSor:MODE", "MANual,X", "str", True),
+    ("CURSor:SOURce1", "C1", _OFF_ON_CH, True),
+    ("CURSor:SOURce2", "C1", _OFF_ON_CH, True),
+    ("CURSor:X1", -2e-6, "float", True), ("CURSor:X2", 2e-6, "float", True),
+    ("CURSor:Y1", -1.0, "float", True), ("CURSor:Y2", 1.0, "float", True),
+    ("CURSor:XDELta", 4e-6, "float", False), ("CURSor:YDELta", 2.0, "float", False),
     ("DISPlay:TYPE", "VECTor", "str", True),
     ("DISPlay:GRID", "FULL", "str", True),
     ("DISPlay:INTensity", 50, "int", True),
@@ -178,8 +187,8 @@ _ENTRIES += [
     ("FUNCtion1:OPERation", "ADD", "str", True),
     ("FUNCtion1:SOURce", "C1", _OFF_ON_CH, True),
     ("SYSTem:VERSion", "1999.0", "str", False),
-    ("SYSTem:DATE", "20000101", "str", False),
-    ("SYSTem:TIME", "000000", "str", False),
+    ("SYSTem:DATE", "20000101", "str", True),
+    ("SYSTem:TIME", "000000", "str", True),
     ("SYSTem:LANGuage", "ENGLish", "str", True),
     ("SYSTem:BUZZer", True, "bool", True),
     ("WAVeform:SOURce", "C1", _OFF_ON_CH, True),
@@ -228,6 +237,11 @@ class FakeScope(Transport):
         self.wedge_cause: str | None = None
         self.ignore_timebase_writes = 0  # timebase scale writes silently ignored (settling)
         self.wedge_delay = 0  # commands still answered after the -200 of a cursor wedge
+        self.stored: list[str] = []  # SAVE/RECall commands received
+        self.cleared = 0
+        self.selfcal_started = False
+        self.wave = {"WVTP": "SINE", "FRQ": "1000", "AMP": "3", "OFST": "0"}
+        self.wave_output = False
         self.generic: dict[tuple, str] = {}  # values written to queries that only the defaults fixture knows
         self.levels: dict[str, float] = {}  # source,level style settings (PATTern/DELay LEVel)
 
@@ -353,11 +367,18 @@ class FakeScope(Transport):
             return None
         if header_matches("SYSTem:ERRor", mnemonics) and is_query:
             return (self.errors.pop(0) if self.errors else '0,"No error"').encode() + b"\n"
-        if header_matches("CURSor", mnemonics, prefix=True) and is_query and not header_matches(
-                "CURSor:MODE", mnemonics) and not header_matches("CURSor:SOURce", mnemonics):
-            # observed on the real scope: IXDelta?/MITem? with cursors off
-            self._wedge("cursor value query while cursors are off", delay=self.wedge_delay)
+        if header_matches("CURSor", mnemonics, prefix=True) and is_query and not self.state["CURSor"] \
+                and not any(header_matches(f"CURSor:{x}", mnemonics) for x in ("TAGStyle", "XREFerence", "YREFerence")) \
+                and not header_matches("CURSor", mnemonics):
+            # observed on the real scope: IXDelta?/MITem? with cursors off (the others are assumed alike)
+            self._wedge("cursor value or setting query while cursors are off", delay=self.wedge_delay)
             return None
+        computed = self._computed_query(mnemonics, is_query, args, command)
+        if computed is not NotImplemented:
+            return computed
+        sdg = self._sdg(command, mnemonics, is_query, args)
+        if sdg is not NotImplemented:
+            return sdg
         if header_matches("AUToset", mnemonics) and not is_query:
             return None
         if header_matches("RECall:FDEFault", mnemonics) and not is_query:
@@ -422,6 +443,97 @@ class FakeScope(Transport):
             return g
         return self._undefined(command, is_query)
 
+    def _gq(self, query: str) -> str:
+        mn, _, _ = header_parts(query)
+        r = self._generic(mn, True, "", query)
+        return r.decode().strip() if isinstance(r, bytes) else ""
+
+    def _on(self, name: str) -> bool:
+        if name in self.state:
+            return bool(self.state[name])
+        return self._gq(f":{name}?").upper() == "ON"
+
+    def _computed_query(self, mnemonics, is_query, args, command):
+        """Value/result queries of features that must be on (assumed to hang when off, like the observed cursor
+        case) and the one-off commands of the surface tools."""
+        n = tuple(a for a, _ in _norm(mnemonics))
+        digits = [d for _, d in _norm(mnemonics)]
+        if is_query and len(n) == 4 and n[0].startswith("MEAS") \
+                and n[1].startswith("ADV") and re.fullmatch(r"P", n[2]) and n[3].startswith(("VAL", "STAT", "SHI")):
+            k = digits[2]
+            ok = self.state["MEASure"] and self._gq(":MEAS:ADV:LIN?") != "" and self.state["MEASure:MODE"] == "ADVanced" \
+                and self._gq(f":MEASure:ADVanced:P{k}?").upper() == "ON"
+            if n[3].startswith("STAT"):
+                ok = ok and bool(self.state["MEASure:ADVanced:STATistics"])
+            if not ok:
+                self._wedge("advanced measurement value/statistics query with the feature off (assumed)")
+                return None
+            return (b"1.50E+00\n" if n[3].startswith("VAL") else b"1.50E+00\n")
+        if is_query and len(n) == 2 and n[0].startswith("MTES") and n[1].startswith("COUN"):
+            if not self.state["MTESt"]:
+                self._wedge("mask test counters with mask test off (assumed)")
+                return None
+            return b"0\n"
+        if is_query and len(n) == 2 and n[0].startswith("SEAR") and n[1].startswith(("COUN", "EVEN")):
+            if not self.state["SEARch"]:
+                self._wedge("search result query with search off (assumed)")
+                return None
+            return b"3\n" if n[1].startswith("COUN") else b"1\n"
+        if is_query and len(n) == 2 and n[0].startswith("HIST") and n[1].startswith(("FRAM", "TIME", "LIST")):
+            if not self._on("HISTORy"):
+                self._wedge("history frame/time/list query with history off (assumed)")
+                return None
+            return b"1\n" if n[1].startswith("FRAM") else b"07:48:09.253827\n"
+        if is_query and len(n) == 3 and n[0].startswith("DEC") and n[1].startswith("BUS") and n[2].startswith("RES"):
+            if not self._on("DECode") or not self._on(f"DECode:BUS{digits[1]}"):
+                self._wedge("decode result query with decode off (assumed)")
+                return None
+            return b"\n"
+        if is_query and len(n) == 4 and n[0].startswith("FUNC") and n[2].startswith("FILT") and n[3].startswith(("HFR", "LFR")):
+            self.push_error(-200, "Execution error")  # measured: HFRequency? with a non-filter operator
+            return None
+        if not is_query and len(n) == 3 and n[0].startswith("MTES") and n[1].startswith("MASK") and n[2].startswith("CRE"):
+            self.stored.append(command)
+            return None
+        if not is_query and len(n) == 2 and n[0].startswith("SYST") and n[1].startswith("SELFC"):
+            self.selfcal_started = True
+            return None
+        if is_query and len(n) == 2 and n[0].startswith("SYST") and n[1].startswith("SELFC"):
+            return b"DONE\n"
+        if not is_query and len(n) == 2 and n[0].startswith(("SAVE", "RECA")) and not n[1].startswith("FDEF"):
+            self.stored.append(command)
+            return None
+        if not is_query and ((len(n) == 2 and n[0].startswith("ACQ") and n[1].startswith("CSW"))
+                             or (len(n) == 2 and n[0].startswith("DISP") and n[1].startswith("CLE"))):
+            self.cleared += 1
+            return None
+        return NotImplemented
+
+    def _sdg(self, command, mnemonics, is_query, args):
+        """The SDG-style generator commands (`C1:BSWV?`): answered on the real unit although *OPT? lists no option."""
+        if not mnemonics or not re.fullmatch(r"C1", mnemonics[0].upper()) or len(mnemonics) != 2:
+            return NotImplemented
+        which = mnemonics[1].upper()
+        if which.startswith("BSWV") or which.startswith("BASIC"):
+            if is_query:
+                v = self.wave
+                return (f"C1:BSWV WVTP,{v['WVTP']},FRQ,{v['FRQ']}HZ,PERI,0.001S,AMP,{v['AMP']}V,AMPVRMS,1.0605Vrms,"
+                        f"MAX_OUTPUT_AMP,6V,OFST,{v['OFST']}V,HLEV,1.5V,LLEV,-1.5V,PHSE,0\n").encode()
+            items = [x.strip() for x in args.split(",")]
+            for k, v in zip(items[::2], items[1::2]):
+                self.wave[k.upper()] = v
+            return None
+        if which.startswith("OUTP"):
+            if is_query:
+                return f"C1:OUTP {'ON' if self.wave_output else 'OFF'},LOAD,HZ,PLRT,NOR\n".encode()
+            self.wave_output = args.split(",")[0].strip().upper() == "ON"
+            return None
+        if is_query and which.startswith("ARWV"):
+            return b"C1:ARWV INDEX,2,NAME,StairUp\n"
+        if is_query and which.startswith("SYNC"):
+            return b"C1:SYNC OFF,TYPE,CH1\n"
+        return NotImplemented
+
     @staticmethod
     def _is_hang_setter(mnemonics, is_query) -> bool:
         if is_query:
@@ -444,6 +556,11 @@ class FakeScope(Transport):
             if ok:
                 hit = key, default
                 break
+        if hit is None:  # a numbered item the matrix only sampled (P3 when P1, P2 and P12 were asked)
+            for key, (mn, default) in _GENERIC.items():
+                if len(key) == len(norm) and all(kn == cn or (len(cn) >= 3 and kn.startswith(cn)) for (kn, _), (cn, _) in zip(key, norm)):
+                    hit = key, default
+                    break
         if hit is None:
             return NotImplemented
         key, default = hit
@@ -489,6 +606,12 @@ class FakeScope(Transport):
             if not mnemonics or not mnemonics[0][-1:] == m.group(2):
                 return False
             return header_matches(m.group(1) + "<n>" + m.group(3), mnemonics)
+        parts = pattern.split(":")
+        if parts and re.fullmatch(r"[A-Za-z]+\d", parts[-1]) and len(mnemonics) == len(parts):
+            # a numbered leaf such as CURSor:SOURce1: the digit must agree
+            if mnemonics[-1][-1:] != parts[-1][-1]:
+                return False
+            return header_matches(":".join(parts[:-1] + [parts[-1][:-1] + "<n>"]), mnemonics)
         return header_matches(pattern, mnemonics)
 
     def _undefined(self, command: str, is_query: bool) -> None:

@@ -337,3 +337,16 @@ did no harm).
   read-back and a note when it differs from the request.
 - Setters verified live (before the hang): PULSe polarity, limit, tupper, level, coupling, nreject; SLOPe slope,
   limit, tupper, tlower, hlevel, llevel. Everything else is listed as unverified in docs/surface-status.md.
+
+## Implemented from the guide, not yet verified on hardware (status table: docs/surface-status.md)
+
+Everything below is refused by the tools until it has been sent live once (accepted, read back, health check):
+the setters of every spec-driven group except the twelve verified trigger fields; decode on/off, protocol and
+settings; math on/off and settings; measurement setup, advanced items and statistics; search, mask test, history,
+digital, counter and DVM settings; cursors; references; mask creation; storage (internal setup slots, local
+waveform files); `:SYSTem:DATE` and `:SYSTem:TIME` (assumed `YYYYMMDD` and `HHMMSS`, the shapes of the replies;
+the guide's text for TIME says 8 digits); the generator (`C1:BSWV`, `C1:OUTP`). Value and result queries are
+gated and were not sent at all: advanced measurement values and statistics, mask counts, search count and event,
+history frame and time, decode results, cursor values (`IXDelta?` and `MITem?` are never sent by any tool). The
+reply shapes of those queries are unknown; the fake invents plausible ones (marked assumed in tests/fake_scope.py).
+Self-calibration is implemented behind `confirm=true` and has never been run.

@@ -1,0 +1,219 @@
+"""Advanced measurements, cursors, references, mask test, search/history results, storage, clock, wavegen."""
+
+import pytest
+
+from fake_scope import FakeScope
+from siglent_sds2354xhd.errors import NotAllowed, NotConfirmed, ScopeError
+from siglent_sds2354xhd.extras import parse_sdg
+from siglent_sds2354xhd.scope import Scope
+
+
+def mk(allow=False):
+    fake = FakeScope()
+    s = Scope(fake, sleep=lambda x: None, liveness_timeout=0.01)
+    s.allow_unverified = allow
+    return fake, s
+
+
+# ---------------------------------------------------------------- advanced measurements
+def test_advanced_state_reads_item_details_only_for_items_that_are_on():
+    fake, s = mk()
+    st = s.advanced_state()
+    assert st["lines"] == 12 and len(st["items"]) == 12
+    for it in st["items"]:
+        assert ("type" in it) == it["enabled"]
+    assert not fake.wedged and fake.errors == []
+
+
+@pytest.mark.parametrize("prep", ["measure off", "simple mode", "item off", "source off"])
+def test_advanced_values_are_refused_unless_every_gate_holds_and_nothing_is_sent(prep):
+    fake, s = mk()
+    fake.state["MEASure"] = prep != "measure off"
+    fake.state["MEASure:MODE"] = "SIMPle" if prep == "simple mode" else "ADVanced"
+    fake.generic[(("MEASURE", ""), ("ADVANCED", ""), ("P", "1"))] = "OFF" if prep == "item off" else "ON"
+    if prep == "source off":
+        fake.state["CHANnel1:SWITch"] = False
+    with pytest.raises(NotAllowed):
+        s.advanced_values([1])
+    assert not any(c.endswith("VAL?") for c in fake.commands()) and not fake.wedged
+
+
+def test_advanced_values_with_everything_on_and_statistics_gate():
+    fake, s = mk()
+    fake.state["MEASure"] = True
+    fake.state["MEASure:MODE"] = "ADVanced"
+    fake.generic[(("MEASURE", ""), ("ADVANCED", ""), ("P", "1"))] = "ON"
+    out = s.advanced_values([1])
+    assert out["values"]["P1"] == {"source": "C1", "value": 1.5}
+    with pytest.raises(NotAllowed, match="statistics"):
+        s.advanced_values([1], ["MEAN"])
+    fake.state["MEASure:ADVanced:STATistics"] = True
+    out = s.advanced_values([1], ["MEAN", "COUNt"])
+    assert set(out["statistics"]["P1"]) == {"MEAN", "COUNt"} and not fake.wedged
+
+
+def test_advanced_config_is_unverified_and_validates_sources_when_allowed():
+    fake, s = mk()
+    with pytest.raises(NotAllowed, match="unverified"):
+        s.advanced_config([{"item": 1, "type": "PKPK"}])
+    s.allow_unverified = True
+    with pytest.raises(ScopeError, match="is off"):
+        s.advanced_config([{"item": 1, "source1": "C2"}])
+    with pytest.raises(ValueError):
+        s.advanced_config([{"item": 13, "type": "PKPK"}])
+    with pytest.raises(ValueError):
+        s.advanced_config([{"item": 1, "type": "NOPE"}])
+    assert fake.writes() == []
+
+
+# -------------------------------------------------------------------------- cursors
+def test_cursor_state_reads_mode_only_while_on_and_values_are_gated():
+    fake, s = mk()
+    st = s.cursor_state()
+    assert st["enabled"] is False and "mode" not in st
+    assert not fake.wedged
+    with pytest.raises(NotAllowed, match="cursors are off"):
+        s.cursor_values()
+    assert not any(c.startswith((":CURS:X1", ":CURS:X2")) or "XDEL" in c for c in fake.commands()) and not fake.wedged
+
+
+def test_cursor_values_need_manual_mode_and_sources_on_and_never_send_the_hanging_queries():
+    fake, s = mk()
+    fake.state["CURSor"] = True
+    fake.state["CURSor:MODE"] = "TRACk"
+    with pytest.raises(NotAllowed, match="manual"):
+        s.cursor_values()
+    fake.state["CURSor:MODE"] = "MANual,XY"
+    fake.state["CURSor:SOURce2"] = "C2"
+    with pytest.raises(NotAllowed, match="not a channel that is on"):
+        s.cursor_values()
+    fake.state["CURSor:SOURce2"] = "C1"
+    out = s.cursor_values()
+    assert set(out) >= {"x1", "x2", "xdel", "y1", "y2", "ydel"}
+    sent = " ".join(fake.commands()).upper()
+    assert "IXD" not in sent and "MIT" not in sent and not fake.wedged
+
+
+def test_cursor_config_refuses_changes_while_off_and_when_unverified():
+    fake, s = mk()
+    with pytest.raises(NotAllowed, match="unverified"):
+        s.cursor_config(enabled=True)
+    s.allow_unverified = True
+    with pytest.raises(ScopeError, match="cursors are off"):
+        s.cursor_config(mode="MANual")
+    s.cursor_config(enabled=True, mode="MANual", axis="X", source1="C1", x1=-1e-6)
+    assert fake.state["CURSor"] is True and not fake.wedged
+    with pytest.raises(ValueError):
+        s.cursor_config(mode="TRACk", axis="X")
+
+
+# ---------------------------------------------------------------- references, mask, search, history
+def test_reference_state_and_save_gating():
+    fake, s = mk()
+    st = s.reference_state()
+    assert set(st) == {"A", "B", "C", "D"} and st["A"]["source"]
+    with pytest.raises(NotAllowed, match="unverified"):
+        s.reference_config("A", scale=1.0)
+    s.allow_unverified = True
+    with pytest.raises(ScopeError, match="is off"):
+        s.reference_config("A", save_from="C2")
+    with pytest.raises(ValueError):
+        s.reference_config("E")
+    assert fake.writes() == []
+
+
+def test_mask_search_history_results_are_gated_on_their_feature():
+    fake, s = mk()
+    for call in (s.mask_counts, s.search_results, s.history_frames):
+        with pytest.raises(NotAllowed, match="switched off"):
+            call()
+    assert not fake.wedged and not any(k in " ".join(fake.commands()) for k in ("COUN?", "EVEN?", "FRAM?", "TIME?"))
+    fake.state["MTESt"] = fake.state["SEARch"] = True
+    assert s.mask_counts()["counts"] and s.search_results()["count"] == 3
+    fake.generic[(("HISTORY", ""),)] = "ON"
+    assert s.history_frames()["frame"] == 1
+    fake.state["CHANnel1:SWITch"] = False
+    with pytest.raises(NotAllowed, match="not a channel"):
+        s.mask_counts()
+
+
+def test_mask_create_validates_margins_and_needs_mask_test_on():
+    fake, s = mk(allow=True)
+    with pytest.raises(ValueError):
+        s.mask_create(0.01, 1)
+    with pytest.raises(ScopeError, match="off"):
+        s.mask_create(0.8, 0.08)
+    fake.state["MTESt"] = True
+    s.mask_create(0.8, 0.08)
+    assert ":MTES:MASK:CRE 0.80,0.08" in fake.commands()
+
+
+# ------------------------------------------------------------------------------ storage
+def test_storage_needs_confirm_then_is_unverified_then_stays_internal():
+    fake, s = mk()
+    for call in (lambda: s.save_setup(3), lambda: s.recall_setup(3), lambda: s.save_waveform("C1", "x")):
+        with pytest.raises(NotConfirmed):
+            call()
+    with pytest.raises(NotAllowed, match="unverified"):
+        s.save_setup(3, confirm=True)
+    s.allow_unverified = True
+    s.save_setup(3, confirm=True)
+    s.recall_setup(4, confirm=True)
+    r = s.save_waveform("C1", "trace_1", "csv", confirm=True)
+    assert r["saved"] == "local/trace_1.csv"
+    assert fake.stored == [":SAVE:SET INT,3", ":RECall:SET INT,4", ':SAVE:CSV "local/trace_1.csv",C1']
+    for bad in ("../x", "a b", "U-disk0/x", "x" * 40, ""):
+        with pytest.raises(ValueError):
+            s.save_waveform("C1", bad, confirm=True)
+    with pytest.raises(ValueError):
+        s.save_setup(11, confirm=True)
+    assert all("U-disk" not in c and "net_storage" not in c for c in fake.stored)
+
+
+# --------------------------------------------------------------------- clock, self-cal
+def test_set_clock_writes_host_time_and_reports_before_after():
+    from datetime import datetime
+
+    fake, s = mk()
+    with pytest.raises(NotAllowed):
+        s.set_clock()
+    s.allow_unverified = True
+    now = datetime(2030, 5, 6, 7, 8, 9)
+    out = s.set_clock(now)
+    assert out["before"] == {"date": "20000101", "time": "000000"}
+    assert out["after"] == {"date": "20300506", "time": "070809"} and out["difference_s"] == 0
+    assert ":SYST:DATE 20300506" in fake.commands() and ":SYST:TIME 070809" in fake.commands()
+
+
+def test_self_calibration_needs_confirm_and_states_its_preconditions():
+    fake, s = mk()
+    with pytest.raises(NotConfirmed, match="30 minutes.*disconnected"):
+        s.self_calibrate()
+    assert not fake.selfcal_started and fake.writes() == []
+
+
+# ------------------------------------------------------------------------------ wavegen
+def test_wavegen_status_parses_the_sdg_replies():
+    fake, s = mk()
+    st = s.wavegen_status()
+    assert st["basic_wave"]["values"]["WVTP"] == "SINE" and st["output_on"] is False
+    assert parse_sdg("C1:OUTP OFF,LOAD,HZ,PLRT,NOR")["flags"][:1] == ["OFF"]
+
+
+def test_wavegen_limits_confirmation_and_unverified_refusal():
+    fake, s = mk()
+    with pytest.raises(NotAllowed, match="unverified"):
+        s.wavegen_config(waveform="SINE")
+    s.allow_unverified = True
+    for kw in ({"amplitude_vpp": 6.0}, {"amplitude_vpp": 0}, {"frequency_hz": 5e6}, {"offset_v": 3}, {"waveform": "TRIANGLE"},
+               {"load": "75"}):
+        with pytest.raises(ValueError):
+            s.wavegen_config(**kw)
+    with pytest.raises(NotConfirmed):
+        s.wavegen_config(output=True)
+    assert fake.writes() == []
+    st = s.wavegen_config(waveform="SINE", frequency_hz=1000, amplitude_vpp=1, offset_v=0)
+    assert fake.wave["AMP"] == "1" and st["output_on"] is False
+    st = s.wavegen_config(output=True, confirm_output_load=True)
+    assert st["output_on"] is True
+    assert s.wavegen_config(output=False)["output_on"] is False

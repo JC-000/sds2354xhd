@@ -37,10 +37,10 @@ from .blocks import extract_png, parse_block
 from .errors import (BlockError, CommandRejected, InstrumentUnresponsive, NoReply, NotAllowed, NotConfirmed,
                      ScopeError, SdsError)
 from .safety import check_raw
-from .scpi import (ScpiError, canon_reply, choose, fmt_num, onoff, parse_bool, parse_error,
+from .scpi import (MEASURE_ITEMS, ScpiError, canon_reply, choose, fmt_num, onoff, parse_bool, parse_error,
                    parse_float, parse_float_or_none, parse_int, quote, unquote)
 
-from .surface import AreasMixin
+from .extras import ExtrasMixin
 from .transport import Transport, open_transport
 from .wavedesc import decode_preamble
 from .waveform import Waveform, decode_samples
@@ -70,15 +70,6 @@ AVERAGE_COUNTS = (4, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192)
 ERES_BITS = (0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0)
 WIDTHS = ("BYTE", "WORD")
 STOPPED_STATES = ("STOP", "FSTOP")
-
-# Simple-mode measurement items, guide EN11D pp.278-280.
-MEASURE_ITEMS = (
-    "PKPK", "MAX", "MIN", "AMPL", "TOP", "BASE", "MEAN", "CMEAN", "STDEV", "VSTD", "RMS", "CRMS",
-    "MEDIAN", "OVSN", "FPRE", "OVSP", "RPRE", "PER", "FREQ", "TMAX", "TMIN", "PWID", "NWID", "DUTY",
-    "NDUTY", "WID", "NBWID", "DELAY", "TIMEL", "RISE", "FALL", "RISE20T80", "FALL80T20", "CCJ",
-    "PAREA", "NAREA", "AREA", "ABSAREA", "CYCLES", "REDGES", "FEDGES", "EDGES", "PPULSES",
-    "NPULSES", "PACAREA", "NACAREA", "ACAREA", "ABSACAREA",
-)
 
 _MEM_DEPTH = re.compile(r"^\d+(\.\d+)?[kKmM]?$")
 _UNRESPONSIVE = ("the scope's SCPI processor is not answering (no reply to {what}, and then none to "
@@ -192,7 +183,7 @@ class TriggerState:
 
 
 @dataclass
-class Scope(AreasMixin):
+class Scope(ExtrasMixin):
     """One scope behind one transport. Not thread-safe: one command in flight."""
 
     transport: Transport
@@ -1260,6 +1251,13 @@ class Scope(AreasMixin):
     def _gate(self, gate: str | None) -> None:
         if gate == "trig_edge" and self.query(":TRIG:TYPE?").strip().upper() != "EDGE":
             raise NotAllowed("edge-trigger settings are only queried while the trigger type is EDGE")
+        if gate and gate.startswith("trigtype:"):
+            want = gate.split(":", 1)[1].upper()
+            if self.query(":TRIG:TYPE?").strip().upper() not in (want, want[:4]):
+                raise NotAllowed(f"{want.lower()} trigger settings are only queried while that trigger type is selected")
+        if gate and gate.startswith("on:"):
+            if not self._b(f":{gate.split(':', 1)[1]}?"):
+                raise NotAllowed(f"{gate.split(':', 1)[1]} is off: its settings are only queried while it is on")
         if gate == "dvm":
             if not self._b(":DVM?"):
                 raise NotAllowed("the DVM reading is only queried while the DVM is on")

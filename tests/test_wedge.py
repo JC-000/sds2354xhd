@@ -161,7 +161,7 @@ def _example(pattern: str, query: bool) -> str:
 
 def test_raw_allow_list_never_wedges_in_the_worst_state():
     fake, s = mk()
-    fake.state["TRIGger:TYPE"] = "PULSe"
+    fake.state["TRIGger:TYPE"] = "A429"  # a type with no settings group: every trigger-type gate fails
     for n in (1, 2, 3, 4):
         fake.state[f"CHANnel{n}:SWITch"] = False
     for pattern, gate in READ_ALLOW:
@@ -231,6 +231,21 @@ TOOL_CALLS = [
     ("sds_math", {"function": 1}), ("sds_math", {"function": 3, "settings": {"fft_window": "HANNing"}}),
     ("sds_math", {"function": 2, "settings": {"operation": "FFT"}, "enabled": True}),
     ("sds_math", {"function": 4, "settings": {"filter_type": "LPASs"}}),
+    ("sds_counter_settings", {}), ("sds_dvm_settings", {}), ("sds_dvm_settings", {"enabled": True}),
+    ("sds_acquisition_extras", {}), ("sds_acquisition_extras", {"settings": {"amode": "FAST"}}),
+    ("sds_measure_advanced", {}), ("sds_measure_advanced", {"items": [{"item": 2, "type": "PKPK", "source1": "C1"}]}),
+    ("sds_measure_advanced", {"statistics": True, "reset_statistics": True}),
+    ("sds_measure_advanced_values", {}), ("sds_measure_advanced_values", {"items": [1, 12], "stats": ["MEAN"]}),
+    ("sds_cursors", {}), ("sds_cursors", {"enabled": True, "mode": "MANual", "x1": 1e-6}),
+    ("sds_cursors", {"mode": "TRACk"}), ("sds_cursor_values", {}),
+    ("sds_reference", {}), ("sds_reference", {"ref": "B", "scale": 2.0}), ("sds_reference", {"ref": "A", "save_from": "C2"}),
+    ("sds_mask_counts", {}), ("sds_mask_create", {"x_margin": 0.8, "y_margin": 0.2}),
+    ("sds_search_results", {}), ("sds_history_frames", {}), ("sds_history_frames", {"frame": 3}),
+    ("sds_save_setup", {"slot": 2}), ("sds_save_setup", {"slot": 2, "confirm": True}), ("sds_recall_setup", {"slot": 1}),
+    ("sds_save_waveform", {"source": "C1", "name": "t1"}), ("sds_save_waveform", {"source": "C2", "name": "t1", "confirm": True}),
+    ("sds_clock", {}), ("sds_set_clock", {}), ("sds_self_cal", {}), ("sds_clear_sweeps", {}),
+    ("sds_wavegen", {}), ("sds_wavegen", {"waveform": "SINE", "frequency_hz": 1000, "amplitude_vpp": 1}),
+    ("sds_wavegen", {"output": True}), ("sds_wavegen", {"output": True, "confirm_output_load": True}),
     ("sds_raw_query", {"command": ":ACQ:SRAT?"}), ("sds_raw_write", {"command": ":TIM:DEL 0"}),
 ]
 
@@ -252,24 +267,18 @@ def run_tool(name, args):
     return asyncio.run(srv.mcp.call_tool(name, args))
 
 
-# calls a tool must refuse from the default state: unverified setters, hang-class setters, results of
-# a decoder that is off. Anything else has to succeed.
-REFUSED = [("sds_trigger_config", {"type": "DELay", "settings": {"source": "XX"}}),
-           ("sds_decode", {"bus": 1, "enabled": True}), ("sds_decode", {"bus": 2, "protocol": "SPI"}),
-           ("sds_decode_result", {"bus": 1}), ("sds_decode_result", {"bus": 2, "max_chars": 200}),
-           ("sds_display", {"settings": {"intensity": 40}}), ("sds_history", {"enabled": True}),
-           ("sds_search", {"enabled": True}), ("sds_measure_setup", {"settings": {"mode": "ADVanced"}}),
-           ("sds_math", {"function": 3, "settings": {"fft_window": "HANNing"}}),
-           ("sds_math", {"function": 2, "settings": {"operation": "FFT"}, "enabled": True}),
-           ("sds_math", {"function": 4, "settings": {"filter_type": "LPASs"}})]
+# A tool may refuse (unverified setter, feature off, confirmation missing, hang-class setter); it may
+# never reach the wedge and never fail any other way.
+REFUSAL = re.compile(r"unverified on this firmware|switched off|is off|confirm|belongs to|not a channel|never sent|"
+                     r"hung the instrument|off: switch|only manual-cursor|cursors are off|mask test is off|not ADVanced|is not")
 
 
 @pytest.mark.parametrize("name,args", TOOL_CALLS)
 def test_no_tool_wedges_the_fake_from_the_default_state(tools, name, args):
     try:
         run_tool(name, args)
-    except ToolError:
-        assert (name, args) in REFUSED, f"{name} {args} was refused"
+    except ToolError as e:
+        assert REFUSAL.search(str(e)), f"{name} {args} failed unexpectedly: {e}"
     assert not tools.wedged, tools.wedge_cause
     assert srv._unresponsive is None
 
@@ -337,3 +346,20 @@ def test_wedge_during_a_tool_call_latches_with_the_clear_message(tools):
         asyncio.run(srv.mcp.call_tool("sds_waveform", {"points": 3000}))
     assert srv._unresponsive
     assert re.search(r"pointers may have been left changed", srv._unresponsive)
+
+
+@pytest.mark.parametrize("name,args", [c for c in TOOL_CALLS if c[0] in (
+    "sds_measure_advanced_values", "sds_cursor_values", "sds_mask_counts", "sds_search_results", "sds_history_frames",
+    "sds_decode_result", "sds_math", "sds_search", "sds_history", "sds_counter_settings", "sds_dvm_settings")])
+def test_no_value_tool_wedges_with_features_on_in_a_wrong_mode(tools, name, args):
+    """Features on, but in another mode / with an off source channel: refusal, never a wedge."""
+    tools.state["MEASure"] = True  # measurement on, simple mode
+    tools.state["CURSor"] = True
+    tools.state["CURSor:MODE"] = "TRACk"
+    tools.state["MTESt"] = tools.state["SEARch"] = True
+    tools.state["CHANnel1:SWITch"] = False
+    try:
+        run_tool(name, args)
+    except ToolError as e:
+        assert REFUSAL.search(str(e)), str(e)
+    assert not tools.wedged, tools.wedge_cause

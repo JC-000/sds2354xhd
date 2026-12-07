@@ -468,3 +468,31 @@ hung the instrument, never sent.
 | acquire | type | unverified |  |
 | search | mode | unverified |  |
 | search | copy | unverified |  |
+
+| Command | Status | Note |
+|---|---|---|
+| trigger.type | verified | all 22 types accepted and read back |
+| decode.enable | unverified | :DECode:BUS<n> ON|OFF |
+| decode.list_view | unverified | :DECode:LIST OFF|D1|D2 |
+| math.enable | unverified | :FUNCtion<n> ON|OFF |
+| mask_test.enable | unverified | :MTESt ON|OFF |
+| history.enable | unverified | :HISTory ON|OFF |
+| digital.enable | unverified | :DIGital ON|OFF |
+| search.enable | unverified | :SEARch ON|OFF |
+| advanced.config | unverified | :MEASure:ADVanced:P<n> and its TYPE/SOURce1/SOURce2 |
+| advanced.statistics | unverified | :MEASure:ADVanced:STATistics ON|OFF and :RESet |
+| cursor.config | unverified | :CURSor ON|OFF, :MODE, :SOURce1/2, :X1.. (tested last) |
+| reference.config | unverified | :REF<r>:LABel/:DATA:SCALe/:POSition |
+| reference.save | unverified | :REF<r>:DATA SAVE,<source> |
+| mask_test.create | unverified | :MTESt:MASK:CREate <x>,<y> |
+| history.frame | unverified | :HISTory:FRAMe <n> |
+| storage.save_setup | unverified | :SAVE:SETup INTernal,<n> |
+| storage.recall_setup | unverified | :RECall:SETup INTernal,<n> |
+| storage.save_waveform | unverified | :SAVE:BINary/CSV/REFerence to the internal local path |
+| system.set_clock | unverified | :SYSTem:DATE <YYYYMMDD> and :SYSTem:TIME <HHMMSS> |
+| system.self_calibrate | withheld | :SYSTem:SELFCal; needs confirm=true; never run on this unit |
+| display.clear_sweeps | unverified | :DISPlay:CLEar and :ACQuire:CSWeep |
+| counter.config | unverified | :COUNter extras: totalizer, statistics, level |
+| dvm.config | unverified | :DVM extras: hold, alarm, autorange |
+| wavegen.config | unverified | C1:BSWV waveform, frequency, amplitude, offset |
+| wavegen.output | unverified | C1:OUTP ON|OFF; needs confirm_output_load |

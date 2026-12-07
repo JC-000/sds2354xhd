@@ -1,0 +1,447 @@
+"""The rest of the instrument surface: advanced measurements, cursors, references, mask test, search and
+history results, internal storage, clock, self-calibration, wavegen status.
+
+Every setter here is looked up in `status.CMDS` and refused until it has been verified live on this unit
+(or `Scope.allow_unverified` is set by a live-test script). Every value, result or mode-specific query is
+preceded by a read of the owning feature's on/off (and mode, and source channel) and refused if it is
+not in force: on this firmware a computed-value query of a feature that is off can hang the instrument.
+"""
+
+from __future__ import annotations
+
+import re
+import time
+from datetime import datetime
+from typing import Any
+
+from .errors import NotAllowed, NotConfirmed, ScopeError
+from .groups import coerce_bool, source_name
+from .scpi import MEASURE_ITEMS as MEASURE_ITEMS_ADV
+from .scpi import canon_reply, choose, fmt_num, onoff, parse_float_or_none, quote
+from .surface import AreasMixin
+
+ADV_LINES = 12
+ADV_STATS = ("CURRent", "MEAN", "MAXimum", "MINimum", "STDev", "COUNt")
+CURSOR_MODES = ("TRACk", "MANual", "MEASure")
+CURSOR_AXES = ("X", "Y", "XY")
+REFS = ("A", "B", "C", "D")
+WAVEGEN_TYPES = ("SINE", "SQUARE", "RAMP", "PULSE", "NOISE", "DC")
+WAVEGEN_MAX_VPP = 5.0  # the generator's own idle setting is 3 Vpp with a 6 V maximum; stay well below
+WAVEGEN_MAX_HZ = 1e6  # conservative: the sine of a 350 MHz scope's generator is a few MHz at most
+_NAME = re.compile(r"[A-Za-z0-9_\-]{1,32}")
+
+
+def _item(n: int) -> int:
+    if isinstance(n, bool) or not isinstance(n, int) or not 1 <= n <= ADV_LINES:
+        raise ValueError(f"measurement item must be 1-{ADV_LINES}")
+    return n
+
+
+def _ref(ref: str) -> str:
+    r = str(ref).strip().upper().removeprefix("REF")
+    if r not in REFS:
+        raise ValueError("reference must be A, B, C or D")
+    return r
+
+
+def parse_sdg(text: str) -> dict[str, Any]:
+    """`C1:BSWV WVTP,SINE,FRQ,1000HZ,...` -> {"channel": "C1", "command": "BSWV", "values": {...}}."""
+    head, _, body = text.strip().partition(" ")
+    ch, _, cmd = head.partition(":")
+    items = [p.strip() for p in body.split(",")]
+    vals: dict[str, str] = {}
+    flags: list[str] = []
+    if cmd.upper().startswith("OUTP") and items:  # `OFF,LOAD,HZ,PLRT,NOR`: the state comes first, alone
+        flags.append(items.pop(0))
+    i = 0
+    while i < len(items):
+        if i + 1 < len(items) and re.fullmatch(r"[A-Z_]{2,16}", items[i]):
+            vals[items[i]] = items[i + 1]
+            i += 2
+        else:
+            flags.append(items[i])
+            i += 1
+    return {"channel": ch, "command": cmd, "flags": flags, "values": vals, "raw": text.strip()}
+
+
+class ExtrasMixin(AreasMixin):
+    # ------------------------------------------------- advanced measurements
+    def advanced_state(self) -> dict:
+        """Advanced measurement setup. The items' type and sources are read only for items that are on."""
+        out: dict[str, Any] = {"measure_enabled": self._b(":MEAS?"), "mode": self.query(":MEAS:MODE?").strip(),
+                               "lines": int(self._f(":MEAS:ADV:LIN?")),
+                               "statistics": self._b(":MEAS:ADV:STATistics?"), "items": []}
+        for n in range(1, min(ADV_LINES, out["lines"]) + 1):
+            on = self._b(f":MEAS:ADV:P{n}?")
+            item: dict[str, Any] = {"item": n, "enabled": on}
+            if on:
+                item["type"] = self.query(f":MEAS:ADV:P{n}:TYPE?").strip()
+                item["source1"] = self.query(f":MEAS:ADV:P{n}:SOUR1?").strip()
+                item["source2"] = self.query(f":MEAS:ADV:P{n}:SOUR2?").strip()
+            out["items"].append(item)
+        return out
+
+    def advanced_config(self, items: list[dict[str, Any]] | None = None, statistics: bool | None = None,
+                        reset_statistics: bool = False, settings: dict[str, Any] | None = None) -> dict:
+        """Configure advanced measurement items (`{"item": 1, "type": "PKPK", "source1": "C1", "enabled": true}`),
+        statistics on/off and reset, style. Sources must be channels that are on. Mode must be ADVanced."""
+        self._require_verified("advanced.config") if items else None
+        cmds: list[str] = []
+        for it in items or []:
+            n = _item(it.get("item"))
+            if "type" in it:
+                ty = str(it["type"]).strip().upper()
+                if ty not in MEASURE_ITEMS_ADV:
+                    raise ValueError(f"unknown measurement type {it['type']!r}")
+                cmds.append(f":MEAS:ADV:P{n}:TYPE {ty}")
+            for k, hdr in (("source1", "SOUR1"), ("source2", "SOUR2")):
+                if it.get(k) is not None:
+                    src = source_name(it[k])
+                    if not self._source_on(src):
+                        raise ScopeError(f"channel {src} is off: switch it on before measuring it")
+                    cmds.append(f":MEAS:ADV:P{n}:{hdr} {src}")
+            if "enabled" in it:
+                cmds.append(f":MEAS:ADV:P{n} {onoff(coerce_bool(it['enabled']))}")
+        if statistics is not None or reset_statistics:
+            self._require_verified("advanced.statistics")
+        if statistics is not None:
+            cmds.append(f":MEAS:ADV:STATistics {onoff(coerce_bool(statistics))}")
+        if reset_statistics:
+            cmds.append(":MEAS:ADV:STATistics:RESet")
+        plan = self._plan("measure.adv", settings) if settings else []
+        for c in cmds:
+            self.write(c)
+        self._gwrite(plan)
+        return self.advanced_state()
+
+    def _advanced_gate(self, n: int) -> str:
+        """Everything that must hold before a value of item n is asked for; returns its source."""
+        if not self._b(":MEAS?"):
+            raise NotAllowed("measurement is switched off: a value query for an off measurement can hang the scope")
+        if not self.query(":MEAS:MODE?").strip().upper().startswith("ADV"):
+            raise NotAllowed("measurement mode is not ADVanced")
+        if not self._b(f":MEAS:ADV:P{n}?"):
+            raise NotAllowed(f"measurement item P{n} is off: switch it on first")
+        src = self.query(f":MEAS:ADV:P{n}:SOUR1?").strip()
+        m = re.fullmatch(r"C([1-4])", src.upper())
+        f = re.fullmatch(r"F([1-4])", src.upper())
+        if m:
+            if not self._channel_on(int(m.group(1))):
+                raise NotAllowed(f"P{n} measures {src}, which is off")
+        elif f:
+            if not self._b(f":FUNC{f.group(1)}?"):
+                raise NotAllowed(f"P{n} measures {src}, which is off")
+        else:
+            raise NotAllowed(f"P{n} measures {src!r}, a source this driver does not read values for")
+        return src
+
+    def advanced_values(self, items: list[int] | None = None, stats: list[str] | None = None) -> dict:
+        """Values (and optionally statistics) of advanced items, each after its own gate."""
+        want = [_item(i) for i in (items or range(1, ADV_LINES + 1))]
+        stat_types = [choose(s, ADV_STATS, "statistic") for s in (stats or [])]
+        out: dict[str, Any] = {"values": {}, "statistics": {}, "skipped": {}}
+        if stat_types and not self._b(":MEAS:ADV:STATistics?"):
+            raise NotAllowed("statistics are switched off: a statistics query for an off feature can hang the scope")
+        for n in want:
+            try:
+                src = self._advanced_gate(n)
+            except NotAllowed as e:
+                if items:
+                    raise
+                out["skipped"][f"P{n}"] = str(e)
+                continue
+            out["values"][f"P{n}"] = {"source": src, "value": parse_float_or_none(self.query(f":MEAS:ADV:P{n}:VAL?"))}
+            for st in stat_types:
+                out["statistics"].setdefault(f"P{n}", {})[st] = parse_float_or_none(
+                    self.query(f":MEAS:ADV:P{n}:STAT? {st}"))
+        return out
+
+    # -------------------------------------------------------------- cursors
+    def cursor_state(self) -> dict:
+        """Cursor on/off and the always-answered style settings; mode and sources only while cursors are on."""
+        on = self._b(":CURS?")
+        out: dict[str, Any] = {"enabled": on, "tag_style": self.query(":CURS:TAGS?").strip(),
+                               "x_reference": self.query(":CURS:XREF?").strip(),
+                               "y_reference": self.query(":CURS:YREF?").strip()}
+        if on:
+            out["mode"] = self.query(":CURS:MODE?").strip()
+            out["source1"] = self.query(":CURS:SOUR1?").strip()
+            out["source2"] = self.query(":CURS:SOUR2?").strip()
+        return out
+
+    def cursor_config(self, enabled: bool | None = None, mode: str | None = None, axis: str | None = None,
+                      source1: str | None = None, source2: str | None = None, x1: float | None = None,
+                      x2: float | None = None, y1: float | None = None, y2: float | None = None) -> dict:
+        """Manual or track cursors. Order: sources and positions are only set while cursors are on and in the
+        mode they belong to (positions: MANual only)."""
+        any_arg = any(v is not None for v in (enabled, mode, axis, source1, source2, x1, x2, y1, y2))
+        if any_arg:
+            self._require_verified("cursor.config")
+        on = self._b(":CURS?")
+        will_on = on if enabled is None else bool(coerce_bool(enabled))
+        needs_on = any(v is not None for v in (mode, axis, source1, source2, x1, x2, y1, y2))
+        if needs_on and not will_on:
+            raise ScopeError("cursors are off: switch them on (enabled=true) before setting mode, sources or positions")
+        cmds: list[str] = []
+        if enabled is not None and enabled != on:
+            cmds.append(f":CURS {onoff(will_on)}")
+        if mode is not None:
+            m = choose(mode, CURSOR_MODES, "cursor mode")
+            if m == "MANual":
+                ax = choose(axis or "X", CURSOR_AXES, "cursor axis")
+                cmds.append(f":CURS:MODE MANual,{ax}")
+            else:
+                if axis is not None:
+                    raise ValueError("axis only applies to manual cursors")
+                cmds.append(f":CURS:MODE {m}")
+        elif axis is not None:
+            raise ValueError("axis needs mode='MANual'")
+        for k, hdr in ((source1, "SOUR1"), (source2, "SOUR2")):
+            if k is not None:
+                src = source_name(k)
+                if not self._source_on(src):
+                    raise ScopeError(f"channel {src} is off: switch it on before putting a cursor on it")
+                cmds.append(f":CURS:{hdr} {src}")
+        if any(v is not None for v in (x1, x2, y1, y2)):
+            if mode is not None:
+                manual = choose(mode, CURSOR_MODES, "cursor mode") == "MANual"
+            elif on:  # only a read of the mode while cursors are really on
+                manual = self.query(":CURS:MODE?").strip().upper().startswith("MAN")
+            else:
+                manual = False
+            if not manual:
+                raise ScopeError("positions x1/x2/y1/y2 belong to manual cursors: set mode='MANual' first")
+            for name, v in (("X1", x1), ("X2", x2), ("Y1", y1), ("Y2", y2)):
+                if v is not None:
+                    cmds.append(f":CURS:{name} {fmt_num(v)}")
+        for c in cmds:
+            self.write(c)
+        return self.cursor_state()
+
+    def cursor_values(self) -> dict:
+        """Manual-cursor positions and deltas, asked for only while cursors are on, in manual mode, with
+        both cursor sources on (this firmware hung on cursor value queries with cursors off). The
+        `:CURSor:IXDelta?` and `:CURSor:MITem?` queries are never sent by this method."""
+        if not self._b(":CURS?"):
+            raise NotAllowed("cursors are off: cursor value queries can hang the scope (switch them on first)")
+        mode = self.query(":CURS:MODE?").strip()
+        if not mode.upper().startswith("MAN"):
+            raise NotAllowed(f"cursor mode is {mode!r}: only manual-cursor values are read here")
+        for hdr in ("SOUR1", "SOUR2"):
+            src = self.query(f":CURS:{hdr}?").strip()
+            if not self._source_on(src):
+                raise NotAllowed(f"cursor source {src!r} is not a channel that is on")
+        axis = mode.split(",")[1].strip().upper() if "," in mode else "X"
+        out: dict[str, Any] = {"mode": mode}
+        names = []
+        if "X" in axis:
+            names += ["X1", "X2", "XDEL"]
+        if "Y" in axis:
+            names += ["Y1", "Y2", "YDEL"]
+        for nm in names:
+            out[nm.lower()] = parse_float_or_none(self.query(f":CURS:{nm}?"))
+        return out
+
+    # ----------------------------------------------------------- references
+    def reference_state(self) -> dict:
+        refs = {}
+        for r in REFS:
+            refs[r] = {"label": self._b(f":REF{r}:LAB?"), "label_text": self.query(f":REF{r}:LAB:TEXT?").strip().strip('"'),
+                       "source": self.query(f":REF{r}:DATA:SOUR?").strip(),
+                       "scale": self._f(f":REF{r}:DATA:SCAL?"), "position": self._f(f":REF{r}:DATA:POS?")}
+        return refs
+
+    def reference_config(self, ref: str, *, scale: float | None = None, position: float | None = None,
+                         label: bool | None = None, label_text: str | None = None,
+                         save_from: str | None = None) -> dict:
+        r = _ref(ref)
+        cmds = []
+        if scale is not None or position is not None or label is not None or label_text is not None:
+            self._require_verified("reference.config")
+        if scale is not None:
+            cmds.append(f":REF{r}:DATA:SCAL {fmt_num(scale)}")
+        if position is not None:
+            cmds.append(f":REF{r}:DATA:POS {fmt_num(position)}")
+        if label is not None:
+            cmds.append(f":REF{r}:LAB {onoff(coerce_bool(label))}")
+        if label_text is not None:
+            cmds.append(f":REF{r}:LAB:TEXT {quote(label_text)}")
+        if save_from is not None:
+            self._require_verified("reference.save")
+            src = source_name(save_from)
+            if not self._source_on(src):
+                raise ScopeError(f"channel {src} is off: switch it on before saving it as a reference")
+            cmds.append(f":REF{r}:DATA SAVE,{src}")
+        for c in cmds:
+            self.write(c)
+        return self.reference_state()[r]
+
+    # ------------------------------------------------------------ mask test
+    def mask_counts(self) -> dict:
+        """Pass/fail counts, asked for only while mask test is on and its source channel is on."""
+        if not self._b(":MTES?"):
+            raise NotAllowed("mask test is switched off: its counters can hang the scope when it is off")
+        src = self.query(":MTES:SOUR?").strip()
+        if not self._source_on(src):
+            raise NotAllowed(f"the mask test source {src!r} is not a channel that is on")
+        return {"source": src, "operating": self._b(":MTES:OPER?"), "counts": self.query(":MTES:COUN?").strip()}
+
+    def mask_create(self, x_margin: float, y_margin: float) -> dict:
+        """Create the mask from the current trace (`:MTESt:MASK:CREate <x>,<y>`, margins 0.08-4.00 divisions)."""
+        for v in (x_margin, y_margin):
+            if not 0.08 <= float(v) <= 4.0:
+                raise ValueError("mask margins are 0.08 to 4.00")
+        self._require_verified("mask_test.create")
+        if not self._b(":MTES?"):
+            raise ScopeError("mask test is off: switch it on before creating a mask")
+        self.write(f":MTES:MASK:CRE {float(x_margin):.2f},{float(y_margin):.2f}")
+        return self.area_config("mask_test")
+
+    # ---------------------------------------------------- search and history
+    def search_results(self) -> dict:
+        """Event count and the central event index, asked for only while search is on, with a channel source on."""
+        if not self._b(":SEAR?"):
+            raise NotAllowed("search is switched off: its result queries can hang the scope")
+        mode = canon_reply(self.query(":SEAR:MODE?"), ("EDGE", "SLOPe", "PULSe", "INTerval", "RUNT"))
+        src = self.query(f":SEAR:{mode[:4]}:SOUR?").strip()
+        if not self._source_on(src):
+            raise NotAllowed(f"the search source {src!r} is not a channel that is on")
+        return {"mode": mode, "source": src, "count": int(self._f(":SEAR:COUN?")), "event": int(self._f(":SEAR:EVEN?"))}
+
+    def history_frames(self, frame: int | None = None, timestamp: bool = True) -> dict:
+        """Number of the current history frame and its acquisition timestamp; only while history is on."""
+        if not self._b(":HIST?"):
+            raise NotAllowed("history is switched off: its frame and time queries can hang the scope")
+        if frame is not None:
+            if isinstance(frame, bool) or int(frame) < 1:
+                raise ValueError("frame must be a positive integer")
+            self._require_verified("history.frame")
+            self.write(f":HIST:FRAM {int(frame)}")
+        out: dict[str, Any] = {"frame": int(self._f(":HIST:FRAM?"))}
+        if timestamp:
+            out["time"] = self.query(":HIST:TIME?").strip()
+        return out
+
+    # ------------------------------------------------------------- storage
+    def save_setup(self, slot: int, confirm: bool = False) -> dict:
+        """Store the current setup in internal slot 1-10 (overwrites that slot)."""
+        if isinstance(slot, bool) or slot not in range(1, 11):
+            raise ValueError("setup slot must be 1-10")
+        if not confirm:
+            raise NotConfirmed(f"saving to internal setup slot {slot} overwrites what is stored there: pass confirm=True")
+        self._require_verified("storage.save_setup")
+        self.write(f":SAVE:SET INT,{slot}")
+        return {"saved": f"internal setup {slot}"}
+
+    def recall_setup(self, slot: int, confirm: bool = False) -> dict:
+        """Replace the current setup with internal slot 1-10."""
+        if isinstance(slot, bool) or slot not in range(1, 11):
+            raise ValueError("setup slot must be 1-10")
+        if not confirm:
+            raise NotConfirmed("recalling a stored setup replaces the current setup: pass confirm=True")
+        self._require_verified("storage.recall_setup")
+        self.write(f":RECall:SET INT,{slot}", check=True)
+        return {"recalled": f"internal setup {slot}"}
+
+    def save_waveform(self, source: str, name: str, fmt: str = "bin", confirm: bool = False) -> dict:
+        """Save a channel's waveform to the scope's INTERNAL local storage as `local/<name>.<ext>` (never a
+        USB disk or network path). Overwrites a file of the same name, so it needs confirm=True."""
+        if not _NAME.fullmatch(name):
+            raise ValueError("name: letters, digits, - and _ only (at most 32 characters)")
+        f = choose(fmt, ("bin", "csv", "ref"), "format").lower()
+        src = source_name(source)
+        if not confirm:
+            raise NotConfirmed("saving may overwrite a file of the same name in the scope's internal storage: pass confirm=True")
+        self._require_verified("storage.save_waveform")
+        if not self._source_on(src):
+            raise ScopeError(f"channel {src} is off: switch it on before saving it")
+        header = {"bin": "BIN", "csv": "CSV", "ref": "REF"}[f]
+        path = f"local/{name}.{f}"
+        self.write(f":SAVE:{header} {quote(path)},{src}")
+        return {"saved": path, "source": src}
+
+    # --------------------------------------------------------- clock, system
+    def clock(self) -> dict:
+        return {"date": self.query(":SYST:DATE?").strip(), "time": self.query(":SYST:TIME?").strip()}
+
+    def set_clock(self, now: datetime | None = None) -> dict:
+        """Set the scope's date and time to the host's local time (or `now`). The scope has no time-zone setting."""
+        self._require_verified("system.set_clock")
+        before = self.clock()
+        now = now or datetime.now()
+        self.write(f":SYST:DATE {now:%Y%m%d}")
+        self.write(f":SYST:TIME {now:%H%M%S}")
+        after = self.clock()
+        out: dict[str, Any] = {"before": before, "after": after, "requested": f"{now:%Y%m%d} {now:%H%M%S}"}
+        try:
+            got = datetime.strptime(after["date"] + after["time"][:6], "%Y%m%d%H%M%S")
+            out["difference_s"] = round((got - now).total_seconds())
+        except ValueError:
+            out["note"] = "the clock read-back is not in YYYYMMDD / HHMMSS form"
+        return out
+
+    def self_calibrate(self, confirm: bool = False) -> dict:
+        """Start self-calibration (`:SYSTem:SELFCal`). It needs the scope warmed up for at least 30 minutes
+        and EVERY input disconnected, takes minutes, and the instrument ignores its inputs meanwhile. Never run
+        on this unit by the developers."""
+        if not confirm:
+            raise NotConfirmed("self-calibration needs: at least 30 minutes of warm-up, every input and the probe "
+                               "compensation output disconnected, several minutes of exclusive use. Pass confirm=True "
+                               "only when the user has confirmed all of that")
+        self.slow_write(":SYST:SELFC", timeout=600.0)
+        return {"started": True, "status": self.query(":SYST:SELFC?").strip()}
+
+    def clear_sweeps(self) -> dict:
+        self._require_verified("display.clear_sweeps")
+        self.write(":ACQ:CSW")
+        return {"cleared": True}
+
+    # -------------------------------------------------------------- wavegen
+    def wavegen_status(self) -> dict:
+        """The generator's state through the SDG-style queries this firmware answers. They answered although
+        `*OPT?` lists no option: whether the generator can be used is a separate question (see sds_wavegen)."""
+        out: dict[str, Any] = {}
+        for key, q in (("basic_wave", "C1:BSWV?"), ("output", "C1:OUTP?"), ("arbitrary", "C1:ARWV?"), ("sync", "C1:SYNC?")):
+            out[key] = parse_sdg(self.query(q))
+        out["output_on"] = out["output"]["flags"][:1] == ["ON"] if out["output"]["flags"] else None
+        return out
+
+    def wavegen_config(self, *, waveform: str | None = None, frequency_hz: float | None = None,
+                       amplitude_vpp: float | None = None, offset_v: float | None = None,
+                       output: bool | None = None, load: str = "HZ", confirm_output_load: bool = False) -> dict:
+        """Basic-wave setup and output on/off. Amplitude is limited to WAVEGEN_MAX_VPP and frequency to
+        WAVEGEN_MAX_HZ; enabling the output needs `confirm_output_load` (the caller has been told what is
+        connected to the generator output and that it tolerates the level and load setting)."""
+        parts: list[str] = []
+        if waveform is not None:
+            parts += ["WVTP", choose(waveform, WAVEGEN_TYPES, "waveform").upper()]
+        if frequency_hz is not None:
+            if not 0 < float(frequency_hz) <= WAVEGEN_MAX_HZ:
+                raise ValueError(f"frequency must be above 0 and at most {WAVEGEN_MAX_HZ:g} Hz")
+            parts += ["FRQ", f"{float(frequency_hz):.6g}"]
+        if amplitude_vpp is not None:
+            if not 0 < float(amplitude_vpp) <= WAVEGEN_MAX_VPP:
+                raise ValueError(f"amplitude must be above 0 and at most {WAVEGEN_MAX_VPP:g} Vpp")
+            parts += ["AMP", f"{float(amplitude_vpp):.6g}"]
+        if offset_v is not None:
+            if abs(float(offset_v)) > WAVEGEN_MAX_VPP / 2:
+                raise ValueError(f"offset must be within +/-{WAVEGEN_MAX_VPP / 2:g} V")
+            parts += ["OFST", f"{float(offset_v):.6g}"]
+        ld = str(load).strip().upper()
+        if ld not in ("HZ", "50"):
+            raise ValueError("load is HZ (high impedance) or 50")
+        if parts:
+            self._require_verified("wavegen.config")
+        if output:
+            self._require_verified("wavegen.output")
+            if not confirm_output_load:
+                raise NotConfirmed("enabling the generator output needs confirm_output_load=True: confirm what is "
+                                   "connected to the output, that it tolerates the amplitude, and the load setting")
+        if parts:
+            self.write("C1:BSWV " + ",".join(parts))
+        if output is not None:
+            if not output:
+                self.write(f"C1:OUTP OFF,LOAD,{ld}")
+            else:
+                self.write(f"C1:OUTP ON,LOAD,{ld}")
+        return self.wavegen_status()

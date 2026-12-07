@@ -101,11 +101,13 @@ def coerce_bool(value: Any) -> bool:
 class GroupMixin:
     """Mixed into `Scope`; needs `query`, `write`, `_b`, `_source_on`."""
 
-    def _require_verified(self, what: str, verified: bool = False) -> None:
-        """Refuse a one-off setter that has not been verified live (see status.py)."""
-        if not verified and not getattr(self, "allow_unverified", False):
-            raise NotAllowed(f"{what}: unverified on this firmware (implemented from the programming guide, never "
-                             "sent to the instrument): refused until it has been verified live")
+    def _require_verified(self, cid: str) -> None:
+        """Refuse a one-off setter that has not been verified live (status.CMDS)."""
+        from .status import cmd_refusal
+
+        why = cmd_refusal(cid)
+        if why and not getattr(self, "allow_unverified", False):
+            raise NotAllowed(why)
 
     # ---------------------------------------------------------------- parse
     def _parse_value(self, f: Field, text: str) -> Any:

@@ -34,6 +34,36 @@ KNOWN_HANG: dict[tuple[str, str], str] = {
         "it is never sent"),
 }
 
+# One-off (non-group) commands. id -> (status, note). `withheld`: sendable only with the caller's explicit
+# confirm=True, deliberately never exercised on this unit (self-calibration). Ids not listed are unverified.
+CMDS: dict[str, tuple[str, str]] = {
+    "trigger.type": ("verified", "all 22 types accepted and read back"),
+    "decode.enable": ("unverified", ":DECode:BUS<n> ON|OFF"),
+    "decode.list_view": ("unverified", ":DECode:LIST OFF|D1|D2"),
+    "math.enable": ("unverified", ":FUNCtion<n> ON|OFF"),
+    "mask_test.enable": ("unverified", ":MTESt ON|OFF"),
+    "history.enable": ("unverified", ":HISTory ON|OFF"),
+    "digital.enable": ("unverified", ":DIGital ON|OFF"),
+    "search.enable": ("unverified", ":SEARch ON|OFF"),
+    "advanced.config": ("unverified", ":MEASure:ADVanced:P<n> and its TYPE/SOURce1/SOURce2"),
+    "advanced.statistics": ("unverified", ":MEASure:ADVanced:STATistics ON|OFF and :RESet"),
+    "cursor.config": ("unverified", ":CURSor ON|OFF, :MODE, :SOURce1/2, :X1.. (tested last)"),
+    "reference.config": ("unverified", ":REF<r>:LABel/:DATA:SCALe/:POSition"),
+    "reference.save": ("unverified", ":REF<r>:DATA SAVE,<source>"),
+    "mask_test.create": ("unverified", ":MTESt:MASK:CREate <x>,<y>"),
+    "history.frame": ("unverified", ":HISTory:FRAMe <n>"),
+    "storage.save_setup": ("unverified", ":SAVE:SETup INTernal,<n>"),
+    "storage.recall_setup": ("unverified", ":RECall:SETup INTernal,<n>"),
+    "storage.save_waveform": ("unverified", ":SAVE:BINary/CSV/REFerence to the internal local path"),
+    "system.set_clock": ("unverified", ":SYSTem:DATE <YYYYMMDD> and :SYSTem:TIME <HHMMSS>"),
+    "system.self_calibrate": ("withheld", ":SYSTem:SELFCal; needs confirm=true; never run on this unit"),
+    "display.clear_sweeps": ("unverified", ":DISPlay:CLEar and :ACQuire:CSWeep"),
+    "counter.config": ("unverified", ":COUNter extras: totalizer, statistics, level"),
+    "dvm.config": ("unverified", ":DVM extras: hold, alarm, autorange"),
+    "wavegen.config": ("unverified", "C1:BSWV waveform, frequency, amplitude, offset"),
+    "wavegen.output": ("unverified", "C1:OUTP ON|OFF; needs confirm_output_load"),
+}
+
 NOTES: dict[tuple[str, str], str] = {
     ("trigger.pulse", "tupper"): "accepted; the scope ignores it unless the limit mode uses it (read-back shows 2e-09)",
     ("trigger.slope", "tlower"): "accepted; clipped or ignored depending on limit mode and tupper",
@@ -57,6 +87,16 @@ def refusal(gname: str, key: str) -> str | None:
             "to the instrument): refused until it has been verified live")
 
 
+def cmd_refusal(cid: str) -> str | None:
+    """None if the one-off command may be sent, else why not. `withheld` commands are allowed here: their
+    callers demand an explicit confirm."""
+    st = CMDS.get(cid, ("unverified", ""))[0]
+    if st in ("verified", "withheld"):
+        return None
+    return (f"{cid}: unverified on this firmware (implemented from the programming guide, never sent to the "
+            "instrument): refused until it has been verified live")
+
+
 def table() -> str:
     """Markdown table of every writable field and its status."""
     rows = ["| Group | Setting | Status | Note |", "|---|---|---|---|"]
@@ -67,6 +107,9 @@ def table() -> str:
                 continue
             st = setter_status(name, f.key)
             rows.append(f"| {name} | {f.key} | {st} | {NOTES.get((name, f.key), '')} |")
+    rows += ["", "| Command | Status | Note |", "|---|---|---|"]
+    for cid, (st, note) in CMDS.items():
+        rows.append(f"| {cid} | {st} | {note} |")
     return "\n".join(rows) + "\n"
 
 

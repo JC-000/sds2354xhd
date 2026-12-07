@@ -37,6 +37,22 @@ setup or can do anything.
 | `sds_display` | change | Persistence, grid, intensity, transparency, colour grade, menu |
 | `sds_system` | change | Buzzer and screen saver only |
 | `sds_digital` | change | Digital channel configuration (no logic probe on this unit) |
+| `sds_counter_settings` / `sds_dvm_settings` | change | Counter (totalizer, statistics, level) and DVM (hold, alarm, auto range) extras; read only while on |
+| `sds_acquisition_extras` | change | Acquire mode and memory management; read-only sample rate and resolution |
+| `sds_measure_advanced` | change | Advanced measurement items P1-P12 (type, sources, on/off), statistics on/reset |
+| `sds_measure_advanced_values` | RO | Item values and statistics; refused unless measurement is on, mode ADVanced, the item and its source channel are on |
+| `sds_cursors` | change | Cursor state and setup (mode, axis, sources, positions); changes need cursors on |
+| `sds_cursor_values` | RO | Manual cursor positions and deltas; refused unless cursors are on, manual mode, both sources on. Never sends `IXDelta?`/`MITem?` |
+| `sds_reference` | change | Reference waveforms A-D: read, scale, position, label, save a channel into one |
+| `sds_mask_counts` / `sds_mask_create` | RO / change | Pass/fail counts (mask test and source on); create the mask from the trace |
+| `sds_search_results` | RO | Event count and central event; search and source on |
+| `sds_history_frames` | change | Current frame, select a frame, acquisition timestamp; history on |
+| `sds_save_setup` / `sds_recall_setup` | destructive | Internal setup slots 1-10; `confirm=true` |
+| `sds_save_waveform` | destructive | Save a channel to `local/<name>.<bin|csv|ref>` in internal storage only; `confirm=true` |
+| `sds_clock` / `sds_set_clock` | RO / change | Read the scope clock; set it to this computer's local time |
+| `sds_self_cal` | destructive | Self-calibration; `confirm=true` and the stated preconditions; never run on this unit |
+| `sds_clear_sweeps` | action | Clear persistence and averaging |
+| `sds_wavegen` | destructive | SDG-style generator: state, basic wave (limited to 5 Vpp), output on needs `confirm_output_load` |
 | `sds_measure` | change | Simple-mode measurements of a channel that is on; needs measurement on or `enable=true`; items are switched off again unless `leave_on` |
 | `sds_dvm` | change | Read or change the digital voltmeter (the reading needs the source channel on; a note says so otherwise) |
 | `sds_counter` | change | Read or change the frequency counter (same rule) |
