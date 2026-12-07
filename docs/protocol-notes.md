@@ -395,3 +395,8 @@ search is off. Search, mask test, history and DVM were all left off, as found.
 `:SYSTem:DATE` in the `YYYYMMDD` form then `:SYSTem:TIME` in the 6-digit `HHMMSS` form (the guide's text says 8 digits; its example and the
 unit's replies are 6): both accepted, read back exactly, health ok, error queue empty. The unit has no time-zone command, so the
 host's local wall-clock time is what is written. `sds_set_clock` is verified.
+
+### Guide typo: serial bit order
+
+The programming guide lists the SPI/UART/I2S bit order as `{LSM|MSB}`; the unit answers `LSB` (and `LSM` is a typo). The field tables use
+`LSB|MSB`; `tests/test_surface.py` fails if `LSM` returns.

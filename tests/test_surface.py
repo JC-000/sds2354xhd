@@ -219,3 +219,16 @@ def test_a_setter_naming_a_blocked_option_is_refused_unsent_even_in_live_test_mo
     with pytest.raises(NotAllowed, match="hardware"):
         s.decode_config(1, protocol="FLEXray")
     assert fake.writes() == []
+
+
+def test_the_guides_lsm_typo_is_not_in_the_field_tables():
+    from siglent_sds2354xhd.groups import group
+    from siglent_sds2354xhd.specs import SPECS
+
+    for name in SPECS:
+        for f in group(name).fields:
+            assert "LSM" not in f.options, (name, f.key)
+    assert group("trigger.spi").field("bitorder").options == ("LSB", "MSB")
+    assert group("trigger.uart").field("bitorder").options == ("LSB", "MSB")
+    fake, s = mk()
+    assert s.trigger_config(type="UART")["settings"]["bitorder"] in ("LSB", "MSB")
