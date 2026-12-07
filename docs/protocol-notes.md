@@ -494,3 +494,15 @@ About 6 400 driver operations, no hang. Facts that changed the driver (details a
 - **Memory depth by channel combination:** one channel, or C1+C3, C2+C4, C1+C4, C2+C3: 20k, 200k, 2M, 20M (2 GSa/s per channel); C1+C2, C3+C4, or three or four channels:
   10k, 100k, 1M, 10M (1 GSa/s). Other values answer `-224`; the driver checks before sending and names the allowed set.
 - `*ESR?` read 48 at the end of the check with an empty error queue (the `-224` rejections explain the execution-error bit; the command-error bit has no queued error).
+
+### Live check of the function-check fixes (open inputs; verified setters; health after each operation)
+
+- Depth by channel combination: with C1+C2 on, `2M` is refused by the driver before sending (no `-224` in the queue) and `1M` accepted; back to one channel, `20M` accepted.
+- Settling at 1 ms/div: depth changes 20M -> 2M -> 20M -> 200k -> 20M each returned the settled rate and point count (200 MSa/s and 2M points; 2 GSa/s and 20M; 20 MSa/s and
+  200k points) in 0.3-0.4 s, `settled` true.
+- Timebase: a request of 0.5 ns/div at 1 ns/div returned `coerced` (clipped at the minimum) in 0.8 s.
+- Measurements: 0.3 s after a range change the values were still the previous range's (17 mV pk-pk at 2 mV/div, where 0.5 mV is right) although two new acquisitions had
+  completed, so the driver also waits 1.5 s after a change; then the first call was correct (0.46 mV pk-pk, 62 uV sigma at 2 mV/div; 40 mV and 5.7 mV at 1 V/div). A second
+  call straight after answered `The number of measurements is zero` (returned as `invalid`) or a repeated STDEV (flagged): re-enabling the items makes the scope recompute for a while.
+- DVM: the reading after a mode change was returned after the 1.5 s settle (`settled_after_s`). Counter: with C1 as source and nothing connected, `:COUN:CURR?` answered 1.0:
+  returned as `below_range`.

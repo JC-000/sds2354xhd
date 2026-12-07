@@ -77,6 +77,7 @@ DEPTHS_SLOW = ("10k", "100k", "1M", "10M")  # C1+C2, C3+C4, or three or four cha
 FAST_PAIRS = ((1, 3), (2, 4), (1, 4), (2, 3))
 ACQ_SETTLE_S = 3.0  # :ACQ:SRAT? / :ACQ:POIN? lag a depth change by 1-1.5 s even after *OPC? (38 of 48 cases)
 RECENT_CHANGE_S = 5.0  # a setting changed by this driver less than this long ago may not have reached the readings yet
+MEASURE_SETTLE_S = 1.5  # live check: a measurement 0.3 s after a range change still showed the previous range's values
 DVM_SETTLE_S = 1.5  # the DVM reading lags a mode change by about 1 s
 TIMEBASE_MIN = 1e-9  # 1 ns/div, the smallest the unit offers
 COUNTER_BELOW_RANGE = 1.0  # the counter answers 1.0 when the frequency is below its range (the screen shows < 2.0 Hz)
@@ -1129,10 +1130,14 @@ class Scope(ExtrasMixin):
 
     def _await_fresh_measurement(self) -> tuple[bool, list[str]]:
         """After a setting change by this driver, measurements keep showing the previous range's values for seconds (measured:
-        12 of 12 first calls). Wait, bounded, until two NEW acquisitions have completed; if the acquisition is stopped or never
+        12 of 12 first calls; and still one 0.3 s after a change in the live check). Wait until MEASURE_SETTLE_S has passed since
+        the change and, bounded, until two NEW acquisitions have completed; if the acquisition is stopped or never
         advances, say the values may belong to the record before the change."""
         if not self._meas_pending or not self._recently_changed():
             return True, []
+        wait = MEASURE_SETTLE_S - (time.monotonic() - (self._acq_changed_at or 0.0))
+        if wait > 0:
+            self.sleep(wait)  # measured: values read 0.3 s after a range change were still the previous range's
         status = self.trigger_status().strip().lower()
         if status in ("stop", "fstop"):
             return False, ["the acquisition is stopped: the measurements may describe the record from before the last setting change"]

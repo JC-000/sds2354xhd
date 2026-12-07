@@ -31,6 +31,7 @@ def test_measure_after_a_setting_change_waits_for_two_new_acquisitions():
     s.set_channel(1, scale=0.5)
     out = s.measure("C1", ["PKPK"], enable=True)
     assert out["settled"] is True and not out["invalid"]
+    assert any(0 < x <= 1.5 for x in s.sleeps)  # it waited out the settle time since the change
     assert sum(c.startswith(":ACQ:NUMACq?") for c in fake.commands()) >= 3  # polled for fresh acquisitions
     n = len(fake.commands())
     s.measure("C1", ["PKPK"], enable=True)  # a later call without a change does not poll
