@@ -680,6 +680,8 @@ class FakeScope(Transport):
         except ValueError:
             self.push_error(-224, "Illegal parameter value")
             return None
+        if pattern == "FUNCtion1:OPERation" and not self.state["FUNCtion1"]:
+            return None  # measured: accepted but ignored while the function is off
         if pattern == "TRIGger:EDGE:SOURce":
             n = int(str(value)[1])
             if not self.state[f"CHANnel{n}:SWITch"]:
