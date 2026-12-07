@@ -19,7 +19,8 @@ def mk(allow=False):
 def test_advanced_state_reads_item_details_only_for_items_that_are_on():
     fake, s = mk()
     st = s.advanced_state()
-    assert st["lines"] == 12 and len(st["items"]) == 12
+    assert st["lines"] == 12 and [i["item"] for i in st["items"]] == [1, 2, 12]
+    assert [i["item"] for i in s.advanced_state([3])["items"]] == [3]
     for it in st["items"]:
         assert ("type" in it) == it["enabled"]
     assert not fake.wedged and fake.errors == []
@@ -39,7 +40,7 @@ def test_advanced_values_are_refused_unless_every_gate_holds_and_nothing_is_sent
 
 
 def test_advanced_values_with_everything_on_and_statistics_gate():
-    fake, s = mk()
+    fake, s = mk(allow=True)
     fake.state["MEASure"] = True
     fake.state["MEASure:MODE"] = "ADVanced"
     fake.generic[(("MEASURE", ""), ("ADVANCED", ""), ("P", "1"))] = "ON"
@@ -68,7 +69,7 @@ def test_advanced_config_is_unverified_and_validates_sources_when_allowed():
 
 # -------------------------------------------------------------------------- cursors
 def test_cursor_state_reads_mode_only_while_on_and_values_are_gated():
-    fake, s = mk()
+    fake, s = mk(allow=True)
     st = s.cursor_state()
     assert st["enabled"] is False and "mode" not in st
     assert not fake.wedged
@@ -78,7 +79,7 @@ def test_cursor_state_reads_mode_only_while_on_and_values_are_gated():
 
 
 def test_cursor_values_need_manual_mode_and_sources_on_and_never_send_the_hanging_queries():
-    fake, s = mk()
+    fake, s = mk(allow=True)
     fake.state["CURSor"] = True
     fake.state["CURSor:MODE"] = "TRACk"
     with pytest.raises(NotAllowed, match="manual"):
@@ -123,7 +124,7 @@ def test_reference_state_and_save_gating():
 
 
 def test_mask_search_history_results_are_gated_on_their_feature():
-    fake, s = mk()
+    fake, s = mk(allow=True)
     for call in (s.mask_counts, s.search_results, s.history_frames):
         with pytest.raises(NotAllowed, match="switched off"):
             call()
@@ -185,11 +186,23 @@ def test_set_clock_writes_host_time_and_reports_before_after():
     assert ":SYST:DATE 20300506" in fake.commands() and ":SYST:TIME 070809" in fake.commands()
 
 
-def test_self_calibration_needs_confirm_and_states_its_preconditions():
+def test_self_calibration_is_withheld_whatever_the_flags_and_sends_nothing():
+    fake, s = mk(allow=True)  # even in live-test mode
+    for confirm in (False, True):
+        with pytest.raises(NotAllowed, match="withheld"):
+            s.self_calibrate(confirm=confirm)
+    assert fake.writes() == [] and not fake.selfcal_started
+    assert not any("SELFC" in c.upper() for c in fake.commands())  # not even the status query
+
+
+def test_value_queries_are_refused_as_unverified_with_nothing_sent():
     fake, s = mk()
-    with pytest.raises(NotConfirmed, match="30 minutes.*disconnected"):
-        s.self_calibrate()
-    assert not fake.selfcal_started and fake.writes() == []
+    fake.state["MTESt"] = fake.state["SEARch"] = fake.state["CURSor"] = True
+    for call in (lambda: s.advanced_values([1]), s.cursor_values, s.mask_counts, s.search_results, s.history_frames,
+                 lambda: s.decode_result(1)):
+        with pytest.raises(NotAllowed, match="unverified on this firmware"):
+            call()
+    assert fake.commands() == []
 
 
 # ------------------------------------------------------------------------------ wavegen
@@ -202,9 +215,13 @@ def test_wavegen_status_parses_the_sdg_replies():
 
 def test_wavegen_limits_confirmation_and_unverified_refusal():
     fake, s = mk()
-    with pytest.raises(NotAllowed, match="unverified"):
-        s.wavegen_config(waveform="SINE")
+    for kw in ({"waveform": "SINE"}, {"output": False}, {"output": True, "confirm_output_load": True}):
+        with pytest.raises(NotAllowed, match="unverified"):
+            s.wavegen_config(**kw)
+    assert fake.writes() == []  # not even `output=False`
     s.allow_unverified = True
+    with pytest.raises(ValueError, match="2.5 Vpp|at most 2.5"):
+        s.wavegen_config(amplitude_vpp=3.0, load="50")
     for kw in ({"amplitude_vpp": 6.0}, {"amplitude_vpp": 0}, {"frequency_hz": 5e6}, {"offset_v": 3}, {"waveform": "TRIANGLE"},
                {"load": "75"}):
         with pytest.raises(ValueError):

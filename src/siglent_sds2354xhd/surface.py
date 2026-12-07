@@ -120,6 +120,7 @@ class SurfaceMixin(GroupMixin):
         protocol and every analog source of its protocol is a channel that is on (a result query for a
         feature that is off may hang this firmware)."""
         n = _bus(bus)
+        self._require_verified("query.decode_result")
         if not self._b(":DEC?"):
             raise NotAllowed("decode is switched off: a result query for a disabled decoder can hang the scope "
                              "(switch decode on with sds_decode first)")
@@ -153,7 +154,7 @@ MATH_OPERATIONS_WITH_FIELDS = {  # field-key prefix -> operations it belongs to
 AREAS: dict[str, tuple[str, str | None, bool]] = {
     "display": ("display", None, False),
     "mask_test": ("mtest", ":MTES", False),
-    "history": ("history", ":HIST", True),
+    "history": ("history", ":HISTory", True),
     "digital": ("digital", ":DIG", True),
     "system": ("system", None, False),
     "search": ("search", ":SEAR", False),

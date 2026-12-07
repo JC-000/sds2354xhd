@@ -73,7 +73,7 @@ def describe(name: str) -> str:
         if not f.writable:
             continue
         what = {"b": "on/off", "i": "integer", "f": "number", "s": "channel C1-C4 (must be on)", "t": "text",
-                "pat": "list of X/L/H", "srcval": "'C1,<volts>'"}.get(f.kind, "")
+                "pat": "list of X/L/H", "f3": "three numbers upper,middle,lower", "srcval": "'C1,<volts>'"}.get(f.kind, "")
         if f.kind == "e":
             what = "|".join(f.options)
         parts.append(f"{f.key}={what}")
@@ -106,7 +106,7 @@ class GroupMixin:
         from .status import cmd_refusal
 
         why = cmd_refusal(cid)
-        if why and not getattr(self, "allow_unverified", False):
+        if why and (not getattr(self, "allow_unverified", False) or "withheld" in why):
             raise NotAllowed(why)
 
     # ---------------------------------------------------------------- parse
@@ -124,6 +124,8 @@ class GroupMixin:
                 return canon_reply(t, f.options)
             if k == "pat":
                 return [p.strip() for p in t.split(",") if p.strip()]
+            if k == "f3":  # measured: the unit answers THREE values (upper, middle, lower)
+                return [parse_float(p) for p in t.split(",")]
             if k == "srcval":
                 src, comma, val = t.partition(",")
                 if not comma:  # measured on DELay:LEVel? with no argument: the bare level
@@ -148,6 +150,11 @@ class GroupMixin:
             return fmt_num(float(value))
         if k == "e":
             return choose(value, f.options, f.key)
+        if k == "f3":
+            vals = value.split(",") if isinstance(value, str) else (list(value) if isinstance(value, (list, tuple)) else [value])
+            if len(vals) != 3:
+                raise ValueError(f"{f.key} takes three numbers (upper, middle, lower): the unit answers three values")
+            return ",".join(fmt_num(float(x)) for x in vals)
         if k == "s":
             src = source_name(value)
             if not self._source_on(src):

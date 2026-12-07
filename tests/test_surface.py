@@ -115,6 +115,9 @@ def test_decode_changes_are_refused_while_unverified_and_the_result_is_gated():
     with pytest.raises(NotAllowed, match="unverified"):
         s.decode_config(1, protocol="UART")
     assert fake.writes() == []
+    with pytest.raises(NotAllowed, match="unverified"):
+        s.decode_result(1)
+    s.allow_unverified = True
     with pytest.raises(NotAllowed, match="switched off"):
         s.decode_result(1)
     assert not any("RES" in c for c in fake.commands()) and not fake.wedged
@@ -171,3 +174,16 @@ def test_history_settings_are_not_read_while_history_is_off():
     out = s.area_config("history")
     assert out["enabled"] is False and out["settings"] == {}
     assert not any("HIST" in c.upper() and "INTERVAL" in c.upper() for c in fake.commands())
+
+
+def test_threshold_settings_have_the_arity_the_unit_answers():
+    fake, s = mk()
+    out = s.area_config("measure_setup")
+    assert out["settings"]["threshold_absolute"] == [90.0, 50.0, 10.0]
+    s.allow_unverified = True
+    with pytest.raises(ValueError, match="three numbers"):
+        s.area_config("measure_setup", settings={"threshold_absolute": 80})
+    with pytest.raises(ValueError, match="three numbers"):
+        s.area_config("measure_setup", settings={"threshold_percent": [90, 10]})
+    s.area_config("measure_setup", settings={"threshold_percent": [80, 45, 10]})
+    assert ":MEASure:THReshold:PERCent 8.000000000E+01,4.500000000E+01,1.000000000E+01" in fake.commands()

@@ -490,9 +490,17 @@ hung the instrument, never sent.
 | storage.recall_setup | unverified | :RECall:SETup INTernal,<n> |
 | storage.save_waveform | unverified | :SAVE:BINary/CSV/REFerence to the internal local path |
 | system.set_clock | unverified | :SYSTem:DATE <YYYYMMDD> and :SYSTem:TIME <HHMMSS> |
-| system.self_calibrate | withheld | :SYSTem:SELFCal; needs confirm=true; never run on this unit |
+| system.self_calibrate | withheld | :SYSTem:SELFCal: refused by every tool until approved; never run, never queried |
 | display.clear_sweeps | unverified | :DISPlay:CLEar and :ACQuire:CSWeep |
 | counter.config | unverified | :COUNter extras: totalizer, statistics, level |
 | dvm.config | unverified | :DVM extras: hold, alarm, autorange |
 | wavegen.config | unverified | C1:BSWV waveform, frequency, amplitude, offset |
-| wavegen.output | unverified | C1:OUTP ON|OFF; needs confirm_output_load |
+| wavegen.output | unverified | C1:OUTP ON|OFF (any state, including OFF); needs confirm_output_load to switch on |
+| query.advanced_value | unverified | :MEASure:ADVanced:P<n>:VALue? |
+| query.advanced_statistics | unverified | :MEASure:ADVanced:P<n>:STATistics? <type> |
+| query.cursor_values | unverified | :CURSor:X1?/X2?/XDELta?/Y1?/Y2?/YDELta? (tested last; IXDelta?/MITem? never) |
+| query.mask_counts | unverified | :MTESt:COUNt? |
+| query.search_results | unverified | :SEARch:COUNt? and :SEARch:EVENt? |
+| query.history_frame | unverified | :HISTory:FRAMe? |
+| query.history_time | unverified | :HISTory:TIME? |
+| query.decode_result | unverified | :DECode:BUS<n>:RESult? |

@@ -162,3 +162,19 @@ disconnected), `*RST` and the factory default. Self-calibration and
   unit (how many elements it holds); never send list-valued or multi-argument setters whose element count was not
   confirmed; one new setter at a time with an `*IDN?` health check after each first-time command; features in
   their default or off state first.
+
+## Round-6 additions
+
+- **Value and result queries follow the same policy as setters.** `status.CMDS` lists them (`query.*`): cursor values,
+  advanced measurement values and statistics, mask counts, search count and event, history frame and time, decode
+  results. Until one has been sent to this unit and answered, the tool refuses it (nothing is sent), and the tools that
+  read them are not annotated read-only. Their gates (feature on, mode, item on, source channel on) still apply
+  once verified.
+- **USB write timeouts are a hang.** A bulk-OUT write timeout (the second hang class) latches the driver at once and the
+  server after two in a row, including failures inside the session sync; the message says to check whether the display
+  is frozen and to power-cycle. Cleared by `sds_health_check` once the scope answers.
+- **Self-calibration is withheld:** `sds_self_cal` always refuses and sends nothing (no `:SYSTem:SELFCal`, no status
+  query, which may itself start a calibration), even in live-test mode.
+- **The generator is read-only:** every `sds_wavegen` set command, output OFF included, is refused until the generator
+  has been verified; the amplitude cap is 5 Vpp (2.5 Vpp with a 50 ohm load setting).
+- Every header the tools can emit is checked against the matrix in `tests/test_headers.py`.

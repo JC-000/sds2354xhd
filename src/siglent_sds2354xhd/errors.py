@@ -11,6 +11,11 @@ class TransportError(SdsError):
     """The scope could not be reached, or the link failed."""
 
 
+class WriteTimeout(TransportError):
+    """A USB bulk-OUT write timed out: the instrument stopped accepting commands at the USB level. Seen
+    after a list-valued trigger setter hung the unit (docs/protocol-notes.md, "second hang class")."""
+
+
 class NoReply(TransportError):
     """A query got no answer. This firmware stays silent on queries it does not
     recognise (and logs -113 in its error queue), so every misspelt query costs

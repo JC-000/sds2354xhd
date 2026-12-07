@@ -20,7 +20,7 @@ from mcp.server.mcpserver.utilities.types import Image
 from mcp.types import ToolAnnotations
 from pydantic import Field
 
-from .errors import InstrumentUnresponsive, NoReply, SdsError, TransportError
+from .errors import InstrumentUnresponsive, NoReply, SdsError, TransportError, WriteTimeout
 from .files import CSV_MAX_POINTS, resolve_output, save_png, save_waveform
 from .groups import describe
 from .scope import Scope, connect
@@ -104,6 +104,15 @@ def session(wait_s: float = 20, allow_latched: bool = False):
         except SdsError as e:
             if isinstance(e, InstrumentUnresponsive) or (opened is not None and opened.dead):
                 _unresponsive = str(e)
+            elif isinstance(e, WriteTimeout):
+                # also inside connect() (the session sync): the scope stopped accepting USB writes, the second
+                # hang class. The first one may be a hiccup; the second in a row is called a hang.
+                _transport_failures += 1
+                if _transport_failures >= TRANSPORT_FAILURES_TO_LATCH:
+                    _unresponsive = (f"the scope is not accepting commands: USB writes keep timing out ({e}). This is how "
+                                     "the second hang seen on this unit looked: treat it as hung, do not retry. Ask the "
+                                     "owner whether the display is frozen and the front panel dead, and to forcibly power "
+                                     "the scope off and on")
             elif opened is not None and isinstance(e, TransportError) and not isinstance(e, NoReply):
                 _transport_failures += 1
                 if _transport_failures >= TRANSPORT_FAILURES_TO_LATCH:
@@ -408,7 +417,7 @@ sds_decode.__doc__ = _doc(sds_decode.__doc__ or "", [f"decode.{x.lower()}" for x
 mcp.tool(annotations=SAFE_CHANGE)(sds_decode)
 
 
-@mcp.tool(annotations=READ_ONLY)
+@mcp.tool(annotations=ACTION)
 async def sds_decode_result(bus: Literal[1, 2], max_chars: int = Field(default=4000, ge=100, le=20000)) -> dict[str, Any]:
     """The decoded frames of a bus, as text (cut at max_chars). Refused unless decode is on, the bus is on and
     every channel the protocol reads is on: a result query for a disabled decoder can hang the scope."""
@@ -487,10 +496,10 @@ async def sds_measure_advanced(
     """Advanced measurement setup (mode ADVanced): read the items and statistics state, or configure item type,
     sources and on/off, statistics on/off and reset. Values are read with sds_measure_advanced_values."""
     return await _run(lambda s: s.advanced_config(items, statistics, reset_statistics, settings)
-                      if (items or statistics is not None or reset_statistics or settings) else s.advanced_state())
+                      if (items or statistics is not None or reset_statistics or settings) else s.advanced_state())  # reads items 1, 2, 12
 
 
-@mcp.tool(annotations=READ_ONLY)
+@mcp.tool(annotations=ACTION)
 async def sds_measure_advanced_values(
     items: list[int] | None = Field(default=None, description="Items 1-12 (default: every item that is on)"),
     stats: list[str] | None = Field(default=None, description="Statistics to add: CURRent MEAN MAXimum MINimum STDev COUNt"),
@@ -519,7 +528,7 @@ async def sds_cursors(
                       if any(v is not None for v in (enabled, mode, axis, source1, source2, x1, x2, y1, y2)) else s.cursor_state())
 
 
-@mcp.tool(annotations=READ_ONLY)
+@mcp.tool(annotations=ACTION)
 async def sds_cursor_values() -> dict[str, Any]:
     """Manual cursor positions and deltas. Refused unless cursors are on, in manual mode, with both sources on:
     cursor value queries hung this firmware when cursors were off."""
@@ -539,7 +548,7 @@ async def sds_reference(
                       if ref else s.reference_state())
 
 
-@mcp.tool(annotations=READ_ONLY)
+@mcp.tool(annotations=ACTION)
 async def sds_mask_counts() -> dict[str, Any]:
     """Mask test pass/fail counts; refused unless mask test is on and its source channel is on."""
     return await _run(lambda s: s.mask_counts())
@@ -551,13 +560,13 @@ async def sds_mask_create(x_margin: float = Field(ge=0.08, le=4.0), y_margin: fl
     return await _run(lambda s: s.mask_create(x_margin, y_margin))
 
 
-@mcp.tool(annotations=READ_ONLY)
+@mcp.tool(annotations=ACTION)
 async def sds_search_results() -> dict[str, Any]:
     """Search event count and the central event index; refused unless search is on and its source channel is on."""
     return await _run(lambda s: s.search_results())
 
 
-@mcp.tool(annotations=SAFE_CHANGE)
+@mcp.tool(annotations=ACTION)
 async def sds_history_frames(frame: int | None = Field(default=None, ge=1), timestamp: bool = True) -> dict[str, Any]:
     """Current history frame (optionally select one) and its acquisition timestamp; refused unless history is on."""
     return await _run(lambda s: s.history_frames(frame, timestamp))
@@ -598,9 +607,10 @@ async def sds_set_clock() -> dict[str, Any]:
 
 @mcp.tool(annotations=DESTRUCTIVE)
 async def sds_self_cal(confirm: bool = False) -> dict[str, Any]:
-    """Self-calibration. Preconditions: warm-up of at least 30 minutes, EVERY input disconnected (and nothing on
-    the probe compensation output), several minutes during which the instrument ignores its inputs. Needs
-    confirm=true, only after the user has confirmed all of that."""
+    """Self-calibration: WITHHELD. This tool always refuses and sends nothing (not even a status query, which may
+    itself start a calibration) until self-calibration has been approved for a function check. Preconditions when
+    it is: warm-up of at least 30 minutes, EVERY input disconnected and nothing on the probe compensation output,
+    several minutes during which the instrument ignores its inputs."""
     return await _run(lambda s: s.self_calibrate(confirm=confirm))
 
 
@@ -620,9 +630,11 @@ async def sds_wavegen(
     load: Literal["HZ", "50"] = "HZ",
     confirm_output_load: bool = Field(default=False, description="Required to switch the output ON: only after the user confirmed what is connected to it"),
 ) -> dict[str, Any]:
-    """Waveform generator (answers SDG-style commands although *OPT? lists no option). No arguments: report its state.
-    Amplitude is limited to 5 Vpp. Switching the output on needs confirm_output_load=true. Whether the generator
-    is usable on this unit is stated in docs/protocol-notes.md."""
+    """Waveform generator (answers SDG-style commands although *OPT? lists no option; whether it is licensed or
+    usable on this unit is unverified). No arguments: report its state, which is all that works now: every set
+    command, output OFF included, is refused until the generator has been verified. When enabled later:
+    amplitude is limited to 5 Vpp (2.5 Vpp with a 50 ohm load setting) and switching the output on needs
+    confirm_output_load=true."""
     return await _run(lambda s: s.wavegen_config(waveform=waveform, frequency_hz=frequency_hz, amplitude_vpp=amplitude_vpp,
                                                  offset_v=offset_v, output=output, load=load,
                                                  confirm_output_load=confirm_output_load)

@@ -21,6 +21,7 @@ from .scpi import canon_reply, choose, fmt_num, onoff, parse_float_or_none, quot
 from .surface import AreasMixin
 
 ADV_LINES = 12
+ADV_SAMPLED = (1, 2, 12)  # the only P<n> the matrix queried
 ADV_STATS = ("CURRent", "MEAN", "MAXimum", "MINimum", "STDev", "COUNt")
 CURSOR_MODES = ("TRACk", "MANual", "MEASure")
 CURSOR_AXES = ("X", "Y", "XY")
@@ -66,12 +67,14 @@ def parse_sdg(text: str) -> dict[str, Any]:
 
 class ExtrasMixin(AreasMixin):
     # ------------------------------------------------- advanced measurements
-    def advanced_state(self) -> dict:
-        """Advanced measurement setup. The items' type and sources are read only for items that are on."""
+    def advanced_state(self, items: list[int] | None = None) -> dict:
+        """Advanced measurement setup. The items' type and sources are read only for items that are on. Only
+        items 1, 2 and 12 have ever been queried on this unit (the matrix sampled those), so those are the default;
+        pass `items` to read others."""
         out: dict[str, Any] = {"measure_enabled": self._b(":MEAS?"), "mode": self.query(":MEAS:MODE?").strip(),
                                "lines": int(self._f(":MEAS:ADV:LIN?")),
                                "statistics": self._b(":MEAS:ADV:STATistics?"), "items": []}
-        for n in range(1, min(ADV_LINES, out["lines"]) + 1):
+        for n in [_item(i) for i in (items or ADV_SAMPLED)]:
             on = self._b(f":MEAS:ADV:P{n}?")
             item: dict[str, Any] = {"item": n, "enabled": on}
             if on:
@@ -137,9 +140,12 @@ class ExtrasMixin(AreasMixin):
 
     def advanced_values(self, items: list[int] | None = None, stats: list[str] | None = None) -> dict:
         """Values (and optionally statistics) of advanced items, each after its own gate."""
+        self._require_verified("query.advanced_value")
         want = [_item(i) for i in (items or range(1, ADV_LINES + 1))]
         stat_types = [choose(s, ADV_STATS, "statistic") for s in (stats or [])]
         out: dict[str, Any] = {"values": {}, "statistics": {}, "skipped": {}}
+        if stat_types:
+            self._require_verified("query.advanced_statistics")
         if stat_types and not self._b(":MEAS:ADV:STATistics?"):
             raise NotAllowed("statistics are switched off: a statistics query for an off feature can hang the scope")
         for n in want:
@@ -222,6 +228,7 @@ class ExtrasMixin(AreasMixin):
         """Manual-cursor positions and deltas, asked for only while cursors are on, in manual mode, with
         both cursor sources on (this firmware hung on cursor value queries with cursors off). The
         `:CURSor:IXDelta?` and `:CURSor:MITem?` queries are never sent by this method."""
+        self._require_verified("query.cursor_values")
         if not self._b(":CURS?"):
             raise NotAllowed("cursors are off: cursor value queries can hang the scope (switch them on first)")
         mode = self.query(":CURS:MODE?").strip()
@@ -279,6 +286,7 @@ class ExtrasMixin(AreasMixin):
     # ------------------------------------------------------------ mask test
     def mask_counts(self) -> dict:
         """Pass/fail counts, asked for only while mask test is on and its source channel is on."""
+        self._require_verified("query.mask_counts")
         if not self._b(":MTES?"):
             raise NotAllowed("mask test is switched off: its counters can hang the scope when it is off")
         src = self.query(":MTES:SOUR?").strip()
@@ -300,26 +308,30 @@ class ExtrasMixin(AreasMixin):
     # ---------------------------------------------------- search and history
     def search_results(self) -> dict:
         """Event count and the central event index, asked for only while search is on, with a channel source on."""
+        self._require_verified("query.search_results")
         if not self._b(":SEAR?"):
             raise NotAllowed("search is switched off: its result queries can hang the scope")
         mode = canon_reply(self.query(":SEAR:MODE?"), ("EDGE", "SLOPe", "PULSe", "INTerval", "RUNT"))
-        src = self.query(f":SEAR:{mode[:4]}:SOUR?").strip()
+        src = self.query(f":SEAR:{mode}:SOUR?").strip()  # the long spelling: INTerval has no 4-letter form
         if not self._source_on(src):
             raise NotAllowed(f"the search source {src!r} is not a channel that is on")
         return {"mode": mode, "source": src, "count": int(self._f(":SEAR:COUN?")), "event": int(self._f(":SEAR:EVEN?"))}
 
     def history_frames(self, frame: int | None = None, timestamp: bool = True) -> dict:
         """Number of the current history frame and its acquisition timestamp; only while history is on."""
-        if not self._b(":HIST?"):
+        self._require_verified("query.history_frame")
+        if timestamp:
+            self._require_verified("query.history_time")
+        if not self._b(":HISTory?"):
             raise NotAllowed("history is switched off: its frame and time queries can hang the scope")
         if frame is not None:
             if isinstance(frame, bool) or int(frame) < 1:
                 raise ValueError("frame must be a positive integer")
             self._require_verified("history.frame")
-            self.write(f":HIST:FRAM {int(frame)}")
-        out: dict[str, Any] = {"frame": int(self._f(":HIST:FRAM?"))}
+            self.write(f":HISTory:FRAMe {int(frame)}")
+        out: dict[str, Any] = {"frame": int(self._f(":HISTory:FRAMe?"))}
         if timestamp:
-            out["time"] = self.query(":HIST:TIME?").strip()
+            out["time"] = self.query(":HISTory:TIME?").strip()
         return out
 
     # ------------------------------------------------------------- storage
@@ -381,15 +393,12 @@ class ExtrasMixin(AreasMixin):
         return out
 
     def self_calibrate(self, confirm: bool = False) -> dict:
-        """Start self-calibration (`:SYSTem:SELFCal`). It needs the scope warmed up for at least 30 minutes
-        and EVERY input disconnected, takes minutes, and the instrument ignores its inputs meanwhile. Never run
-        on this unit by the developers."""
-        if not confirm:
-            raise NotConfirmed("self-calibration needs: at least 30 minutes of warm-up, every input and the probe "
-                               "compensation output disconnected, several minutes of exclusive use. Pass confirm=True "
-                               "only when the user has confirmed all of that")
-        self.slow_write(":SYST:SELFC", timeout=600.0)
-        return {"started": True, "status": self.query(":SYST:SELFC?").strip()}
+        """Self-calibration is WITHHELD: this method never sends anything (neither `:SYSTem:SELFCal` nor its status
+        query, which may itself start a calibration) until it has been approved for a function check. The
+        preconditions are stated so the refusal is explicit: at least 30 minutes of warm-up, every input and the
+        probe compensation output disconnected, several minutes of exclusive use."""
+        self._require_verified("system.self_calibrate")  # withheld: always refuses, even in live-test mode
+        raise NotAllowed("self-calibration is withheld")  # unreachable unless the status table is changed
 
     def clear_sweeps(self) -> dict:
         self._require_verified("display.clear_sweeps")
@@ -413,6 +422,8 @@ class ExtrasMixin(AreasMixin):
         WAVEGEN_MAX_HZ; enabling the output needs `confirm_output_load` (the caller has been told what is
         connected to the generator output and that it tolerates the level and load setting)."""
         parts: list[str] = []
+        ld0 = str(load).strip().upper()
+        cap = WAVEGEN_MAX_VPP if ld0 != "50" else WAVEGEN_MAX_VPP / 2  # a 50 ohm setting into a high-impedance load doubles the swing
         if waveform is not None:
             parts += ["WVTP", choose(waveform, WAVEGEN_TYPES, "waveform").upper()]
         if frequency_hz is not None:
@@ -420,18 +431,19 @@ class ExtrasMixin(AreasMixin):
                 raise ValueError(f"frequency must be above 0 and at most {WAVEGEN_MAX_HZ:g} Hz")
             parts += ["FRQ", f"{float(frequency_hz):.6g}"]
         if amplitude_vpp is not None:
-            if not 0 < float(amplitude_vpp) <= WAVEGEN_MAX_VPP:
-                raise ValueError(f"amplitude must be above 0 and at most {WAVEGEN_MAX_VPP:g} Vpp")
+            if not 0 < float(amplitude_vpp) <= cap:
+                raise ValueError(f"amplitude must be above 0 and at most {cap:g} Vpp with load {ld0} "
+                                 "(a 50 ohm setting into a high-impedance load doubles the voltage)")
             parts += ["AMP", f"{float(amplitude_vpp):.6g}"]
         if offset_v is not None:
-            if abs(float(offset_v)) > WAVEGEN_MAX_VPP / 2:
-                raise ValueError(f"offset must be within +/-{WAVEGEN_MAX_VPP / 2:g} V")
+            if abs(float(offset_v)) > cap / 2:
+                raise ValueError(f"offset must be within +/-{cap / 2:g} V")
             parts += ["OFST", f"{float(offset_v):.6g}"]
         ld = str(load).strip().upper()
         if ld not in ("HZ", "50"):
             raise ValueError("load is HZ (high impedance) or 50")
-        if parts:
-            self._require_verified("wavegen.config")
+        if parts or output is not None:  # any set command, `output=False` included
+            self._require_verified("wavegen.config" if parts else "wavegen.output")
         if output:
             self._require_verified("wavegen.output")
             if not confirm_output_load:
@@ -440,8 +452,5 @@ class ExtrasMixin(AreasMixin):
         if parts:
             self.write("C1:BSWV " + ",".join(parts))
         if output is not None:
-            if not output:
-                self.write(f"C1:OUTP OFF,LOAD,{ld}")
-            else:
-                self.write(f"C1:OUTP ON,LOAD,{ld}")
+            self.write(f"C1:OUTP {'ON' if output else 'OFF'},LOAD,{ld}")
         return self.wavegen_status()

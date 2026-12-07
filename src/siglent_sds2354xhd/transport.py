@@ -23,7 +23,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .blocks import parse_block
-from .errors import NoReply, TransportError
+from .errors import WriteTimeout, NoReply, TransportError
 
 __all__ = ["Transport", "UsbtmcTransport", "UsbDevice", "NoReply", "TransportError",
            "list_usb", "open_transport", "select_device"]
@@ -277,6 +277,8 @@ class UsbtmcTransport(Transport):
         pad = b"\0" * (-len(data) % 4)
         try:
             self._dev.write(self._ep_out, header + data + pad, timeout=self._ms(timeout))
+        except self._usbcore.USBTimeoutError as e:
+            raise WriteTimeout(f"USB write timed out: {e}") from e
         except self._usbcore.USBError as e:
             raise TransportError(f"USB write failed: {e}") from e
 
@@ -291,6 +293,8 @@ class UsbtmcTransport(Transport):
             self._last_in_tag = tag
             try:
                 self._dev.write(self._ep_out, req, timeout=t)
+            except self._usbcore.USBTimeoutError as e:
+                raise WriteTimeout(f"USB write timed out: {e}") from e
             except usberr as e:
                 raise TransportError(f"USB write failed: {e}") from e
             try:

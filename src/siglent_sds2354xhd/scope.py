@@ -34,7 +34,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Callable, ClassVar, Iterator
 
 from .blocks import extract_png, parse_block
-from .errors import (BlockError, CommandRejected, InstrumentUnresponsive, NoReply, NotAllowed, NotConfirmed,
+from .errors import (WriteTimeout, BlockError, CommandRejected, InstrumentUnresponsive, NoReply, NotAllowed, NotConfirmed,
                      ScopeError, SdsError)
 from .safety import check_raw
 from .scpi import (MEASURE_ITEMS, ScpiError, canon_reply, choose, fmt_num, onoff, parse_bool, parse_error,
@@ -80,6 +80,12 @@ _PROBABLE_HANG = ("the scope logged -200 (Execution error) after {what} got no r
                   "seen on this unit starts: it may stop answering at any moment. Treat it as probably hung: "
                   "do not send more queries; if it does stop answering, only a forced power-off recovers "
                   "it (display frozen, front panel dead, USB unplug does not help)")
+
+
+_WRITE_HANG = ("the scope is not accepting commands: USB bulk-OUT writes time out ({what}). This is how the second "
+               "hang seen on this unit looked (after a list-valued trigger setter): treat it as hung, do not retry or "
+               "send anything else. Ask the owner to check the screen (is the display frozen, the front panel dead?) and "
+               "forcibly power the scope off and on; settings are kept")
 
 
 def _chan(n: int) -> int:
@@ -219,10 +225,18 @@ class Scope(ExtrasMixin):
         the error says so; if it is not answering at all that is
         InstrumentUnresponsive."""
         self._guard()
-        self.transport.write(command, timeout or self.timeout)
+        self._send(command, timeout or self.timeout)
         if not check:
             return
         self._confirm(command)
+
+    def _send(self, command: str, timeout: float) -> None:
+        """transport.write, with a USB write timeout latched as a hang (the second observed hang class)."""
+        try:
+            self.transport.write(command, timeout)
+        except WriteTimeout:
+            self.dead = _WRITE_HANG.format(what=repr(command))
+            raise InstrumentUnresponsive(self.dead) from None
 
     def _confirm(self, command: str) -> None:
         try:
@@ -242,7 +256,7 @@ class Scope(ExtrasMixin):
         only then read the error queue, so a busy scope is not mistaken for a
         silent one. Measured: `*OPC?` waits (autoset 3.46 s, memory depth 0.9 s)."""
         self._guard()
-        self.transport.write(command, self.timeout)
+        self._send(command, self.timeout)
         self._await_completion(command, timeout)
         self._confirm(command)
 
@@ -263,6 +277,9 @@ class Scope(ExtrasMixin):
         self._guard()
         try:
             return self.transport.query(command, timeout or self.timeout)
+        except WriteTimeout:
+            self.dead = _WRITE_HANG.format(what=repr(command))
+            raise InstrumentUnresponsive(self.dead) from None
         except NoReply as e:
             raise self._no_reply(command, e) from None
 
@@ -270,6 +287,9 @@ class Scope(ExtrasMixin):
         self._guard()
         try:
             return self.transport.query_bytes(command, timeout)
+        except WriteTimeout:
+            self.dead = _WRITE_HANG.format(what=repr(command))
+            raise InstrumentUnresponsive(self.dead) from None
         except NoReply as e:
             raise self._no_reply(command, e) from None
 

@@ -35,7 +35,7 @@ import struct
 import zlib
 from pathlib import Path
 
-from siglent_sds2354xhd.errors import NoReply
+from siglent_sds2354xhd.errors import NoReply, WriteTimeout
 from siglent_sds2354xhd.scpi import choose, header_matches, header_parts, parse_float
 from siglent_sds2354xhd.transport import Transport
 
@@ -227,6 +227,7 @@ class FakeScope(Transport):
         self.busy_reads = 0
         self.countdown: int | None = None
         self._dead = False
+        self._write_dead = False  # hang class 2: USB bulk-OUT writes time out
         self.off_channel_reads = 0
         self.closed = False
         self.trigger_status = "Auto"
@@ -248,7 +249,7 @@ class FakeScope(Transport):
     @property
     def wedged(self) -> bool:
         """Hung, or about to hang (a delayed wedge whose -200 is still readable)."""
-        return self._dead or self.countdown is not None
+        return self._dead or self._write_dead or self.countdown is not None
 
     @wedged.setter
     def wedged(self, value: bool) -> None:
@@ -256,6 +257,8 @@ class FakeScope(Transport):
 
     # ---- Transport
     def write(self, command, timeout=None):
+        if self._write_dead:
+            raise WriteTimeout("USB write timed out: [Errno 60] Operation timed out")  # measured after the list setter
         text = command.decode("ascii") if isinstance(command, bytes) else command
         self.log.append((text.strip(), timeout))
         reply = self.respond(text.strip())
@@ -304,6 +307,7 @@ class FakeScope(Transport):
 
     def reset_wedge(self) -> None:
         self._dead = False
+        self._write_dead = False
         self.countdown = None
         self.wedge_cause = None
         self.replies.clear()
@@ -435,7 +439,7 @@ class FakeScope(Transport):
                 return self._entry(pattern, kind, writable, command, is_query, args)
         if self._is_hang_setter(mnemonics, is_query):
             # measured: the 20-value list setter was followed by USB bulk-OUT write timeouts
-            self._dead = True
+            self._write_dead = True  # the setter itself was accepted; every LATER write times out
             self.wedge_cause = "list-valued X/L/H trigger setter (measured hang)"
             return None
         g = self._generic(mnemonics, is_query, args, command)

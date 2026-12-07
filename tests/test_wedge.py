@@ -363,3 +363,64 @@ def test_no_value_tool_wedges_with_features_on_in_a_wrong_mode(tools, name, args
     except ToolError as e:
         assert REFUSAL.search(str(e)), str(e)
     assert not tools.wedged, tools.wedge_cause
+
+
+# --------------------------------------------- hang class 2: USB writes time out (measured)
+def _hang2(fake):
+    fake.write(":TRIG:TYPE PATTern")
+    fake.write(":TRIGger:PATTern:INPut L,X,X,X,X,X,X,X,X,X,X,X,X,X,X,X,X,X,X,H")  # the setter itself is accepted
+    assert fake.wedged
+
+
+def test_write_timeouts_latch_the_driver_as_a_hang():
+    fake, s = mk()
+    _hang2(fake)
+    with pytest.raises(InstrumentUnresponsive, match="not accepting commands.*forced|power"):
+        s.query("*IDN?")
+    assert s.dead
+    n = len(fake.log)
+    with pytest.raises(InstrumentUnresponsive):
+        s.write(":TIM:SCAL 1e-6")
+    assert len(fake.log) == n
+
+
+def test_write_timeouts_latch_the_server_even_when_they_happen_inside_connect(tools):
+    _hang2(tools)
+    for _ in range(2):  # the session sync itself fails to write
+        with pytest.raises(ToolError):
+            run_tool("sds_identify", {})
+    assert srv._unresponsive and "not accepting commands" in srv._unresponsive
+    n = len(tools.log)
+    for name, args in (("sds_status", {}), ("sds_errors", {}), ("sds_screenshot", {})):
+        with pytest.raises(ToolError, match="latched"):
+            run_tool(name, args)
+    assert len(tools.log) == n
+    with pytest.raises(ToolError):  # the health check keeps failing until the owner has power-cycled it
+        run_tool("sds_health_check", {})
+    assert srv._unresponsive
+    tools.reset_wedge()
+    run_tool("sds_health_check", {})
+    assert srv._unresponsive is None
+
+
+def test_write_timeouts_in_the_session_sync_count_towards_the_latch(monkeypatch):
+    fake = FakeScope()
+
+    @contextmanager
+    def connect(**kw):
+        scope = Scope(fake, sleep=lambda s: None, liveness_timeout=0.01)
+        scope.sync()  # as the real connect(): fails before any tool code runs
+        yield scope
+
+    monkeypatch.setattr(srv, "connect", connect)
+    monkeypatch.setattr(srv, "_unresponsive", None)
+    monkeypatch.setattr(srv, "_transport_failures", 0)
+    _hang2(fake)
+    with pytest.raises(ToolError):
+        run_tool("sds_identify", {})
+    assert srv._unresponsive is None  # one timeout may be a hiccup
+    with pytest.raises(ToolError):
+        run_tool("sds_identify", {})
+    assert srv._unresponsive and "not accepting commands" in srv._unresponsive
+    with pytest.raises(ToolError, match="latched"):
+        run_tool("sds_status", {})
