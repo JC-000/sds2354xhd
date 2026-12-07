@@ -78,7 +78,7 @@ class SurfaceMixin(GroupMixin):
 
     def decode_config(self, bus: int, *, enabled: bool | None = None, protocol: str | None = None,
                       format: str | None = None, settings: dict[str, Any] | None = None,
-                      list_view: str | None = None) -> dict:
+                      list_view: str | None = None, decode_enabled: bool | None = None) -> dict:
         """Configure one decode bus: on/off, protocol, number format and the protocol's settings. The
         protocol of the settings is `protocol` if given, else the bus's current one; settings need the bus
         on (it is switched on first when `enabled` is true). `list_view` selects the event list: OFF, D1, D2."""
@@ -102,6 +102,9 @@ class SurfaceMixin(GroupMixin):
             self._require_verified("decode.enable")
         if list_view is not None:
             self._require_verified("decode.list_view")
+        if decode_enabled is not None:
+            self._require_verified("decode.enable")
+            self.write(f":DEC {onoff(bool(coerce_bool(decode_enabled)))}")
         if enabled is not None and enabled and not was_on:
             self.write(f":DEC:BUS{n} ON")
         self._gwrite(bus_plan)

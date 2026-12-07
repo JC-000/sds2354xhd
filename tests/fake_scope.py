@@ -492,6 +492,9 @@ class FakeScope(Transport):
         if is_query and len(n) == 4 and n[0].startswith("FUNC") and n[2].startswith("FILT") and n[3].startswith(("HFR", "LFR")):
             self.push_error(-200, "Execution error")  # measured: HFRequency? with a non-filter operator
             return None
+        if not is_query and len(n) == 2 and n[0].startswith("REF") and n[1].startswith("DATA"):
+            self.stored.append(command)
+            return None
         if not is_query and len(n) == 3 and n[0].startswith("MTES") and n[1].startswith("MASK") and n[2].startswith("CRE"):
             self.stored.append(command)
             return None
@@ -581,7 +584,9 @@ class FakeScope(Transport):
             return self.generic.get(key, default).encode() + b"\n"
         a = args.strip()
         try:
-            if re.fullmatch(r"[-+]?\d\.\d+E[-+]\d+", default):
+            if names in _OPTIONS:
+                a = choose(a, _OPTIONS[names], "value")
+            elif re.fullmatch(r"[-+]?\d\.\d+E[-+]\d+", default):
                 a = _f(parse_float(a))
             elif default in ("ON", "OFF"):
                 if a.upper() not in ("ON", "OFF", "1", "0"):
@@ -589,8 +594,6 @@ class FakeScope(Transport):
                 a = "ON" if a.upper() in ("ON", "1") else "OFF"
             elif re.fullmatch(r"[-+]?\d+", default):
                 a = str(int(parse_float(a)))
-            elif names in _OPTIONS:
-                a = choose(a, _OPTIONS[names], "value")
         except ValueError:
             self.push_error(-224, "Illegal parameter value")
             return None

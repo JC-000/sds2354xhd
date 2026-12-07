@@ -393,13 +393,15 @@ async def sds_decode(
     format: Literal[tuple(DECODE_FORMATS)] | None = None,  # type: ignore[valid-type]
     settings: dict[str, Any] | None = Field(default=None, description="Protocol settings (sources must be channels that are on)"),
     list_view: Literal["OFF", "D1", "D2"] | None = None,
+    decode_enabled: bool | None = Field(default=None, description="The global decode on/off (`:DECode`), separate from the bus switch"),
 ) -> dict[str, Any]:
     """Configure one serial decode bus: on/off, protocol, number format, per-protocol settings (sources,
     thresholds, baud rate, ...), and the event list view. Returns the decode state read back. Changes are
     only possible for settings verified on this unit (docs/surface-status.md); until then this tool reports
     them as unverified and sends nothing."""
     return await _run(lambda s: s.decode_config(bus, enabled=enabled, protocol=protocol, format=format,
-                                                settings=settings, list_view=list_view))
+                                                settings=settings, list_view=list_view,
+                                                decode_enabled=decode_enabled))
 
 
 sds_decode.__doc__ = _doc(sds_decode.__doc__ or "", [f"decode.{x.lower()}" for x in DECODE_PROTOCOLS])
