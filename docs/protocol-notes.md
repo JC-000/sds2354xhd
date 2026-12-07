@@ -457,3 +457,9 @@ With the feature on, in the matching mode and with the source channel on, on an 
 After `:RECall:FDEFault`: trigger EDGE/AUTO, 20M, 2 GSa/s, C1 on and C2-C4 off, every feature off, generator output OFF. Date and time **survived** the default (no jump). The display
 settings and the buzzer/screen saver were unchanged (as measured before). The IIC decode thresholds returned from 0.041 V to 0.2 V; the UART decode thresholds stayed at 0.041 V
 (UART RX and TX), so the threshold side effect partly survives a default.
+
+### Math F1 and FFT (measured on hardware, corrected order)
+
+F1 on first, then the operation: FFT accepted and read back, 14 FFT fields (centre, mode, points, reference level, scale, search mode and order, table options,
+excursion, threshold, span, window; eight of them with a same-value write only), operation FILTer and `filter_type`, then operation back to ADD and F1 off.
+The filter HF/LF frequency queries and `fft_unit` were not sent. No rejection, no side effect, health checks 4-16 ms (no slowdown with FFT at 2M points).

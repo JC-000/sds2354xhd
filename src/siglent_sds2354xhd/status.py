@@ -51,7 +51,7 @@ CMDS: dict[str, tuple[str, str]] = {
     "trigger.type": ("verified", "all 22 types accepted and read back"),
     "decode.enable": ("verified", ":DECode ON|OFF and :DECode:BUS1 ON|OFF: accepted, read back; NOTE it rewrote the decode thresholds (see decode.uart)"),
     "decode.list_view": ("unverified", ":DECode:LIST OFF|D1|D2"),
-    "math.enable": ("unverified", ":FUNCtion<n> ON|OFF"),
+    "math.enable": ("verified", ":FUNCtion1 ON|OFF: accepted, read back"),
     "mask_test.enable": ("verified", ":MTESt ON|OFF: accepted, read back"),
     "history.enable": ("unverified", ":HISTory ON|OFF"),
     "digital.enable": ("unverified", ":DIGital ON|OFF"),
@@ -263,6 +263,15 @@ NOTES[('search.runt', 'polarity')] = 'accepted but read back unchanged EVEN with
 NOTES[("decode.uart", "rxthreshold")] = ("NOT verified: switching decode and the bus on and the protocol to UART rewrote the decode thresholds "
                                           "(0.2 V -> 0.041 V) and restoring the protocol did not undo it")
 NOTES[("decode.uart", "txthreshold")] = NOTES[("decode.uart", "rxthreshold")]
+
+
+
+# stage 4b (math F1, live): the operation and its fields after the function was switched on
+VERIFIED.setdefault("function", set()).update(['fft_hcenter', 'fft_mode', 'fft_points', 'fft_rlevel', 'fft_scale', 'fft_search', 'fft_search_excursion', 'fft_search_porder', 'fft_search_table', 'fft_search_table_delta', 'fft_search_table_frequency', 'fft_search_threshold', 'fft_span', 'fft_window', 'filter_type'])
+VERIFIED["function"].add("operation")
+for _k in ['fft_hcenter', 'fft_mode', 'fft_points', 'fft_rlevel', 'fft_scale', 'fft_search_excursion', 'fft_search_threshold', 'fft_span']:
+    NOTES.setdefault(("function", _k), "verified with a same-value write only")
+NOTES[("function", "operation")] = "verified (FFT, FILTer, ADD) only while the function is ON: ignored while it is off"
 
 
 if __name__ == "__main__":

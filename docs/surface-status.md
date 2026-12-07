@@ -362,25 +362,25 @@ hung the instrument, never sent.
 | function | diff_dx | unverified |  |
 | function | eres_bits | unverified |  |
 | function | fft_autoset | unverified |  |
-| function | fft_hcenter | unverified |  |
-| function | fft_span | unverified |  |
+| function | fft_hcenter | verified | verified with a same-value write only |
+| function | fft_span | verified | verified with a same-value write only |
 | function | fft_load | unverified |  |
-| function | fft_mode | unverified |  |
-| function | fft_points | unverified |  |
+| function | fft_mode | verified | verified with a same-value write only |
+| function | fft_points | verified | verified with a same-value write only |
 | function | fft_reset | unverified |  |
-| function | fft_rlevel | unverified |  |
-| function | fft_scale | unverified |  |
-| function | fft_search | unverified |  |
-| function | fft_search_excursion | unverified |  |
+| function | fft_rlevel | verified | verified with a same-value write only |
+| function | fft_scale | verified | verified with a same-value write only |
+| function | fft_search | verified |  |
+| function | fft_search_excursion | verified | verified with a same-value write only |
 | function | fft_search_mon | unverified |  |
-| function | fft_search_porder | unverified |  |
-| function | fft_search_table | unverified |  |
-| function | fft_search_table_delta | unverified |  |
-| function | fft_search_table_frequency | unverified |  |
-| function | fft_search_threshold | unverified |  |
+| function | fft_search_porder | verified |  |
+| function | fft_search_table | verified |  |
+| function | fft_search_table_delta | verified |  |
+| function | fft_search_table_frequency | verified |  |
+| function | fft_search_threshold | verified | verified with a same-value write only |
 | function | fft_unit | unverified |  |
-| function | fft_window | unverified |  |
-| function | filter_type | unverified |  |
+| function | fft_window | verified |  |
+| function | filter_type | verified |  |
 | function | integrate_gate | unverified |  |
 | function | integrate_offset | unverified |  |
 | function | interpolate_coef | unverified |  |
@@ -389,7 +389,7 @@ hung the instrument, never sent.
 | function | label_text | unverified |  |
 | function | maxhold_sweeps | unverified |  |
 | function | minhold_sweeps | unverified |  |
-| function | operation | unverified | NOT verified: `:FUNCtion1:OPERation FFT` was accepted but read back ADD while F1 was off (ignored until the function is on) |
+| function | operation | verified | verified (FFT, FILTer, ADD) only while the function is ON: ignored while it is off |
 | function | position | unverified |  |
 | function | scale | unverified |  |
 | function | source1 | unverified |  |
@@ -474,7 +474,7 @@ hung the instrument, never sent.
 | trigger.type | verified | all 22 types accepted and read back |
 | decode.enable | verified | :DECode ON|OFF and :DECode:BUS1 ON|OFF: accepted, read back; NOTE it rewrote the decode thresholds (see decode.uart) |
 | decode.list_view | unverified | :DECode:LIST OFF|D1|D2 |
-| math.enable | unverified | :FUNCtion<n> ON|OFF |
+| math.enable | verified | :FUNCtion1 ON|OFF: accepted, read back |
 | mask_test.enable | verified | :MTESt ON|OFF: accepted, read back |
 | history.enable | unverified | :HISTory ON|OFF |
 | digital.enable | unverified | :DIGital ON|OFF |
