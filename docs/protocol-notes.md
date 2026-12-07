@@ -400,3 +400,12 @@ host's local wall-clock time is what is written. `sds_set_clock` is verified.
 
 The programming guide lists the SPI/UART/I2S bit order as `{LSM|MSB}`; the unit answers `LSB` for SPI and UART (both read on this unit; I2S was never read) and `LSM` is a typo. The field tables use
 `LSB|MSB`; `tests/test_surface.py` fails if `LSM` returns.
+
+### Measured on hardware: setters are ignored while their feature is off (a pattern)
+
+`:FUNCtion1:OPERation FFT` was accepted without error but read back `ADD` while F1 was off; after `:FUNCtion1 ON` the function read back ON.
+Same pattern as `:MEASure:GATE`, `:SEARch:MODE`, `:MTESt:IDISplay` and the DVM alarm, auto-range and hold options: an operator, mode or
+option setter of a feature that is off is accepted and ignored. The sequence for a feature is therefore: switch it on, then set its mode
+and settings, then restore the settings, then switch it off. The first stage-4 plan had the operation before the switch and stopped at its
+gate (nothing but F1 left on, restored by the plan's own `:FUNCtion1 OFF`). The stage-5 (decode) plan has the same flaw (protocol and format
+before decode and the bus are on) and was not run.

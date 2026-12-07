@@ -389,7 +389,7 @@ hung the instrument, never sent.
 | function | label_text | unverified |  |
 | function | maxhold_sweeps | unverified |  |
 | function | minhold_sweeps | unverified |  |
-| function | operation | unverified |  |
+| function | operation | unverified | NOT verified: `:FUNCtion1:OPERation FFT` was accepted but read back ADD while F1 was off (ignored until the function is on) |
 | function | position | unverified |  |
 | function | scale | unverified |  |
 | function | source1 | unverified |  |

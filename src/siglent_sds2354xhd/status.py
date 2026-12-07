@@ -85,6 +85,7 @@ CMDS: dict[str, tuple[str, str]] = {
 }
 
 NOTES: dict[tuple[str, str], str] = {
+    ("function", "operation"): "NOT verified: `:FUNCtion1:OPERation FFT` was accepted but read back ADD while F1 was off (ignored until the function is on)",
     ("mtest", "source"): "verified with a same-value write only (C1)",
     ("search.edge", "source"): "verified with a same-value write only (C1); written with search off",
     ("search.edge", "level"): "verified with a same-value write only (0 V); written with search off",
