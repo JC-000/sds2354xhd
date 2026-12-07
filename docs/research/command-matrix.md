@@ -1,5 +1,9 @@
 # SDS2354X HD: SCPI command matrix (hardware-verified against the guide)
 
+> Note: the JSON next to this file keeps only facts (headers, forms, terse syntax, allowed values, guide page) and
+> what this instrument answered. Descriptions and prose from the guide are intentionally omitted; see the guide
+> revision named below.
+
 Source of truth for the command list: Siglent "SDS Series Digital Oscilloscope Programming Guide",
 revision **EN11G** (855 pp), fetched from
 `https://www.int.siglent.com/u_file/document/SDS5000X_ProgrammingGuide_EN11G.pdf`.
@@ -39,19 +43,19 @@ Slow replies: `:PRINt? PNG,NORMal` 1.75 s (20,700-byte PNG), `:WAVeform:DATA?` a
 **What happened.** With the cursor subsystem OFF (`:CURSor?` = `OFF`), a guide-spelled value query hung the
 entire instrument application.
 
-Timeline (host clock of the logging machine):
+Timeline (seconds relative to the last normal reply; wall-clock times are intentionally omitted):
 
-| Time | Event |
+| Time (relative to the last normal reply) | Event |
 |---|---|
-| 11:35:01 | Last normal reply: `:CURSor:YREFerence?` answered `OFFSet` in 2.9 ms. Before it, the four other CURSor queries (`:CURSor?`, `TAGStyle?`, `XREFerence?`, `YREFerence?`) all answered in under 3 ms. |
-| 11:35:09 | `:CURSor:IXDelta?` sent (1.5 s timeout), no reply; sent again (6 s timeout), no reply. The error queue then held two `-200,"Execution error"` entries (one per attempt) and `SYST:ERR?` still answered, so the instrument was alive. |
-| 11:35:20 | `:CURSor:MITem?` sent twice (1.5 s and 6 s), no reply. The following `SYST:ERR?` timed out. |
-| 11:35:29 | Health check `*IDN?` (3 s, then 6 s): no reply. Scan stopped. |
-| 11:36:46 to 11:37:20 | Recovery ladder, none worked: single `*IDN?` (no reply); `INITIATE_ABORT_BULK_IN` + `CHECK_ABORT_BULK_IN_STATUS` + `clear_halt` (control requests succeeded, `*IDN?` no reply); `INITIATE_CLEAR` + `CHECK_CLEAR_STATUS` (success, not pending, `*IDN?` no reply); close, 10 s wait, reopen (`*IDN?` no reply). The USB layer stayed alive throughout (enumerated, control transfers answered) while SCPI was dead. |
+| T+0 s | Last normal reply: `:CURSor:YREFerence?` answered `OFFSet` in 2.9 ms. Before it, the four other CURSor queries (`:CURSor?`, `TAGStyle?`, `XREFerence?`, `YREFerence?`) all answered in under 3 ms. |
+| T+8 s | `:CURSor:IXDelta?` sent (1.5 s timeout), no reply; sent again (6 s timeout), no reply. The error queue then held two `-200,"Execution error"` entries (one per attempt) and `SYST:ERR?` still answered, so the instrument was alive. |
+| T+19 s | `:CURSor:MITem?` sent twice (1.5 s and 6 s), no reply. The following `SYST:ERR?` timed out. |
+| T+28 s | Health check `*IDN?` (3 s, then 6 s): no reply. Scan stopped. |
+| T+105 s to T+139 s | Recovery ladder, none worked: single `*IDN?` (no reply); `INITIATE_ABORT_BULK_IN` + `CHECK_ABORT_BULK_IN_STATUS` + `clear_halt` (control requests succeeded, `*IDN?` no reply); `INITIATE_CLEAR` + `CHECK_CLEAR_STATUS` (success, not pending, `*IDN?` no reply); close, 10 s wait, reopen (`*IDN?` no reply). The USB layer stayed alive throughout (enumerated, control transfers answered) while SCPI was dead. |
 | later | Owner observations: the display stayed lit but the on-screen clock was frozen; touchscreen and front-panel buttons did nothing; unplugging the USB cable had no effect; a short press of the power button did nothing; only press-and-hold forced it off. So the **whole instrument application hung**, not only the SCPI task. |
-| 12:27:54 | After the owner's power-cycle the first `*IDN?` answered at once (no boot wait needed). |
+| T+3173 s | After the owner's power-cycle the first `*IDN?` answered at once (no boot wait needed). |
 
-Unresponsive for at least 52 minutes (11:35:09 to the first reply at 12:27:54; the exact power-cycle time is not
+Unresponsive for at least 52 minutes (T+8 s to the first reply at T+3173 s; the exact power-cycle time is not
 known). All settings were back at the found defaults after the forced power-off (see section 3).
 
 **Which query did it.** Evidence points at `:CURSor:MITem?`: after `:CURSor:IXDelta?` the instrument still
@@ -70,7 +74,7 @@ some of them freeze the firmware.
   `:FUNCtion<x>?`) and gate the value queries on it.
 - Do not retry an unanswered query that left anything other than `-113` in the error queue.
 - After any timeout, a late reply may arrive for an earlier request. The USBTMC `bTag` must be checked and stale
-  messages discarded (it happened at 12:32:33: a late `0,"No error"` with tag 120 arrived while tag 123 was
+  messages discarded (it happened at T+3452 s: a late `0,"No error"` with tag 120 arrived while tag 123 was
   expected, and the next `SYST:ERR?` read returned a zero-length header). That glitch made the scan wrongly mark
   `:MEASure:DITMe<n>` as stalled: those headers are plain `-113` undefined.
 - Every unanswered query appends one error-queue entry per attempt (a query sent twice leaves two `-113`).
@@ -96,7 +100,7 @@ some of them freeze the firmware.
   `:CHAN3:SWIT OFF`, `:CHAN4:SWIT OFF`. Each read back OFF with a clean error queue (one stray `-113` for an
   interrupted scan query was present). Acquisition returned by itself to 2.00E+09 / 20M / 2.00E+04, no memory-depth
   write was needed. Final health check: CH1 ON, CH2 to CH4 OFF, 2 GSa/s, 20M, source C1, BYTE, queue empty.
-- **Rows collected with four channels on** (12:28:10 to 12:31:14, 85 query rows, flagged
+- **Rows collected with four channels on** (T+3189 s to T+3373 s, 85 query rows, flagged
   `collected_with_4_channels_on` in the JSON): DISPlay 13, MEASure 23, SYSTem 22, TIMebase 7, TRIGger 10,
   WAVeform 10. Values in those rows that depend on the acquisition (`:WAVeform:POINt?`, the WAVEDESC table below,
   the 4-channel `:WAVeform:DATA?` block size) reflect 1 GSa/s and 10M, not the found state. Acquisition-dependent
