@@ -193,6 +193,6 @@ arguments) and the system-area test.
 
 Two states have been observed: (a) display and clock frozen, front panel dead (after cursor value queries with cursors off):
 only a forced power-off recovered it; (b) front panel alive, USB writes time out (after the list-valued pattern-input
-setter): the USB interface was stuck; recovery is not yet established, and the single place to update once it is known is
-`errors.USB_STUCK_RECOVERY`. Both messages tell the model and the user to stop and not retry; the first USB write timeout
+setter): the USB interface was stuck; unplugging and replugging the USB cable at the scope (no power-cycle) recovered it once,
+waiting alone did not (one observation; the single place to update is `errors.USB_STUCK_RECOVERY`). Both messages tell the model and the user to stop and not retry; the first USB write timeout
 inside a session already carries that text.

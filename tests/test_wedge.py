@@ -440,4 +440,4 @@ def test_first_write_timeout_inside_the_session_sync_already_carries_the_guidanc
     msg = str(ei.value)
     assert "not accepting commands" in msg and "do not retry" in msg
     assert "front panel is dead" in msg and "front panel still works" in msg and "forced power-off" in msg
-    assert "not yet established" in msg  # the one place to update once the recovery for state (b) is known
+    assert "cable unplug and replug" in msg  # the one place to update (errors.USB_STUCK_RECOVERY)

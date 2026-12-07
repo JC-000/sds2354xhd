@@ -354,3 +354,16 @@ gated and were not sent at all: advanced measurement values and statistics, mask
 history frame and time, decode results, cursor values (`IXDelta?` and `MITem?` are never sent by any tool). The
 reply shapes of those queries are unknown; the fake invents plausible ones (marked assumed in tests/fake_scope.py).
 Self-calibration is implemented behind `confirm=true` and has never been run.
+
+### Outcome of the second event (observed)
+
+- The state lasted more than an hour. A fresh-session `*IDN?` timed out in the bulk-OUT write at about 30 s, 40 min and
+  later; a patient wait alone did not recover it. The device still enumerated (vendor `0xf4ec`, product `0x100c`) throughout.
+- **Unplugging and replugging the USB cable at the scope (no power-cycle) recovered it:** the next fresh session's `*IDN?`
+  answered at once. One observation, not a general rule.
+- After recovery: the error queue was **empty** (the scope logged nothing readable about the pattern-input write),
+  `*ESR?` read 16 once (execution-error bit; the queue had nothing) and 0 afterwards, `*STB?` 0. The trigger type was
+  still PATTern, all other settings as before, the screenshot showed the normal screen (no dialog), and the clock had been
+  set approximately from the front panel by the owner. Not read back: the pattern input list (reading it was dropped from
+  the plan).
+- So: not a confirmed total hang. The front panel stayed responsive and the USB function recovered by a cable replug.

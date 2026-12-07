@@ -60,8 +60,10 @@ class InstrumentUnresponsive(TransportError):
 
 
 # ---- what to tell the user when the scope stops answering: ONE place (two distinct states have been observed)
-# UPDATE THIS when the recovery for state (b) is established (cable replug / power-cycle are being tested).
-USB_STUCK_RECOVERY = "not yet established: a USB cable replug and a power-cycle are being tested"
+# State (b) was recovered ONCE by unplugging and replugging the USB cable at the scope (no power-cycle), after more than
+# an hour of write timeouts; waiting alone did not recover it. One observation: update if that changes.
+USB_STUCK_RECOVERY = ("a USB cable unplug and replug at the scope (no power-cycle), which recovered it once after more "
+                      "than an hour of write timeouts; waiting alone did not")
 
 
 def hang_guidance() -> str:
