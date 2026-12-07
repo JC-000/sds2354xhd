@@ -506,3 +506,11 @@ About 6 400 driver operations, no hang. Facts that changed the driver (details a
   call straight after answered `The number of measurements is zero` (returned as `invalid`) or a repeated STDEV (flagged): re-enabling the items makes the scope recompute for a while.
 - DVM: the reading after a mode change was returned after the 1.5 s settle (`settled_after_s`). Counter: with C1 as source and nothing connected, `:COUN:CURR?` answered 1.0:
   returned as `below_range`.
+
+### Acquisition counter and the shared settle state (measured on hardware, round 13)
+
+- `:ACQ:NUMACq?` is not a live counter: it read 48 on every one of eight reads 0.5 s apart with the acquisition running, and 48 again when stopped; after `run()` it read 0 (it had read
+  9644 in an earlier state). It is therefore not used as evidence of freshness (it never advances here, and it resets on run).
+- Through the MCP tool path with a fresh process per call: a vertical-scale change followed by `sds_measure` in the next process waited out the settle time (1.6 s), read twice and
+  reported `settled: true` with the evidence (0.48 mV pk-pk at 2 mV/div, 40 mV at 1 V/div); an immediate second call returned error text (`invalid`, `settled: false`). A depth change
+  followed by `sds_waveform` in the next process returned the settled rate and point count (200 MSa/s and 2M points at 1 ms/div) and fetched.

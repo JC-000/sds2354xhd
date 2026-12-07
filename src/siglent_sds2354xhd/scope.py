@@ -1119,6 +1119,9 @@ class Scope(ExtrasMixin):
                 if wait > 0:
                     self.sleep(wait)  # measured: values read 0.3 s after a range change were still the previous range's
             values, raw, invalid = self._read_items(names)
+            if not recent and invalid:
+                mnotes.append("this read returned error text: the scope recomputes for a while after the items are switched on (measured); "
+                              "read again in a few seconds")
             if not recent:
                 changed = self._recently_changed(MEASURE_LAG_WINDOW_S)
                 evidence = ("the readout was confirmed updating after the last setting change (a single read)" if changed else
