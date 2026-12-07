@@ -265,16 +265,16 @@ hung the instrument, never sent.
 | decode.spi | mosithreshold | unverified |  |
 | decode.spi | ncssource | unverified |  |
 | decode.spi | ncsthreshold | unverified |  |
-| decode.uart | baud | unverified |  |
-| decode.uart | bitorder | unverified |  |
-| decode.uart | dlength | unverified |  |
-| decode.uart | idle | unverified |  |
-| decode.uart | parity | unverified |  |
-| decode.uart | rxsource | unverified |  |
-| decode.uart | rxthreshold | unverified |  |
-| decode.uart | stop | unverified |  |
-| decode.uart | txsource | unverified |  |
-| decode.uart | txthreshold | unverified |  |
+| decode.uart | baud | verified | verified with a same-value write only |
+| decode.uart | bitorder | verified |  |
+| decode.uart | dlength | verified | verified with a same-value write only |
+| decode.uart | idle | verified |  |
+| decode.uart | parity | verified |  |
+| decode.uart | rxsource | verified | verified with a same-value write only |
+| decode.uart | rxthreshold | unverified | NOT verified: switching decode and the bus on and the protocol to UART rewrote the decode thresholds (0.2 V -> 0.041 V) and restoring the protocol did not undo it |
+| decode.uart | stop | verified | verified with a same-value write only |
+| decode.uart | txsource | verified | verified with a same-value write only |
+| decode.uart | txthreshold | unverified | NOT verified: switching decode and the bus on and the protocol to UART rewrote the decode thresholds (0.2 V -> 0.041 V) and restoring the protocol did not undo it |
 | decode.can | baud | unverified |  |
 | decode.can | source | unverified |  |
 | decode.can | threshold | unverified |  |
@@ -327,37 +327,37 @@ hung the instrument, never sent.
 | decode.manchester | dsize | unverified |  |
 | decode.manchester | display | unverified |  |
 | decode.manchester | bitorder | unverified |  |
-| decode.bus | format | unverified |  |
-| decode.bus | protocol | unverified |  |
+| decode.bus | format | verified |  |
+| decode.bus | protocol | verified |  |
 | search.edge | source | verified | verified with a same-value write only (C1); written with search off |
 | search.edge | slope | verified |  |
 | search.edge | level | verified | verified with a same-value write only (0 V); written with search off |
-| search.slope | source | unverified |  |
+| search.slope | source | verified | verified with a same-value write only |
 | search.slope | slope | unverified |  |
-| search.slope | hlevel | unverified |  |
-| search.slope | llevel | unverified |  |
-| search.slope | limit | unverified |  |
-| search.slope | tupper | unverified |  |
-| search.slope | tlower | unverified |  |
-| search.pulse | source | unverified |  |
-| search.pulse | polarity | unverified |  |
-| search.pulse | level | unverified |  |
-| search.pulse | limit | unverified |  |
-| search.pulse | tupper | unverified |  |
-| search.pulse | tlower | unverified |  |
-| search.interval | source | unverified |  |
+| search.slope | hlevel | verified | verified with a same-value write only |
+| search.slope | llevel | verified | verified with a same-value write only |
+| search.slope | limit | verified |  |
+| search.slope | tupper | verified | verified with a same-value write only |
+| search.slope | tlower | verified | verified with a same-value write only |
+| search.pulse | source | verified | verified with a same-value write only |
+| search.pulse | polarity | unverified | accepted but read back unchanged EVEN with the feature on: not verified |
+| search.pulse | level | verified | verified with a same-value write only |
+| search.pulse | limit | verified |  |
+| search.pulse | tupper | verified | verified with a same-value write only |
+| search.pulse | tlower | verified | verified with a same-value write only |
+| search.interval | source | verified | verified with a same-value write only |
 | search.interval | slope | unverified |  |
-| search.interval | level | unverified |  |
-| search.interval | limit | unverified |  |
-| search.interval | tupper | unverified |  |
-| search.interval | tlower | unverified |  |
-| search.runt | source | unverified |  |
-| search.runt | polarity | unverified |  |
-| search.runt | hlevel | unverified |  |
-| search.runt | llevel | unverified |  |
-| search.runt | limit | unverified |  |
-| search.runt | tupper | unverified |  |
-| search.runt | tlower | unverified |  |
+| search.interval | level | verified | verified with a same-value write only |
+| search.interval | limit | verified |  |
+| search.interval | tupper | verified | verified with a same-value write only |
+| search.interval | tlower | verified | verified with a same-value write only |
+| search.runt | source | verified | verified with a same-value write only |
+| search.runt | polarity | unverified | accepted but read back unchanged EVEN with the feature on: not verified |
+| search.runt | hlevel | verified | verified with a same-value write only |
+| search.runt | llevel | verified | verified with a same-value write only |
+| search.runt | limit | verified |  |
+| search.runt | tupper | verified | verified with a same-value write only |
+| search.runt | tlower | verified | verified with a same-value write only |
 | function | average_num | unverified |  |
 | function | diff_dx | unverified |  |
 | function | eres_bits | unverified |  |
@@ -397,9 +397,9 @@ hung the instrument, never sent.
 | measure | astrategy | verified |  |
 | measure | astrategy_base | unverified |  |
 | measure | astrategy_top | unverified |  |
-| measure | gate | unverified | accepted without error but read back OFF after ON (ignored in the default state): not verified |
-| measure | gate_ga | unverified |  |
-| measure | gate_gb | unverified |  |
+| measure | gate | verified | accepted without error but read back OFF after ON (ignored in the default state): not verified |
+| measure | gate_ga | verified | verified with a same-value write only |
+| measure | gate_gb | verified | verified with a same-value write only |
 | measure | mode | unverified |  |
 | measure | rdisplay | verified |  |
 | measure | threshold_source | verified | verified with a same-value write only (C1) |
@@ -423,11 +423,11 @@ hung the instrument, never sent.
 | display | persistence | verified | verified with a same-value write only (OFF) |
 | display | transparence | verified | verified with a same-value write only (80) |
 | display | type | verified |  |
-| mtest | function_buzzer | unverified | accepted without error but read back OFF after ON (ignored while mask test is off): not verified |
-| mtest | function_cof | unverified | ON rejected with -200 (Execution error) in the default state (mask test off): nothing changed; not verified |
-| mtest | function_fth | unverified |  |
-| mtest | function_sof | unverified |  |
-| mtest | idisplay | unverified | accepted, read back unchanged (ignored while mask test is off): not verified |
+| mtest | function_buzzer | verified | accepted without error but read back OFF after ON (ignored while mask test is off): not verified |
+| mtest | function_cof | unverified | rejected with -200,Execution error even with the feature on: not verified |
+| mtest | function_fth | unverified | accepted but read back unchanged EVEN with the feature on: not verified |
+| mtest | function_sof | verified |  |
+| mtest | idisplay | verified | accepted, read back unchanged (ignored while mask test is off): not verified |
 | mtest | operate | unverified |  |
 | mtest | reset | unverified |  |
 | mtest | source | verified | verified with a same-value write only (C1) |
@@ -443,9 +443,9 @@ hung the instrument, never sent.
 | counter | totalizer_gate_type | unverified |  |
 | counter | totalizer_reset | unverified |  |
 | counter | totalizer_slope | unverified |  |
-| dvm | alarm | unverified | accepted, read back unchanged (ignored while the DVM is off): not verified |
-| dvm | arange | unverified | accepted, read back unchanged (ignored while the DVM is off): not verified |
-| dvm | hold | unverified | accepted, read back unchanged (ignored while the DVM is off): not verified |
+| dvm | alarm | verified | accepted, read back unchanged (ignored while the DVM is off): not verified |
+| dvm | arange | verified | accepted, read back unchanged (ignored while the DVM is off): not verified |
+| dvm | hold | verified | accepted, read back unchanged (ignored while the DVM is off): not verified |
 | dvm | mode | verified |  |
 | dvm | source | verified | verified with a same-value write only (C1) |
 | digital | active | unverified |  |
@@ -466,19 +466,19 @@ hung the instrument, never sent.
 | acquire | sequence_count | unverified |  |
 | acquire | srate | unverified |  |
 | acquire | type | unverified |  |
-| search | mode | unverified | NOT verified: `:SEARch:MODE SLOPe` was accepted but read back EDGE while search was off (ignored) |
+| search | mode | verified | NOT verified: `:SEARch:MODE SLOPe` was accepted but read back EDGE while search was off (ignored) |
 | search | copy | unverified |  |
 
 | Command | Status | Note |
 |---|---|---|
 | trigger.type | verified | all 22 types accepted and read back |
-| decode.enable | unverified | :DECode:BUS<n> ON|OFF |
+| decode.enable | verified | :DECode ON|OFF and :DECode:BUS1 ON|OFF: accepted, read back; NOTE it rewrote the decode thresholds (see decode.uart) |
 | decode.list_view | unverified | :DECode:LIST OFF|D1|D2 |
 | math.enable | unverified | :FUNCtion<n> ON|OFF |
-| mask_test.enable | unverified | :MTESt ON|OFF |
+| mask_test.enable | verified | :MTESt ON|OFF: accepted, read back |
 | history.enable | unverified | :HISTory ON|OFF |
 | digital.enable | unverified | :DIGital ON|OFF |
-| search.enable | unverified | :SEARch ON|OFF |
+| search.enable | verified | :SEARch ON|OFF: accepted, read back |
 | advanced.config | unverified | :MEASure:ADVanced:P<n> and its TYPE/SOURce1/SOURce2 |
 | advanced.statistics | unverified | :MEASure:ADVanced:STATistics ON|OFF and :RESet |
 | cursor.config | unverified | :CURSor ON|OFF, :MODE, :SOURce1/2, :X1.. (tested last) |

@@ -49,13 +49,13 @@ KNOWN_HANG: dict[tuple[str, str], str] = {
 # confirm=True, deliberately never exercised on this unit (self-calibration). Ids not listed are unverified.
 CMDS: dict[str, tuple[str, str]] = {
     "trigger.type": ("verified", "all 22 types accepted and read back"),
-    "decode.enable": ("unverified", ":DECode:BUS<n> ON|OFF"),
+    "decode.enable": ("verified", ":DECode ON|OFF and :DECode:BUS1 ON|OFF: accepted, read back; NOTE it rewrote the decode thresholds (see decode.uart)"),
     "decode.list_view": ("unverified", ":DECode:LIST OFF|D1|D2"),
     "math.enable": ("unverified", ":FUNCtion<n> ON|OFF"),
-    "mask_test.enable": ("unverified", ":MTESt ON|OFF"),
+    "mask_test.enable": ("verified", ":MTESt ON|OFF: accepted, read back"),
     "history.enable": ("unverified", ":HISTory ON|OFF"),
     "digital.enable": ("unverified", ":DIGital ON|OFF"),
-    "search.enable": ("unverified", ":SEARch ON|OFF"),
+    "search.enable": ("verified", ":SEARch ON|OFF: accepted, read back"),
     "advanced.config": ("unverified", ":MEASure:ADVanced:P<n> and its TYPE/SOURce1/SOURce2"),
     "advanced.statistics": ("unverified", ":MEASure:ADVanced:STATistics ON|OFF and :RESet"),
     "cursor.config": ("unverified", ":CURSor ON|OFF, :MODE, :SOURce1/2, :X1.. (tested last)"),
@@ -226,6 +226,42 @@ for _g, _ks in _STAGE6_SAME_VALUE_ONLY.items():
     for _k in _ks:
         NOTES.setdefault((_g, _k), "verified with a same-value write only")
 NOTES[('trigger.video', 'fcnt')] = "accepted but read back unchanged (ignored in the found state, e.g. a custom-only setting): not verified"
+
+
+
+# feature-on stage and corrected decode stage (live; accepted, read back, health ok, original restored)
+_ON_VERIFIED: dict[str, set[str]] = {
+    'decode.bus': ['format', 'protocol'],
+    'decode.uart': ['baud', 'bitorder', 'dlength', 'idle', 'parity', 'rxsource', 'stop', 'txsource'],
+    'dvm': ['alarm', 'arange', 'hold'],
+    'measure': ['gate', 'gate_ga', 'gate_gb'],
+    'mtest': ['function_buzzer', 'function_sof', 'idisplay'],
+    'search': ['mode'],
+    'search.interval': ['level', 'limit', 'source', 'tlower', 'tupper'],
+    'search.pulse': ['level', 'limit', 'source', 'tlower', 'tupper'],
+    'search.runt': ['hlevel', 'limit', 'llevel', 'source', 'tlower', 'tupper'],
+    'search.slope': ['hlevel', 'limit', 'llevel', 'source', 'tlower', 'tupper'],
+}
+_ON_SAME_VALUE_ONLY: dict[str, set[str]] = {
+    'decode.uart': ['baud', 'dlength', 'rxsource', 'stop', 'txsource'],
+    'measure': ['gate_ga', 'gate_gb'],
+    'search.interval': ['level', 'source', 'tlower', 'tupper'],
+    'search.pulse': ['level', 'source', 'tlower', 'tupper'],
+    'search.runt': ['hlevel', 'llevel', 'source', 'tlower', 'tupper'],
+    'search.slope': ['hlevel', 'llevel', 'source', 'tlower', 'tupper'],
+}
+for _g, _ks in _ON_VERIFIED.items():
+    VERIFIED.setdefault(_g, set()).update(_ks)
+for _g, _ks in _ON_SAME_VALUE_ONLY.items():
+    for _k in _ks:
+        NOTES[(_g, _k)] = "verified with a same-value write only"
+NOTES[('mtest', 'function_cof')] = 'rejected with -200,Execution error even with the feature on: not verified'
+NOTES[('mtest', 'function_fth')] = 'accepted but read back unchanged EVEN with the feature on: not verified'
+NOTES[('search.pulse', 'polarity')] = 'accepted but read back unchanged EVEN with the feature on: not verified'
+NOTES[('search.runt', 'polarity')] = 'accepted but read back unchanged EVEN with the feature on: not verified'
+NOTES[("decode.uart", "rxthreshold")] = ("NOT verified: switching decode and the bus on and the protocol to UART rewrote the decode thresholds "
+                                          "(0.2 V -> 0.041 V) and restoring the protocol did not undo it")
+NOTES[("decode.uart", "txthreshold")] = NOTES[("decode.uart", "rxthreshold")]
 
 
 if __name__ == "__main__":

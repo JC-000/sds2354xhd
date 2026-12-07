@@ -111,10 +111,10 @@ def test_decode_state_reads_protocol_settings_only_for_a_bus_that_is_on():
 def test_decode_changes_are_refused_while_unverified_and_the_result_is_gated():
     fake, s = mk()
     with pytest.raises(NotAllowed, match="unverified"):
-        s.decode_config(1, enabled=True)
+        s.decode_config(1, list_view="D1")  # the event list view was never sent
     with pytest.raises(NotAllowed, match="unverified"):
-        s.decode_config(1, protocol="UART")
-    assert fake.writes() == []
+        s.decode_config(1, enabled=True, settings={"sclthreshold": 0.2})  # switching on is verified, this threshold is not
+    assert fake.writes() == [] or all(":DEC" in c and "THR" not in c.upper() for c in fake.writes())
     with pytest.raises(NotAllowed, match="unverified"):
         s.decode_result(1)
     s.allow_unverified = True
@@ -161,7 +161,7 @@ def test_area_reads_never_wedge(area):
     assert out["area"] == area and not fake.wedged and fake.errors == []
 
 
-@pytest.mark.parametrize("area", ["mask_test", "history", "digital", "search"])
+@pytest.mark.parametrize("area", ["history", "digital"])
 def test_switching_a_feature_on_is_refused_while_unverified(area):
     fake, s = mk()
     with pytest.raises(NotAllowed, match="unverified"):

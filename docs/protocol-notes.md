@@ -420,3 +420,13 @@ since the plan was made: `:TRIGger:NEDGe:HSTart` (it read LAST_TRIG after the ho
 same run, then read ACQ_START again at the end of the run; the hold-off start looks coupled to the hold-off mode). Settings that were written with
 their own value only are marked as such in docs/surface-status.md. Sources that were off (C2-C4: IIC SDA, SPI MISO/MOSI/CS/NCS, UART TX, SHOLd DSource)
 were not written.
+
+### Feature-on stage and the decode stage (measured on hardware)
+
+With the feature switched on first, then its mode, then its settings (restored in reverse order): DVM alarm, auto-range and hold; measure gate (on) and its
+GA/GB window; mask-test buzzer, SOF and the invert display option; search mode (SLOPe, PULSe, INTerval, RUNT read back) and the slope/pulse/interval/runt
+settings; decode on, bus 1 on, protocol UART, format HEX and the UART settings: accepted and read back. Still not accepted with the feature on:
+`:MTESt:FUNCtion:COF ON` (rejected `-200`), `:MTESt:FUNCtion:FTH ON` (ignored), and the search PULSe and RUNT polarity (read back unchanged).
+**Side effect:** switching decode and bus 1 on and the protocol to UART rewrote the decode thresholds of bus 1 from 0.2 V to 0.041 V (UART RX/TX and
+IIC SCL/SDA read 0.041 V afterwards), and restoring the protocol and switching decode off did not undo it; the stage stopped at its end-of-stage
+re-read with that as LEFT CHANGED. The threshold steps of the plan were skipped (the values had changed since the plan).
