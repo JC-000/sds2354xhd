@@ -191,7 +191,7 @@ SPECS: dict[str, tuple[str, tuple[tuple[str, str, str, str, str], ...]]] = {
         ('sdathreshold', 'SDAThreshold', 'f', '', ''),
     )),
     'trigger.spi': ('TRIGger:SPI', (
-        ('bitorder', 'BITorder', 'e', 'LSM|MSB', ''),
+        ('bitorder', 'BITorder', 'e', 'LSB|MSB', ''),
         ('clksource', 'CLKSource', 's', '', ''),
         ('clkthreshold', 'CLKThreshold', 'f', '', ''),
         ('cssource', 'CSSource', 's', '', ''),
@@ -210,7 +210,7 @@ SPECS: dict[str, tuple[str, tuple[tuple[str, str, str, str, str], ...]]] = {
     )),
     'trigger.uart': ('TRIGger:UART', (
         ('baud', 'BAUD', 't', '', ''),
-        ('bitorder', 'BITorder', 'e', 'LSM|MSB', ''),
+        ('bitorder', 'BITorder', 'e', 'LSB|MSB', ''),
         ('condition', 'CONDition', 'e', 'STARt|STOP|DATA|ERRor', ''),
         ('data', 'DATA', 'i', '', ''),
         ('dlength', 'DLENgth', 'i', '', ''),
@@ -275,7 +275,7 @@ SPECS: dict[str, tuple[str, tuple[tuple[str, str, str, str, str], ...]]] = {
         ('avariant', 'AVARiant', 'e', 'I2S|LJ|RJ', ''),
         ('bclksource', 'BCLKSource', 's', '', ''),
         ('bclkthreshold', 'BCLKThreshold', 'f', '', ''),
-        ('bitorder', 'BITorder', 'e', 'LSM|MSB', ''),
+        ('bitorder', 'BITorder', 'e', 'LSB|MSB', ''),
         ('channel', 'CHANnel', 'e', 'LEFT|RIGHT', ''),
         ('compare', 'COMPare', 'e', 'EQUal|GREaterthan|LESSthan', ''),
         ('condition', 'CONDition', 'e', 'DATA|MUTE|CLIP|GLITch|RISing|FALLing', ''),
