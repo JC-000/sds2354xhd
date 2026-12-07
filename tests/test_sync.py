@@ -129,17 +129,21 @@ def test_each_sentinel_uses_a_fresh_value(monkeypatch):
         for _ in range(4):
             with pytest.raises(NoReply):
                 s.query(":ACQ:AVER?")
-    tokens = [v for v in seen if v >= 101]  # the rest are the original value being put back
+    tokens = [v for v in seen if v >= 32]  # the rest are the original value being put back
     assert len(tokens) >= 5 and all(a != b for a, b in zip(tokens, tokens[1:]))
 
 
 def test_a_stray_that_equals_this_sessions_token_is_flushed_before_the_sentinel(monkeypatch):
     fake, dev = use(monkeypatch)
-    it = iter([10, 20, 30, 40, 50, 60, 70, 80, 90])
-    monkeypatch.setattr(scope_mod.secrets, "randbelow", lambda n: next(it))  # first token: 111
-    dev.outq.append(b"111\n")  # the previous session's sentinel reply, never read
+
+    def token(self):
+        self._last_token = 40
+        return 40
+
+    monkeypatch.setattr(Scope, "_token", token)
+    dev.outq.append(b"40\n")  # the previous session's sentinel reply, never read
     with session() as s:
-        assert s._last_token == 111
+        assert s.sync_method == "ese"
         assert s.query(":TIM:SCAL?") == "1.00E-06" and s.query("*OPC?") == "1"
         assert s.identify().model == "SDS2354X HD"
 

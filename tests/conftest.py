@@ -10,6 +10,9 @@ def _isolated_env(monkeypatch, tmp_path):
         if k.startswith("SDS2354XHD_"):
             monkeypatch.delenv(k)
     monkeypatch.setenv("SDS2354XHD_LOCK", str(tmp_path / "sds2354xhd.lock"))
+    from siglent_sds2354xhd.scope import Scope
+
+    monkeypatch.setattr(Scope, "_ese_disabled", None)  # the "ESE does not work here" verdict is per process
     monkeypatch.setenv("SDS2354XHD_DATA_DIR", str(tmp_path / "data"))
 
 

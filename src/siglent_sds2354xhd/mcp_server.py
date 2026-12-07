@@ -128,7 +128,8 @@ async def sds_identify() -> dict[str, Any]:
     """Identify the scope: manufacturer, model, serial, firmware, installed
     options (the raw `*OPT?` slots and the non-zero ones) and the transport in use."""
     def act(s: Scope):
-        return {**s.identify().to_dict(), "options": s.options(), "transport": s.transport.name}
+        return {**s.identify().to_dict(), "options": s.options(), "transport": s.transport.name,
+                "sync": {**s.sync_info, "method": s.sync_method}}
     return await _run(act)
 
 

@@ -44,22 +44,47 @@ disagree, the probe wins.
   scope's output queue by a killed process, a Ctrl-C in the middle of a query, or
   a failure that was swallowed, and they would answer the next queries one off,
   across sessions. `connect()` therefore syncs before anything else, and the same
-  mechanism runs after every missed reply. Method "ese": discard what is queued
-  (until nothing comes for 0.2 s), read `*ESE?` (the original value), write `*ESE`
-  with a fresh random value in 101-250 (different from the last), read `*ESE?`
-  discarding every reply until that value returns (strays are queued ahead of it,
-  and nothing else the scope says looks like it), then write the original back.
-  Method "idn" (fallback if `*ESE?` is not answered): discard until quiet, then
-  wait for the exact `*IDN?` text, and drain the error entries the silent `*ESE?`
-  left behind. **TODO-VERIFY, and the first thing to check on hardware:** `*ESE` is
-  IEEE 488.2 but has never been sent to this unit, and it is the first write the
-  package makes. The wait for the sentinel is one `*IDN?`/`*ESE?` waited on for 2 s
-  and then 20 s (no burst of commands). Assumption not yet checked: the pending
-  reply survives the USBTMC abort the transport sends after a timed-out read
-  (`INITIATE_ABORT_BULK_IN`); if this firmware drops it, a merely busy scope would be
-  called hung after 22 s. A safe read-only check: `screenshot(timeout=0.5)` (the scope
-  needs about 1.8 s to render), then read again with a normal timeout and see
-  whether the PNG still arrives.
+  mechanism runs after every missed reply. `SDS2354XHD_SYNC=ese|idn|auto` (default
+  auto) selects the method; `sds_identify` and `sds_health_check` report the
+  method used, the original `*ESE` read and any notes (`sync`).
+  - **"ese"**: discard what is queued (until nothing comes for 0.2 s), read
+    `*ESE?` (the original; signed or padded NR1 such as `+0` or ` 32 ` is
+    parsed), write `*ESE` with a token, read `*ESE?` discarding every reply until
+    the token returns (strays are queued ahead of it, and nothing else the scope
+    says looks like it), then write the original back, in a `finally` path, a
+    failed restore is noted in `sync_info`, not raised. Tokens use only bits any
+    IEEE 488.2 device is expected to implement (OPC, QYE, DDE, EXE, CME) with
+    CME set, so they are never 0 or 1, never the original and never the
+    previous token (a scope that does not implement bits 1 and 6 still reads them
+    back). If the original value is one a crashed sentinel could have left, it is
+    noted and restored as found.
+  - **"idn"** (the fallback): discard until quiet, then wait for the exact `*IDN?`
+    text, then drain the error queue.
+  - The `*ESE` method **never declares the scope hung by itself**. A rejection, an
+    error-queue entry, a token that does not read back, an unexpected shape or
+    silence puts the original back, disables the method for the rest of the
+    process (reason in `sync_info["notes"]`) and falls back to "idn"; this is also
+    how a missed reply later in the session is handled. Only silence for the
+    whole patient `*IDN?` check (2 s, then 20 s on the same sentinel) latches
+    `InstrumentUnresponsive`. `SDS2354XHD_SYNC=ese` forbids the fallback and
+    raises `ScopeError` instead; `idn` never touches `*ESE`.
+  - Cost per session start, counted on the fake (each is one round trip, about
+    1.5-3 ms on the real unit, plus the 0.2 s quiet window both share): "ese" 6
+    (`*ESE?`, `*ESE n`, `*ESE?`, `*ESE orig`, `:SYST:ERR?`, `*IDN?`), "idn" 3
+    (`*IDN?`, `:SYST:ERR?`, `*IDN?`). After a missed reply: "ese" 3 commands
+    (`*ESE n`, `*ESE?`, `*ESE orig`), "idn" 1.
+  - **TODO-VERIFY, first on hardware:** `*ESE` is IEEE 488.2 but has never been sent
+    to this unit and is the first write the package makes. Choose the method there
+    (try `SDS2354XHD_SYNC=idn` first if in doubt). Candidate to evaluate, not
+    implemented: USBTMC `INITIATE_CLEAR` at connect, the standard way to flush a
+    device's I/O buffers. It returned success at USB level on the unit while it was
+    hung; its effect on a healthy unit is untested.
+  - Assumption not yet checked: the pending reply survives the USBTMC abort the
+    transport sends after a timed-out read (`INITIATE_ABORT_BULK_IN`); if this
+    firmware drops it, a merely busy scope would be called hung after 22 s. A safe
+    read-only check: `screenshot(timeout=0.5)` (the scope needs about 1.8 s to
+    render), then read again with a normal timeout and see whether the PNG still
+    arrives.
 - Queries answer in 1 to 4 ms, `*OPC?` in about 10 ms, `:PRIN? PNG` in
   about 1.8 s, a 20 kpt waveform read in about 0.2 s.
 
@@ -240,8 +265,10 @@ Waveform:
 
 ## What the first live session should verify, in order
 
-1. `connect()`'s sync: does `*ESE?` answer, does `*ESE <n>` then `*ESE?` return `n`,
-   and is the original value put back (`sync_method` says `ese` or `idn`)?
+1. **Choose the sync method** (`SDS2354XHD_SYNC`): does `*ESE?` answer, does
+   `*ESE <n>` then `*ESE?` return `n`, is the original value put back; compare with
+   `idn`; read `sync` in `sds_health_check`. Consider `INITIATE_CLEAR` at connect
+   (not implemented).
 2. `sds_identify`, `sds_status` (read-only typed paths), one command at a time.
 3. The abort check above (does a reply survive the USB abort?).
 4. A WORD and a BYTE waveform read of a channel that is on, then a screenshot.
@@ -250,6 +277,8 @@ Waveform:
    the measurement items (probe `:MEAS?` read-only first), DVM and counter.
 6. Run control (`:TRIG:RUN/STOP`, single, force) and, last, autoset, reset, recall
    default with the owner present.
+Triggering on a channel that is off (`set_trigger(source=)`) is deliberately not gated:
+it is legitimate, unlike reading the channel's waveform.
 Avoid Ctrl-C in the middle of a command; if a call fails with "replies are out of
 step", run `sds_health_check` (it syncs) before anything else.
 

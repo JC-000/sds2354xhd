@@ -69,6 +69,7 @@ with connect() as scope:
 | `SDS2354XHD_SERIAL` | USB serial to open (needed only when several scopes are attached; several matches are refused) |
 | `SDS2354XHD_LOCK` | cross-process lock file (default `/tmp/sds2354xhd.lock`) |
 | `SDS2354XHD_DATA_DIR` | the only place captured data is written |
+| `SDS2354XHD_SYNC` | session sync method: `auto` (default), `ese` or `idn` (see docs/protocol-notes.md) |
 
 ## Design notes
 

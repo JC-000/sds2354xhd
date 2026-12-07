@@ -23,12 +23,13 @@ if the scope queued anything.
 
 from __future__ import annotations
 
+import os
 import re
 import secrets
 import time
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
-from typing import Callable, Iterator
+from typing import Callable, ClassVar, Iterator
 
 from .blocks import extract_png, parse_block
 from .errors import (CommandRejected, InstrumentUnresponsive, NoReply, NotAllowed, NotConfirmed,
@@ -193,6 +194,11 @@ class Scope:
     _ese_original: int | None = field(default=None, init=False, repr=False)
     _idn_text: str | None = field(default=None, init=False, repr=False)
     _last_token: int = field(default=0, init=False, repr=False)
+    sync_mode: str = field(default_factory=lambda: os.environ.get("SDS2354XHD_SYNC", "auto").strip().lower())
+    sync_info: dict = field(default_factory=dict, init=False)
+    # Per process: once the `*ESE` sentinel has failed to read back (or the scope rejected it),
+    # it is not tried again by any Scope in this process. The reason is in `sync_info`.
+    _ese_disabled: ClassVar[str | None] = None
 
     # ------------------------------------------------------------ low level
     def _guard(self) -> None:
@@ -282,59 +288,144 @@ class Scope:
             n += 1
         return n
 
-    def _token(self) -> int:
-        """A value for the `*ESE` sentinel: 101-250, different from the last one
-        and unlike the small integers other queries answer (0, 1, 50, ...)."""
-        while True:
-            t = secrets.randbelow(150) + 101
-            if t != self._last_token and t != self._ese_original:
-                self._last_token = t
-                return t
+    # Tokens for the `*ESE` sentinel use only the event-status bits any IEEE 488.2 device is
+    # expected to implement (OPC 0, QYE 2, DDE 3, EXE 4, CME 5), with CME set so the value is
+    # never 0 or 1, and never equal to the original value or the previous token.
 
-    def _put_ese_back(self) -> None:
-        self.transport.write(f"*ESE {self._ese_original if self._ese_original is not None else 0}",
-                             self.timeout)
+    def _token(self) -> int:
+        choices = [t for t in {32 + sum(b for b in (1, 4, 8, 16) if i & b) for i in range(32)}
+                   if t != self._last_token and t != self._ese_original]
+        t = choices[secrets.randbelow(len(choices))]
+        self._last_token = t
+        return t
+
+    @staticmethod
+    def _nr1(text: str) -> int | None:
+        """`0`, `+0`, ` 12 `, `+012` -> int in 0..255; anything else None."""
+        m = re.fullmatch(r"\s*([+-]?\d{1,4})\s*", text)
+        if not m:
+            return None
+        v = int(m.group(1))
+        return v if 0 <= v <= 255 else None
+
+    def _put_ese_back(self, notes: list[str] | None = None) -> bool:
+        """Write the original `*ESE` back, best effort: a failure is noted, never raised."""
+        if self._ese_original is None:
+            return False
+        try:
+            self.transport.write(f"*ESE {self._ese_original}", self.timeout)
+            return True
+        except SdsError as e:
+            msg = f"could not put *ESE back to {self._ese_original}: {e}"
+            (notes if notes is not None else self.sync_info.setdefault("notes", [])).append(msg)
+            return False
+
+    def _disable_ese(self, why: str) -> None:
+        Scope._ese_disabled = why
+        self.sync_info.setdefault("notes", []).append(f"*ESE sentinel disabled for this process: {why}")
 
     def sync(self) -> str:
         """Put the reply stream in step before trusting anything: replies left in the
         scope's output queue by a killed process, a Ctrl-C in the middle of a query,
         or a swallowed failure would otherwise answer the next queries one off.
+        Returns the method used; `sync_info` has the method, the notes and what was
+        read. `SDS2354XHD_SYNC=ese|idn|auto` (default auto) selects the method.
 
-        Method "ese": discard what is queued (until quiet), read `*ESE?` (the
-        original value), then set `*ESE` to a fresh random value, read `*ESE?` and
-        discard every reply until that value comes back, and put the original
-        back. A reply to a command sent earlier is queued ahead of ours, so
-        reading up to the unique value consumes every stray; nothing else the
-        scope says looks like it. TODO-VERIFY on hardware: this is the first
-        write the real unit sees; `*ESE` is IEEE 488.2 but was never exercised.
-        Method "idn" (fallback if `*ESE?` is not answered): discard until quiet,
-        then wait for `*IDN?` replies, with the error-queue entries a rejected
-        `*ESE` left behind drained. Returns the method used; raises
-        InstrumentUnresponsive if the scope does not answer at all."""
+        Method "ese": discard what is queued (until quiet), read `*ESE?` (the original
+        value, signed NR1 forms accepted), set `*ESE` to a token drawn from bits any
+        488.2 device implements, read `*ESE?` discarding every reply until the token
+        returns (strays are queued ahead of it and nothing else the scope says looks
+        like it), then put the original back (also on any failure). Any problem with
+        it (rejection, an error-queue entry, a token that does not read back, an
+        unexpected shape, silence) disables the method for the rest of the process and
+        falls back to "idn": it NEVER declares the scope hung by itself.
+        Method "idn": discard until quiet, then wait for the exact `*IDN?` text and
+        drain the error queue. Only silence for the whole patient `*IDN?` check latches
+        (InstrumentUnresponsive). TODO-VERIFY on hardware: the `*ESE` write is the first
+        write the package makes; choose the method there first."""
         self._guard()
+        mode = self.sync_mode
+        if mode not in ("auto", "ese", "idn"):
+            raise ScopeError(f"SDS2354XHD_SYNC must be ese, idn or auto, not {mode!r}")
+        self.sync_info = {"requested": mode, "method": None, "notes": [], "ese_original": None}
         self._flush_quiet()
-        try:
-            text = self.transport.query("*ESE?", self.liveness_timeout)
-            ese_answers = True
-        except NoReply:
-            text = ""
-            ese_answers = False
-        if ese_answers:
-            self._ese_original = int(text) if re.fullmatch(r"\d{1,3}", text.strip()) else None
-            self.sync_method = "ese"
-            dead = self._alive_ese("session start")
-        else:
-            self.sync_method = "idn"
-            self._idn_text = None
-            dead = self._alive_idn("session start")
-            if not dead:
-                try:
-                    self._drain(self.timeout)  # whatever the silent *ESE? left in the error queue
-                except (NoReply, SdsError, ValueError):
-                    pass
+        if mode != "idn":
+            if Scope._ese_disabled and mode == "auto":
+                self.sync_info["notes"].append(f"*ESE sentinel skipped: {Scope._ese_disabled}")
+            elif self._sync_ese():
+                self.sync_method = self.sync_info["method"] = "ese"
+                return "ese"
+            elif mode == "ese":
+                raise ScopeError("the *ESE sync failed and SDS2354XHD_SYNC=ese forbids the fallback: "
+                                 + "; ".join(self.sync_info["notes"]))
+        self.sync_method = self.sync_info["method"] = "idn"
+        self._idn_text = None
+        self._flush_quiet()
+        dead = self._alive_idn("session start")
         if dead:
             raise dead
-        return self.sync_method
+        try:
+            self._drain(self.timeout)  # entries left by the *ESE attempt, if any
+        except (NoReply, SdsError, ValueError):
+            pass
+        return "idn"
+
+    def _sync_ese(self) -> bool:
+        """The `*ESE` sentinel exchange at session start. True if it worked; False (with the
+        reason in `sync_info["notes"]`, the method disabled and the original restored) if not.
+        Never latches."""
+        notes = self.sync_info["notes"]
+        original = None
+        try:
+            text = self.transport.query("*ESE?", self.liveness_timeout)
+        except NoReply:
+            self._disable_ese("*ESE? was not answered")
+            return False
+        original = self._nr1(text)
+        if original is None:
+            self._disable_ese(f"*ESE? answered {text.strip()[:30]!r}, which is not an NR1 value in 0..255")
+            return False
+        self._ese_original = original
+        self.sync_info["ese_original"] = original
+        if original in {t for t in self._token_values()} and original:
+            notes.append(f"*ESE was {original}, a value the sentinel could have left behind: restored as found")
+        ok = False
+        try:
+            token = self._token()
+            self.transport.write(f"*ESE {token}", self.timeout)
+            try:
+                got = self.transport.query("*ESE?", self.liveness_timeout)
+                for _ in range(8):
+                    if self._nr1(got) == token:
+                        ok = True
+                        break
+                    got = self._read_text(self.liveness_timeout)
+            except NoReply:
+                pass
+            if not ok:
+                self._disable_ese(f"the token {token} did not read back from *ESE?")
+        except SdsError as e:
+            self._disable_ese(f"{type(e).__name__}: {e}")
+        finally:
+            self._put_ese_back(notes)
+        if ok:
+            # a rejected or half-accepted write would have queued an error: it counts as a failure too
+            try:
+                self._flush_quiet()
+                stray = self._drain(self.liveness_timeout)
+                if stray:
+                    notes.append("error queue after the *ESE exchange: "
+                                 + "; ".join(f"{e.code}: {e.message}" for e in stray))
+                    self._disable_ese("the scope queued errors during the *ESE exchange")
+                    return False
+            except (NoReply, SdsError, ValueError):
+                self._disable_ese("the error queue could not be read after the *ESE exchange")
+                return False
+        return ok
+
+    @classmethod
+    def _token_values(cls) -> set[int]:
+        return {32 + sum(b for b in (1, 4, 8, 16) if i & b) for i in range(32)}
 
     def _alive(self, what: str) -> InstrumentUnresponsive | None:
         """After a missed reply, find out whether the scope is answering, and
@@ -345,8 +436,13 @@ class Scope:
         answers to the missed query, whatever they look like) are discarded.
         Returns None if answering; otherwise latches this object and returns the
         error."""
-        if self.sync_method == "ese":
-            return self._alive_ese(what)
+        if self.sync_method == "ese" and Scope._ese_disabled is None:
+            if self._alive_ese(what):
+                return None
+            # the *ESE route failed (silence or no read-back): never a verdict by itself; the
+            # `*IDN?` check decides, and may latch
+            self.sync_method = "idn"
+            self._idn_text = None
         return self._alive_idn(what)
 
     def _latch(self, what: str) -> InstrumentUnresponsive:
@@ -368,15 +464,23 @@ class Scope:
         except NoReply:
             return self._read_text(self.health_timeout)
 
-    def _alive_ese(self, what: str) -> InstrumentUnresponsive | None:
+    def _alive_ese(self, what: str) -> bool:
+        """True if the `*ESE` sentinel came back (stream in step, scope answering). False on
+        anything else, with the method disabled for the process: the caller falls back to `*IDN?`."""
         token = self._token()
+        ok = False
         try:
             self.transport.write(f"*ESE {token}", self.timeout)
-            self._wait_for("*ESE?", lambda t: t.strip() == str(token))
+            try:
+                self._wait_for("*ESE?", lambda t: self._nr1(t) == token)
+                ok = True
+            except (NoReply, ScopeError):
+                self._disable_ese(f"the token {token} did not read back after {what!r}")
+        except SdsError as e:
+            self._disable_ese(f"{type(e).__name__}: {e}")
+        finally:
             self._put_ese_back()
-            return None
-        except NoReply:
-            return self._latch(what)
+        return ok
 
     def _alive_idn(self, what: str) -> InstrumentUnresponsive | None:
         try:
@@ -732,7 +836,9 @@ class Scope:
                     level: float | None = None, slope: str | None = None,
                     coupling: str | None = None, holdoff: float | None = None) -> TriggerState:
         """Edge-trigger setup. Setting any edge parameter first selects the edge
-        trigger type if another type is active. Setters: TODO-VERIFY (the
+        trigger type if another type is active. The trigger source is deliberately
+        not checked for being switched on: triggering on a channel that is not
+        displayed is a legitimate thing to do (unlike reading its waveform). Setters: TODO-VERIFY (the
         hold-off enable, if there is one, is not handled)."""
         cmds: list[str] = []
         edge_args = any(v is not None for v in (source, level, slope, coupling, holdoff))
@@ -1120,7 +1226,8 @@ class Scope:
         if dead:
             raise dead
         ident = self.identify()
-        return {"alive": True, "model": ident.model, "errors": [e.to_dict() for e in self.drain_errors()]}
+        return {"alive": True, "model": ident.model, "errors": [e.to_dict() for e in self.drain_errors()],
+                "sync": {**self.sync_info, "method": self.sync_method}}
 
 
 @contextmanager

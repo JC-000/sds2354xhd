@@ -30,9 +30,10 @@ recovery (abort, device clear, reopen) reported success and did not help. So:
   that is called a hang. A scope that answers is never latched for being slow.
 - **Every session syncs first.** Replies left queued by a killed process or a
   Ctrl-C would answer the next queries one off, so `connect()` runs the sentinel
-  exchange described in protocol-notes.md (a unique `*ESE` value, or the `*IDN?`
-  fallback) before it trusts any reply, and the same exchange runs after a missed
-  reply.
+  exchange described in protocol-notes.md (a token in `*ESE`, original put back, or
+  the `*IDN?` fallback) before it trusts any reply, and the same exchange runs after a
+  missed reply. The sync never declares a hang by itself: only silence on the patient
+  `*IDN?` check does.
 - **A hang is reported once**, as `InstrumentUnresponsive` ("not answering, do
   not retry, forced power-off required"), on the first call: either total
   silence for the patient check, or a `-200` in the error queue after a missed
