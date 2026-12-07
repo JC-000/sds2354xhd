@@ -394,37 +394,37 @@ hung the instrument, never sent.
 | function | scale | unverified |  |
 | function | source1 | unverified |  |
 | function | source2 | unverified |  |
-| measure | astrategy | unverified |  |
+| measure | astrategy | verified |  |
 | measure | astrategy_base | unverified |  |
 | measure | astrategy_top | unverified |  |
-| measure | gate | unverified |  |
+| measure | gate | unverified | accepted without error but read back OFF after ON (ignored in the default state): not verified |
 | measure | gate_ga | unverified |  |
 | measure | gate_gb | unverified |  |
 | measure | mode | unverified |  |
-| measure | rdisplay | unverified |  |
-| measure | threshold_source | unverified |  |
-| measure | threshold_type | unverified |  |
+| measure | rdisplay | verified |  |
+| measure | threshold_source | verified | verified with a same-value write only (C1) |
+| measure | threshold_type | verified |  |
 | measure | threshold_absolute | unverified |  |
 | measure | threshold_percent | unverified |  |
 | measure.adv | statistics | unverified |  |
 | measure.adv | style | unverified |  |
-| display | axis | unverified |  |
-| display | axis_mode | unverified |  |
-| display | axis_position | unverified |  |
+| display | axis | verified |  |
+| display | axis_mode | verified |  |
+| display | axis_position | verified |  |
 | display | backlight | unverified |  |
 | display | clear | unverified |  |
-| display | color | unverified |  |
-| display | graticule | unverified |  |
-| display | gridstyle | unverified |  |
+| display | color | verified |  |
+| display | graticule | verified | verified with a same-value write only (40) |
+| display | gridstyle | verified |  |
 | display | hidemenu | unverified |  |
-| display | intensity | unverified |  |
-| display | menu | unverified |  |
-| display | menu_hide | unverified |  |
-| display | persistence | unverified |  |
-| display | transparence | unverified |  |
-| display | type | unverified |  |
-| mtest | function_buzzer | unverified |  |
-| mtest | function_cof | unverified |  |
+| display | intensity | verified | verified with a same-value write only (50) |
+| display | menu | verified |  |
+| display | menu_hide | verified |  |
+| display | persistence | verified | verified with a same-value write only (OFF) |
+| display | transparence | verified | verified with a same-value write only (80) |
+| display | type | verified |  |
+| mtest | function_buzzer | unverified | accepted without error but read back OFF after ON (ignored while mask test is off): not verified |
+| mtest | function_cof | unverified | ON rejected with -200 (Execution error) in the default state (mask test off): nothing changed; not verified |
 | mtest | function_fth | unverified |  |
 | mtest | function_sof | unverified |  |
 | mtest | idisplay | unverified |  |
@@ -452,13 +452,13 @@ hung the instrument, never sent.
 | digital | height | unverified |  |
 | digital | position | unverified |  |
 | digital | skew | unverified |  |
-| system | buzzer | unverified |  |
-| system | ssaver | unverified |  |
+| system | buzzer | verified |  |
+| system | ssaver | verified |  |
 | history | interval | unverified |  |
 | history | play | unverified |  |
-| acquire | amode | unverified |  |
+| acquire | amode | verified |  |
 | acquire | interpolation | unverified |  |
-| acquire | mmanagement | unverified |  |
+| acquire | mmanagement | verified |  |
 | acquire | mode | unverified |  |
 | acquire | mdepth | unverified |  |
 | acquire | resolution | unverified |  |

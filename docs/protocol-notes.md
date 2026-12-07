@@ -367,3 +367,15 @@ Self-calibration is implemented behind `confirm=true` and has never been run.
   set approximately from the front panel by the owner. Not read back: the pattern input list (reading it was dropped from
   the plan).
 - So: not a confirmed total hang. The front panel stayed responsive and the USB function recovered by a cable replug.
+
+## Measured on hardware: first live verification of settings (display, acquisition extras, system, measure)
+
+- `:TRIG:TYPE EDGE` accepted (the unit had stayed in PATTern); then, one setter at a time with `*IDN?` and the error queue
+  checked after each and the original value written back and read back: DISPlay AXIS, AXIS:MODE, AXIS:POSition, COLor,
+  GRIDstyle, MENU, MENU:HIDE, TYPE (a different value, read back, restored); GRATicule, INTensity, PERSistence, TRANsparence
+  (same-value writes only); ACQuire AMODe SLOW and MMANagement FSRate (restored: 20M / 2 GSa/s afterwards); SYSTem BUZZer and SSAVer
+  (1MIN, restored). All accepted, no error-queue entry.
+- MEASure: ASTRategy MANual, RDISplay FLOating, THReshold:TYPE ABSolute (restored), THReshold:SOURce C1 (same value): accepted.
+  `:MEASure:GATE ON` was **accepted without error but read back OFF** (ignored in the default state); `:MTESt:FUNCtion:BUZZer ON`
+  likewise. `:MTESt:FUNCtion:COF ON` was **rejected with `-200,"Execution error"`** (no hang, nothing changed): mask-test function
+  options appear to need mask test on or a mask. The run stopped there by design; the rest of stage 3 was not run.

@@ -21,6 +21,13 @@ from .specs import SPECS
 VERIFIED: dict[str, set[str]] = {
     "trigger.pulse": {"polarity", "limit", "tupper", "level", "coupling", "nreject"},
     "trigger.slope": {"slope", "limit", "tupper", "tlower", "hlevel", "llevel"},
+    # live stage 2 (accepted, read back, health ok, original restored); see NOTES for same-value-only writes
+    "display": {"axis", "axis_mode", "axis_position", "color", "graticule", "gridstyle", "intensity", "menu", "menu_hide",
+                "persistence", "transparence", "type"},
+    "acquire": {"amode", "mmanagement"},
+    "system": {"buzzer", "ssaver"},
+    # live stage 3, steps that completed before the first miss
+    "measure": {"astrategy", "rdisplay", "threshold_source", "threshold_type"},
 }
 
 # (group, key) -> what happened
@@ -73,6 +80,14 @@ CMDS: dict[str, tuple[str, str]] = {
 }
 
 NOTES: dict[tuple[str, str], str] = {
+    ("display", "graticule"): "verified with a same-value write only (40)",
+    ("display", "intensity"): "verified with a same-value write only (50)",
+    ("display", "persistence"): "verified with a same-value write only (OFF)",
+    ("display", "transparence"): "verified with a same-value write only (80)",
+    ("measure", "threshold_source"): "verified with a same-value write only (C1)",
+    ("measure", "gate"): "accepted without error but read back OFF after ON (ignored in the default state): not verified",
+    ("mtest", "function_buzzer"): "accepted without error but read back OFF after ON (ignored while mask test is off): not verified",
+    ("mtest", "function_cof"): "ON rejected with -200 (Execution error) in the default state (mask test off): nothing changed; not verified",
     ("trigger.pulse", "tupper"): "accepted; the scope ignores it unless the limit mode uses it (read-back shows 2e-09)",
     ("trigger.slope", "tlower"): "accepted; clipped or ignored depending on limit mode and tupper",
 }
