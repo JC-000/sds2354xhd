@@ -279,11 +279,10 @@ def test_mid_transfer_timeout_is_a_stall_not_a_missing_reply():
     t.close()
 
 
-def test_implausible_transfer_size_is_refused():
+def test_implausible_transfer_size_is_skipped_as_garbage():
     t, dev = make(lambda c: b"1\n")
     dev.stale = [struct.pack("<BBBxIBxxx", 2, 9, 0xFF ^ 9, 10_000_000, 1)]
-    with pytest.raises(TransportError, match="implausible"):
-        t.query("X?")
+    assert t.query("X?") == "1"  # the implausible header is skipped as garbage; the real reply follows
     t.close()
 
 

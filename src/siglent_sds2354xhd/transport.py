@@ -201,6 +201,7 @@ class UsbtmcTransport(Transport):
         self.max_message = max_message
         self._tag = 0
         self._last_in_tag: int | None = None
+        self.last_transfer: tuple[int, int] | None = None
         self._ifnum = 0
         self._ep_out, self._ep_in = 0x01, 0x81
         self._mps = 512
@@ -246,9 +247,9 @@ class UsbtmcTransport(Transport):
                 self._ep_out = e.bEndpointAddress
             elif kind == 2:
                 self._ep_in = e.bEndpointAddress
-                # libusb reports 64 here although the link is high speed (512);
-                # never trust the descriptor for sizing.
-                self._mps = max(e.wMaxPacketSize, 512)
+                # 64 on the instrument (measured: bulk reads come back one 64-byte packet
+                # at a time), also on a high-speed link where 512 would be usual
+                self._mps = max(e.wMaxPacketSize, 64)
         if sys.platform.startswith("linux"):
             try:
                 if dev.is_kernel_driver_active(self._ifnum):
@@ -314,56 +315,74 @@ class UsbtmcTransport(Transport):
     def _read_transfer(self, tag: int, t: int) -> tuple[bytes, bool]:
         """One bulk-IN transfer: header, then the data it declares.
 
-        A transfer ends with a short packet (shorter than the endpoint packet
-        size, a zero-length one included). So the first read is a single packet,
-        enough to learn the size from the 12-byte header; the rest is read in
-        whole packets (so a transfer that ends exactly on a packet boundary needs
-        no extra read); and as soon as the declared `12 + size` bytes are in, or a
-        short packet has ended the transfer, the transfer is over. Alignment
-        padding after the data is tolerated if the device sends it and never
-        waited for if it does not. Replies to older requests are read to their end
-        and dropped. A timeout before anything arrived is "no reply"; after the
-        header it is a stalled transfer."""
+        The declared size is authoritative. A bulk read may return fewer bytes than
+        the transfer holds (measured on the instrument: the first read of a 74-byte
+        `*IDN?` reply returned 64 bytes and the rest came with the next read), so a
+        short read is NOT the end of the transfer: reading goes on, in whole packets
+        (an exact multiple of the packet size needs no zero-length packet), until
+        `12 + size` bytes are in. Alignment padding after the data is tolerated if it
+        arrives in the same read and never waited for. Zero-length packets are
+        skipped. Replies to older requests are read to their end and dropped. A
+        timeout before anything arrived is "no reply"; after the header it is a
+        stalled transfer."""
         mps = self._mps
         stale = 0
         while True:
             buf = bytearray()
-            ended = False
             empties = 0
-            while len(buf) < _HEADER and not ended:
-                chunk = self._bulk(mps, t)  # a timeout here is "no reply"
-                if not chunk:
-                    if buf:
-                        ended = True  # a zero-length packet ends a transfer already begun
-                    else:
-                        empties += 1  # a stray zero-length packet from the previous transfer
-                        if empties > 4:
+            while True:
+                while len(buf) < _HEADER:
+                    chunk = self._bulk(mps, t)  # a timeout here is "no reply"
+                    if not chunk:
+                        empties += 1  # a zero-length packet
+                        if empties > 8:
                             raise TransportError("only zero-length packets where a reply was expected")
-                    continue
-                buf += chunk
-                ended = len(chunk) % mps != 0
-            if len(buf) < _HEADER:
-                raise TransportError(f"short USBTMC reply ({len(buf)} bytes)")
+                        continue
+                    buf += chunk
+                off = self._find_header(buf)
+                if off is not None:
+                    del buf[:off]  # bytes before a valid header (alignment padding or the tail of a
+                    break          # transfer that was abandoned earlier) are dropped
+                stale += 1
+                if stale > 8:
+                    raise TransportError("no valid USBTMC header in the bulk-IN data (out of step)")
+                buf = bytearray(buf[-(_HEADER - 1):]) if len(buf) > 2 * _HEADER else bytearray()
+            while len(buf) < _HEADER:  # a header found near the end of the chunk
+                buf += self._bulk(mps, t)
             msg_id, btag, inv, size, attr = struct.unpack("<BBBxIBxxx", bytes(buf[:_HEADER]))
-            if size > self.max_transfer + 16:
-                raise TransportError(f"implausible USBTMC transfer size {size}")
             want = _HEADER + size
-            while len(buf) < want and not ended:
+            while len(buf) < want:
                 need = want - len(buf)
                 try:
                     chunk = self._bulk(need + (-need % mps), t)
                 except self._usbcore.USBTimeoutError as e:
                     raise _Stalled(str(e)) from e
+                if not chunk:
+                    empties += 1
+                    if empties > 8:
+                        raise _Stalled("only zero-length packets")
+                    continue
                 buf += chunk
-                ended = len(chunk) % mps != 0
-            if len(buf) < want:
-                raise TransportError(f"USBTMC transfer ended after {len(buf) - _HEADER} of {size} "
-                                     "declared data bytes")
+            self.last_transfer = (len(buf), want)  # bytes received, declared (the difference is padding)
             if msg_id == _REQUEST_DEV_DEP_MSG_IN and btag == tag and inv == 0xFF ^ tag:
                 return bytes(buf[_HEADER:want]), bool(attr & 0x01)
             stale += 1  # a late answer to an earlier request: dropped whole
             if stale > 4:
                 raise TransportError(f"USBTMC replies out of step (tag {btag}, wanted {tag})")
+
+    def _find_header(self, buf: bytearray) -> int | None:
+        """Offset (0..15) of a plausible DEV_DEP_MSG_IN header in `buf`, preferring one that
+        carries the tag being waited for; None if there is none."""
+        best = None
+        for off in range(0, max(0, min(len(buf) - _HEADER + 1, 16))):
+            msg_id, btag, inv, size = buf[off], buf[off + 1], buf[off + 2], struct.unpack_from("<I", buf, off + 4)[0]
+            if msg_id == _REQUEST_DEV_DEP_MSG_IN and inv == 0xFF ^ btag and 1 <= btag and size <= self.max_transfer + 16 \
+                    and buf[off + 3] == 0:
+                if btag == self._last_in_tag:
+                    return off
+                if best is None:
+                    best = off
+        return best
 
     def _ctrl(self, request: int, value: int, index: int, length: int) -> bytes:
         # 0xA2: device-to-host, class request, endpoint recipient (the form that worked for the probe client; this code has not run on the instrument)

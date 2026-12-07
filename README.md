@@ -5,11 +5,11 @@ oscilloscope (4 channels, 350 MHz, 12-bit), over USB. Pure USBTMC through
 libusb (pyusb + `libusb-package`): no VISA install, aimed at macOS, where there
 is no kernel USBTMC driver (and Linux).
 
-Status: alpha, and **this package has not been run against the instrument**. The
-framing, the reply shapes, a real WAVEDESC descriptor and the waveform formats
-(BYTE and WORD) come from hardware sessions made with separate clients; the
-package itself has only run offline, against a fake scope and a fake USB device.
-The setters follow the programming guide. See
+Status: alpha. A first live session on one unit exercised the transport, the sync, the
+read-only tools, BYTE and WORD waveforms up to 20 Mpts, a screenshot, the channel, timebase,
+acquisition and trigger setters, run control, DVM, counter, measure and autoset (everything
+restored afterwards); `*RST`, recall default and sequence mode were not tried. The tests run
+offline against a fake scope and a fake USB device that model what was measured. See
 [docs/protocol-notes.md](docs/protocol-notes.md), "Not yet verified on
 hardware".
 
@@ -87,6 +87,10 @@ with connect() as scope:
   the integer codes with C-level builtins and scaled analytically, so the
   dependency list stays at pyusb and libusb-package. Waveform files are CSV or
   `.npy` (written without numpy) plus a `<file>.json` sidecar.
+- First live session (see docs/protocol-notes.md, "Measured on hardware"): the sync default is
+  the `*ESE` token (about 130 ms per session, 1 ms per command), the bulk-IN endpoint delivers
+  64-byte reads (a 20 Mpt BYTE record takes 33 s, about 0.6 MB/s), and the setters were all
+  accepted and read back on a real unit.
 - Tests (`uv run pytest`) run offline against a fake scope and a fake USB
   device. The fake's `:WAV:PRE?` reply is the descriptor captured from the real
   instrument, and it models the hang.

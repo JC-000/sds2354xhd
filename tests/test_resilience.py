@@ -61,7 +61,19 @@ def test_idn_of_every_awkward_length_works_without_padding():
         t.close()
 
 
-def test_a_short_packet_ends_the_transfer_even_if_more_was_declared():
+def test_declared_size_is_authoritative_a_short_read_does_not_end_the_transfer():
+    """Measured on the instrument: a 74-byte *IDN? reply came back as a 64-byte read and then a
+    12-byte one; the first read of 512 was not the whole transfer."""
+    for packet in (64, 512):
+        payload = b"S" * 62
+        dev = FakeUsbDevice(lambda c: payload, packet=packet, one_packet_reads=True)
+        t = UsbtmcTransport(device=dev, timeout=0.05)
+        assert t.query_bytes("*IDN?") == payload
+        assert t.last_transfer == (76, 74)  # the device pads to 4 bytes (measured)
+        t.close()
+
+
+def test_a_transfer_that_never_delivers_what_it_declared_is_a_stall():
     dev = FakeUsbDevice(lambda c: b"x" * 50)
     t = UsbtmcTransport(device=dev, timeout=0.05)
     real = dev.write
@@ -73,9 +85,34 @@ def test_a_short_packet_ends_the_transfer_even_if_more_was_declared():
         return n
 
     dev.write = write
-    with pytest.raises(TransportError, match="ended after"):
-        t.query_bytes("X?")  # no wait for bytes that will never come
+    with pytest.raises(TransportError, match="stalled"):
+        t.query_bytes("X?")
     t.close()
+
+
+def test_leftover_bytes_of_an_abandoned_transfer_are_skipped_not_parsed_as_a_header():
+    """A killed process leaves the tail of a reply in the pipe (measured: the next session
+    read 'implausible transfer size 775106098' from it)."""
+    for junk in (b"7,2.5.0.1.2.3.4\n\0\0", b"\n\n", b"x" * 40, b"\x02" * 13, bytes(range(1, 30))):
+        dev = FakeUsbDevice(lambda c: b"42\n", packet=64, one_packet_reads=True)
+        dev.queue.append({"data": bytearray(junk), "zlp_pending": False})
+        t = UsbtmcTransport(device=dev, timeout=0.05)
+        assert t.query("X?") == "42", junk
+        assert t.query("X?") == "42"
+        t.close()
+
+
+@pytest.mark.parametrize("packet", [64, 512])
+@pytest.mark.parametrize("one", [False, True])
+def test_reply_lengths_with_hardware_like_packets(packet, one):
+    for n in range(1, 400):
+        payload = bytes((i * 3 + n) % 251 for i in range(n))
+        dev = FakeUsbDevice(lambda c, p=payload: p, packet=packet, one_packet_reads=one)
+        t = UsbtmcTransport(device=dev, timeout=0.05)
+        t._mps = packet
+        assert t.query_bytes("X?") == payload, (n, packet, one)
+        assert t.query_bytes("X?") == payload
+        t.close()
 
 
 # ----------------------------------------------- N2: late replies, any shape
@@ -188,12 +225,30 @@ def test_silence_for_longer_than_the_patience_is_a_hang():
     assert s.dead and "not answering" in str(ei.value)
 
 
-def test_the_patient_check_is_one_sentinel_not_a_burst_of_commands():
+def test_the_patient_check_resends_the_sentinel_a_bounded_number_of_times():
+    """A reply whose request timed out is lost (measured), so waiting longer on the same request
+    cannot work: the sentinel is re-sent for each try (1 + ceil(health_timeout / 5 s) tries)."""
     fake, s = mk()
     fake.busy_for(10_000)
     with pytest.raises(InstrumentUnresponsive):
         s.query(":TIM:SCAL?")
-    assert fake.commands().count("*IDN?") == 1  # more would only queue more replies
+    assert fake.commands().count("*ESE?") == 2 or fake.commands().count("*IDN?") == 2
+    s2 = Scope(FakeScope(), sleep=lambda x: None, liveness_timeout=0.01, health_timeout=12.0)
+    s2.transport.busy_for(10_000)
+    with pytest.raises(InstrumentUnresponsive):
+        s2.query(":TIM:SCAL?")
+    assert s2.transport.commands().count("*IDN?") == 1 + 3  # 12 s of patience in tries of 4 s
+
+
+@pytest.mark.parametrize("query", ["*OPC?", ":TIM:SCAL?", ":CHAN1:SWIT?", "*ESR?"])
+def test_a_reply_lost_after_a_timeout_does_not_desync_anything(query):
+    fake, dev, t, s = usb_scope()
+    dev.lose_next = True
+    with pytest.raises(NoReply) as ei:
+        s.query(query, timeout=0.05)
+    assert not isinstance(ei.value, InstrumentUnresponsive) and not s.dead
+    assert s.query(":TIM:SCAL?") == "1.00E-06" and s.query("*OPC?") == "1"
+    t.close()
 
 
 def test_health_leaves_the_session_in_sync_after_a_busy_spell():
@@ -415,3 +470,17 @@ def test_raw_sweep_with_every_channel_suffix_never_wedges(tools, suffix):
         assert not tools.wedged, f"{cmd}: {tools.wedge_cause}"
         if tools.errors:
             tools.errors.clear()
+
+
+@pytest.mark.parametrize("zlp", [True, False])
+def test_large_replies_over_64_byte_packets_with_and_without_zero_length_packets(zlp):
+    """Measured: 64-byte reads, padding to 4 bytes, a zero-length packet after every full 64 KiB
+    transfer (an exact multiple of 64), each such transfer starting with a 12-byte header read."""
+    for n in (65536 - 12, 65536 - 12 - 3, 65536, 3 * 65524, 200_000, 1_000_000):
+        payload = bytes(i % 251 for i in range(n))
+        dev = FakeUsbDevice(lambda c, p=payload: p, packet=64, one_packet_reads=True, zlp=zlp)
+        t = UsbtmcTransport(device=dev, timeout=0.05, max_transfer=65536)
+        t._mps = 64
+        assert t.query_bytes("X?") == payload, (n, zlp)
+        assert t.query_bytes("X?") == payload, (n, zlp, "second")  # a stray ZLP is skipped
+        t.close()

@@ -131,6 +131,7 @@ def test_fifty_ohm_guard_through_the_tool(fake):
 
 
 def test_timebase_acquisition_trigger_tools(fake):
+    fake.state["CHANnel2:SWITch"] = True
     assert data(call("sds_set_timebase", scale=1e-3, delay=1e-3))["scale"] == 1e-3
     assert data(call("sds_set_acquisition", type="PEAK", memory_depth="1M"))["memory_depth"] == "1M"
     t = data(call("sds_set_trigger", source="C2", level=0.25, slope="FALLing", mode="NORMal"))

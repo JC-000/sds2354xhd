@@ -7,7 +7,9 @@ It models the pieces that matter to a host stack:
 - an SCPI output queue: replies are queued in order and each REQUEST_DEV_DEP_MSG_IN
   is answered from the head of it, stamped with *that request's* tag. A reply that
   arrives late therefore answers the next request (`late_next=True` makes the next
-  query's reply late: it is only queued once a later command has been sent);
+  query's reply late: it is only queued once a later command has been sent). That is
+  NOT what the real instrument does (measured: a reply whose request timed out is
+  lost; `lose_next=True` models that), but another firmware might, so both are tested;
 - bulk-IN packet semantics: a read returns at most `length` bytes; a transfer
   longer than `length` needs `length` to be a whole number of packets (else libusb
   reports overflow); a transfer that ends exactly on a packet boundary is only
@@ -24,17 +26,19 @@ import usb.core
 
 class FakeUsbDevice:
     def __init__(self, responder, *, max_read: int | None = None, packet: int = 512,
-                 zlp: bool = False, pad: bool = True):
+                 zlp: bool = False, pad: bool = True, one_packet_reads: bool = False, lose_next: bool = False):
         self.responder = responder
         self.max_read = max_read  # cap bytes returned per read (a slow link)
         self.packet = packet
         self.zlp = zlp
         self.pad = pad
+        self.one_packet_reads = one_packet_reads  # measured: a read returns after each full packet
         self.outq: list[bytes] = []  # SCPI output queue
         self.current: bytes | None = None  # message being sent over several transfers
         self.queue: list[dict] = []  # bulk-IN transfers ready to be read
         self.stale: list[bytes] = []  # raw transfers to emit before the real answer
         self.late_next = False
+        self.lose_next = lose_next  # the next query's reply is dropped (the host will have timed out)
         self._late: bytes | None = None
         self.writes: list[bytes] = []
         self.reads: list[int] = []
@@ -62,7 +66,9 @@ class FakeUsbDevice:
                 self._late = None
             reply = self.responder(text.rstrip("\n"))
             if reply is not None:
-                if self.late_next:
+                if self.lose_next:
+                    self.lose_next = False
+                elif self.late_next:
                     self._late, self.late_next = reply, False
                 else:
                     self.outq.append(reply)
@@ -118,7 +124,7 @@ class FakeUsbDevice:
                     self.queue.pop(0)
                     return bytes(out)
                 raise usb.core.USBTimeoutError("Operation timed out", -7, 110)  # waiting for a short packet
-            if len(out) == length:
+            if len(out) == length or self.one_packet_reads:
                 return bytes(out)
 
     def ctrl_transfer(self, bmRequestType, bRequest, wValue=0, wIndex=0, data_or_wLength=None, timeout=None):

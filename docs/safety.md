@@ -28,6 +28,9 @@ recovery (abort, device clear, reopen) reported success and did not help. So:
   read, with generous timeouts. After any missed reply the driver sends one
   `*IDN?` sentinel and waits 2 s and then 20 s for it; only silence for all of
   that is called a hang. A scope that answers is never latched for being slow.
+- **Triggering:** an off channel is refused as the edge trigger source (the scope answers
+  `-200`; the driver refuses without sending). Starting an armed acquisition (`single`) on an
+  open input leaves it `Ready` forever: force a trigger or run to leave it.
 - **Every session syncs first.** Replies left queued by a killed process or a
   Ctrl-C would answer the next queries one off, so `connect()` runs the sentinel
   exchange described in protocol-notes.md (a token in `*ESE`, original put back, or

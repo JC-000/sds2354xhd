@@ -82,7 +82,7 @@ READ_ALLOW: tuple[tuple[str, str | None], ...] = (
     ("SYSTem:COMMunicate:LAN:GATeway", None), ("SYSTem:COMMunicate:LAN:MAC", None),
     ("ACQuire:TYPE", None), ("ACQuire:MODE", None), ("ACQuire:SRATe", None), ("ACQuire:MDEPth", None),
     ("ACQuire:POINts", None), ("ACQuire:RESolution", None), ("ACQuire:SEQuence", None),
-    ("ACQuire:INTerpolation", None),
+    ("ACQuire:INTerpolation", None), ("ACQuire:SEQuence:COUNt", None),
     ("TIMebase:SCALe", None), ("TIMebase:DELay", None), ("TIMebase:REFerence:POSition", None),
     ("TIMebase:WINDow", None), ("TIMebase:WINDow:SCALe", None),
     ("CHANnel<1-4>:SWITch", None), ("CHANnel<1-4>:SCALe", None), ("CHANnel<1-4>:OFFSet", None),
@@ -93,13 +93,13 @@ READ_ALLOW: tuple[tuple[str, str | None], ...] = (
     ("TRIGger:MODE", None), ("TRIGger:TYPE", None), ("TRIGger:STATus", None),
     ("TRIGger:EDGE:SOURce", "trig_edge"), ("TRIGger:EDGE:LEVel", "trig_edge"),
     ("TRIGger:EDGE:SLOPe", "trig_edge"), ("TRIGger:EDGE:COUPling", "trig_edge"),
-    ("TRIGger:EDGE:HLDTime", "trig_edge"),
+    ("TRIGger:EDGE:HLDTime", "trig_edge"), ("TRIGger:EDGE:HOLDoff", "trig_edge"),
     ("WAVeform:SOURce", None), ("WAVeform:STARt", None), ("WAVeform:INTerval", None),
     ("WAVeform:POINt", None), ("WAVeform:WIDTh", None), ("WAVeform:MAXPoint", None),
     ("WAVeform:BYTeorder", None),
     ("DVM", None), ("DVM:SOURce", None), ("DVM:MODE", None), ("DVM:CURRent", "dvm"),
     ("COUNter", None), ("COUNter:SOURce", None), ("COUNter:MODE", None),
-    ("MEASure:MODE", None), ("MEASure:SIMPle:SOURce", None), ("MEASure:ADVanced:STATus", None),
+    ("MEASure", None), ("MEASure:MODE", None), ("MEASure:SIMPle:SOURce", None), ("MEASure:ADVanced:STATus", None),
     ("DISPlay:TYPE", None), ("DISPlay:GRID", None), ("DISPlay:INTensity", None),
     ("DISPlay:PERSistence", None), ("DISPlay:TRANsparency", None), ("DISPlay:MENU", None),
     ("DISPlay:COLor", None),
@@ -107,7 +107,7 @@ READ_ALLOW: tuple[tuple[str, str | None], ...] = (
     ("FUNCtion<1>", None), ("FUNCtion<1>:OPERation", None), ("FUNCtion<1>:SOURce", None),
 )
 
-# Writes: the configuration setters the driver uses (all TODO-VERIFY on hardware).
+# Writes: the configuration setters the driver uses (measured on hardware, except where noted in docs/protocol-notes.md).
 # Not here, on purpose (typed methods only): impedance, autoset, waveform interval and byte
 # order, and every *source* selection (waveform, DVM, counter, measurement, trigger): a source
 # that is a channel that is off is checked by the typed methods first.
@@ -121,6 +121,7 @@ WRITE_ALLOW: tuple[str, ...] = (
     "TIMebase:WINDow:SCALe", "TIMebase:WINDow:DELay",
     "TRIGger:MODE", "TRIGger:TYPE", "TRIGger:RUN", "TRIGger:STOP",
     "TRIGger:EDGE:LEVel", "TRIGger:EDGE:SLOPe", "TRIGger:EDGE:COUPling", "TRIGger:EDGE:HLDTime",
+    "TRIGger:EDGE:HOLDoff",
     "DVM", "DVM:MODE", "COUNter", "COUNter:MODE",
     "MEASure", "MEASure:SIMPle:ITEM",
     "WAVeform:STARt", "WAVeform:POINt", "WAVeform:WIDTh",

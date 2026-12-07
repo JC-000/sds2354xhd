@@ -117,16 +117,15 @@ def test_set_timebase(scope):
 
 def test_set_acquisition(scope, fake):
     a = scope.set_acquisition(type="average", memory_depth="1m", interpolation=False, sequence=True)
-    assert a.type == "AVERage" and a.memory_depth == "1M" and not a.interpolation and a.sequence
+    assert a.type == "AVERage,16" and a.memory_depth == "1M" and not a.interpolation and a.sequence
     with pytest.raises(ValueError):
         scope.set_acquisition(memory_depth="lots")
-    # sequence count is a TODO-VERIFY command the fake does not know, like the real probe
-    with pytest.raises(CommandRejected):
-        scope.set_acquisition(sequence_count=5)
+    assert scope.set_acquisition(sequence_count=5).sequence is True and fake.state["ACQuire:SEQuence:COUNt"] == 5
 
 
 def test_set_trigger_selects_edge_type_when_needed(scope, fake):
     fake.state["TRIGger:TYPE"] = "PULSe"
+    fake.state["CHANnel2:SWITch"] = True
     t = scope.set_trigger(source="c2", level=0.5, slope="fall", coupling="ac", holdoff=1e-6, mode="norm")
     assert (t.type, t.source, t.level, t.slope, t.coupling, t.holdoff, t.mode) == (
         "EDGE", "C2", 0.5, "FALLing", "AC", 1e-6, "NORMal")
@@ -318,3 +317,58 @@ def test_measure_restore_failure_does_not_mask_the_real_error(scope, fake):
     fake.respond = respond
     with pytest.raises(NoReply):  # not CommandRejected from the restore
         scope.measure("C3", ["FREQ"])
+
+
+def test_average_and_eres_always_send_their_argument(scope, fake):
+    """Measured: bare AVERage / ERES are rejected with -200; they read back with their argument."""
+    assert scope.set_acquisition(type="AVERage").type == "AVERage,16"
+    assert scope.set_acquisition(type="AVERage", average_count=64).type == "AVERage,64"
+    assert scope.set_acquisition(type="ERES").type == "ERES,1.0"
+    assert scope.set_acquisition(type="ERES", eres_bits=2.5).type == "ERES,2.5"
+    assert scope.set_acquisition(type="PEAK").type == "PEAK"
+    assert scope.set_acquisition(type="NORMal").type == "NORMal"
+    assert ":ACQ:TYPE AVERage,64" in fake.commands() and ":ACQ:TYPE ERES,2.5" in fake.commands()
+    for bad in ({"type": "AVERage", "average_count": 3}, {"type": "ERES", "eres_bits": 5.0},
+                {"type": "PEAK", "average_count": 4}, {"average_count": 4}, {"eres_bits": 1.0}):
+        with pytest.raises(ValueError):
+            scope.set_acquisition(**bad)
+    # the fake rejects the bare forms like the instrument, with an error and no hang
+    fake.write(":ACQ:TYPE AVERage")
+    assert fake.errors and fake.errors[-1].startswith("-200") and not fake.wedged
+
+
+def test_holdoff_time_switches_the_holdoff_on(scope, fake):
+    t = scope.set_trigger(holdoff=1e-6)
+    assert t.holdoff == 1e-6 and t.holdoff_mode == "TIME"
+    assert fake.writes()[-2:] == [":TRIG:EDGE:HLDT 1.000000000E-06", ":TRIG:EDGE:HOLD TIME"]
+    t = scope.set_trigger(holdoff=0)
+    assert t.holdoff_mode == "OFF"
+
+
+def test_an_off_channel_is_refused_as_trigger_source_without_sending(scope, fake):
+    with pytest.raises(ScopeError, match="channel C3 is off"):
+        scope.set_trigger(source="C3")
+    assert not any(c.startswith(":TRIG:EDGE:SOUR") for c in fake.commands())
+    # and the fake answers a raw attempt with -200 like the scope (no hang)
+    fake.write(":TRIG:EDGE:SOUR C3")
+    assert fake.errors[-1].startswith("-200") and fake.state["TRIGger:EDGE:SOURce"] == "C1" and not fake.wedged
+
+
+def test_timebase_scale_writes_ignored_while_settling_are_retried(scope, fake):
+    fake.ignore_timebase_writes = 2  # measured: right after autoset the first writes had no effect
+    assert scope.set_timebase(scale=2e-6).scale == 2e-6
+    assert fake.commands().count(":TIM:SCAL 2.000000000E-06") == 3
+
+
+def test_timebase_scale_that_never_applies_is_an_error(scope, fake):
+    fake.ignore_timebase_writes = 99
+    with pytest.raises(ScopeError, match="still reports :TIM:SCAL"):
+        scope.set_timebase(scale=2e-6)
+
+
+def test_reading_an_armed_acquisition_explains_itself(scope, fake):
+    scope.single()  # armed, waiting for a trigger that never comes
+    assert fake.trigger_status == "Ready"
+    with pytest.raises(ScopeError, match="armed and waiting for a trigger"):
+        scope.fetch_waveform("C1")
+    assert fake.state["WAVeform:SOURce"] == "C1"  # pointers restored all the same

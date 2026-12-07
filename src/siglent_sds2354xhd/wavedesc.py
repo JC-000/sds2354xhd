@@ -104,7 +104,7 @@ class Preamble:
         if not math.isfinite(probe) or probe <= 0:
             probe = 1.0
         cpd = self.codes_per_div(width, adc_bits)
-        return (self.vertical_gain * probe / cpd, -self.vertical_offset * probe)
+        return (self.vertical_gain * probe / cpd, 0.0 - self.vertical_offset * probe)
 
 
 def _text(raw: bytes) -> str:

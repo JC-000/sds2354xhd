@@ -3,7 +3,8 @@
 Command spellings are the short forms the first hardware probe saw answered for
 *queries* (docs/research/probe-findings.md). Setter spellings are the same
 headers with an argument, per the programming guide (EN11D/EN11G); setters and
-any query the probe did not send are marked TODO-VERIFY and listed in
+any query the probe did not send were marked TODO-VERIFY; what the first live session measured is
+labelled "measured" and the rest is still TODO-VERIFY, listed in
 docs/protocol-notes.md ("Not yet verified on hardware").
 
 Two firmware behaviours shape the design:
@@ -23,6 +24,7 @@ if the scope queued anything.
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import secrets
@@ -32,7 +34,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Callable, ClassVar, Iterator
 
 from .blocks import extract_png, parse_block
-from .errors import (CommandRejected, InstrumentUnresponsive, NoReply, NotAllowed, NotConfirmed,
+from .errors import (BlockError, CommandRejected, InstrumentUnresponsive, NoReply, NotAllowed, NotConfirmed,
                      ScopeError, SdsError)
 from .safety import check_raw
 from .scpi import (ScpiError, canon_reply, choose, fmt_num, onoff, parse_bool, parse_error,
@@ -62,6 +64,8 @@ TRIGGER_MODES = ("AUTO", "NORMal", "SINGle", "FTRIG")
 SLOPES = ("RISing", "FALLing", "ALTernate")
 TRIGGER_COUPLINGS = ("DC", "AC", "LFReject", "HFReject")
 DVM_MODES = ("DCavg", "DCRMs", "ACRMs", "PKPK", "AMPLitude")
+AVERAGE_COUNTS = (4, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192)
+ERES_BITS = (0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0)
 WIDTHS = ("BYTE", "WORD")
 STOPPED_STATES = ("STOP", "FSTOP")
 
@@ -174,6 +178,7 @@ class TriggerState:
     slope: str | None = None
     coupling: str | None = None
     holdoff: float | None = None
+    holdoff_mode: str | None = None  # OFF, EVENts or TIME: the hold-off time only applies for TIME
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -188,7 +193,8 @@ class Scope:
     sleep: Callable[[float], None] = field(default=time.sleep, repr=False)
     liveness_timeout: float = LIVENESS_TIMEOUT_S
     health_timeout: float = HEALTH_TIMEOUT_S
-    quiet_timeout: float = 0.2  # how long "nothing more is coming" is waited for at session start
+    quiet_timeout: float = 0.05  # how long "nothing more is coming" is waited for at session start
+    # (replies take 1-3 ms; each timed-out read also costs a USB abort/clear, so every window is ~25 ms more)
     dead: str | None = field(default=None, init=False)
     sync_method: str | None = field(default=None, init=False)  # "ese", "idn" or None (not yet synced)
     _ese_original: int | None = field(default=None, init=False, repr=False)
@@ -233,7 +239,7 @@ class Scope:
         """For operations that keep the scope busy (autoset, reset, recall,
         memory-depth changes): send, wait on `*OPC?` with a generous timeout, and
         only then read the error queue, so a busy scope is not mistaken for a
-        silent one. TODO-VERIFY that `*OPC?` waits for these."""
+        silent one. Measured: `*OPC?` waits (autoset 3.46 s, memory depth 0.9 s)."""
         self._guard()
         self.transport.write(command, self.timeout)
         self._await_completion(command, timeout)
@@ -341,8 +347,8 @@ class Scope:
         falls back to "idn": it NEVER declares the scope hung by itself.
         Method "idn": discard until quiet, then wait for the exact `*IDN?` text and
         drain the error queue. Only silence for the whole patient `*IDN?` check latches
-        (InstrumentUnresponsive). TODO-VERIFY on hardware: the `*ESE` write is the first
-        write the package makes; choose the method there first."""
+        (InstrumentUnresponsive). Measured on hardware: `*ESE` works as described (token read back,
+        original restored, no errors); `auto` therefore uses it."""
         self._guard()
         mode = self.sync_mode
         if mode not in ("auto", "ese", "idn"):
@@ -360,7 +366,8 @@ class Scope:
                                  + "; ".join(self.sync_info["notes"]))
         self.sync_method = self.sync_info["method"] = "idn"
         self._idn_text = None
-        self._flush_quiet()
+        if mode != "idn":
+            self._flush_quiet()  # the *ESE attempt may have left replies behind
         dead = self._alive_idn("session start")
         if dead:
             raise dead
@@ -450,19 +457,29 @@ class Scope:
         return InstrumentUnresponsive(self.dead)
 
     def _wait_for(self, command: str, matches) -> None:
-        text_reply = self._first_reply(command)
+        """Send `command` (a query) until a reply matching `matches` comes back. The first
+        try waits `liveness_timeout`, then up to `health_timeout` more is spent in tries of at
+        most 5 s each. The query is re-sent for every try because a reply whose request has
+        timed out is lost, not queued (measured on the instrument): waiting longer on the
+        same request cannot work. Replies that do not match are strays and are discarded."""
+        tries = [self.liveness_timeout]
+        n = max(1, math.ceil(self.health_timeout / 5.0))
+        tries += [self.health_timeout / n] * n
+        text = None
+        for to in tries:
+            try:
+                text = self.transport.query(command, to)
+                break
+            except NoReply:
+                continue
+        if text is None:
+            raise NoReply(f"no reply to {command} in {sum(tries):g} s")
         for _ in range(8):
-            if matches(text_reply):
+            if matches(text):
                 return
-            text_reply = self._read_text(self.liveness_timeout)
+            text = self._read_text(self.liveness_timeout)
         raise ScopeError("replies are out of step with the commands (the sync reply is not among the "
                          "strays); reopen the scope")
-
-    def _first_reply(self, command: str) -> str:
-        try:
-            return self.transport.query(command, self.liveness_timeout)
-        except NoReply:
-            return self._read_text(self.health_timeout)
 
     def _alive_ese(self, what: str) -> bool:
         """True if the `*ESE` sentinel came back (stream in step, scope answering). False on
@@ -596,14 +613,15 @@ class Scope:
 
     # --------------------------------------------------- acquisition control
     def run(self) -> None:
-        self.write(":TRIG:RUN")  # TODO-VERIFY (setter per guide; the query form is undefined)
+        self.write(":TRIG:RUN")  # measured: status goes to Auto
 
     def stop(self) -> None:
-        self.write(":TRIG:STOP")  # TODO-VERIFY
+        self.write(":TRIG:STOP")  # measured: status goes to Stop
 
     def single(self) -> None:
         """Arm a single acquisition: stop, then trigger mode SINGle (the
-        sequence ngscopeclient uses on this family). TODO-VERIFY."""
+        sequence ngscopeclient uses on this family). Measured: mode SINGle, status Ready (an
+        open input never triggers)."""
         self.write(":TRIG:STOP")
         self.write(":TRIG:MODE SING")
 
@@ -611,8 +629,8 @@ class Scope:
         """Force a trigger with `:TRIG:MODE FTRIG` (a documented mode value),
         then put AUTO or NORMal back if that was the mode before. A prior SINGle
         is not re-armed (that would discard the forced capture), so the result
-        says the mode was left for the caller to set. TODO-VERIFY whether the
-        scope reverts the mode by itself."""
+        says the mode was left for the caller to set. Measured: `FTRIG` stays as the mode (the
+        scope does not revert it) and the status goes Ready, then FStop about a second later."""
         before = self._k(":TRIG:MODE?", TRIGGER_MODES)
         self.write(":TRIG:MODE FTRIG")
         after = self._k(":TRIG:MODE?", TRIGGER_MODES)
@@ -646,7 +664,7 @@ class Scope:
         is looking at, so it needs `confirm=True`."""
         if not confirm:
             raise NotConfirmed("autoset rewrites the vertical, horizontal and trigger setup: pass confirm=True")
-        self.slow_write(":AUToset")  # TODO-VERIFY the setter spelling, and that *OPC? waits for it
+        self.slow_write(":AUToset")  # measured: accepted, *OPC? waits 3.5 s, no error
 
     # -------------------------------------------------------------- channels
     def channel(self, n: int) -> ChannelState:
@@ -690,7 +708,7 @@ class Scope:
 
         50 ohm input is limited to about 5 Vrms: it is refused unless
         `allow_50_ohm=True`, which the caller must only pass once the user has
-        confirmed the signal source. All setter spellings: TODO-VERIFY. The
+        confirmed the signal source. All setters measured on CH2 (accepted and read back). The
         probe ratio is sent as `:CHANn:PROB VALue,<ratio>` (or `DEFault`), the
         form in the guide (EN11D p.57); `probe="default"` selects the default."""
         n = _chan(n)
@@ -750,16 +768,22 @@ class Scope:
     def set_timebase(self, *, scale: float | None = None, delay: float | None = None,
                      reference_position: float | None = None, zoom_enabled: bool | None = None,
                      zoom_scale: float | None = None, zoom_delay: float | None = None) -> TimebaseState:
-        """Setters: TODO-VERIFY. `reference_position` is a percentage (the query
-        answered 50 for the centre). `zoom_delay` uses `:TIM:WIND:DEL`
-        (TODO-VERIFY: that query was not probed)."""
+        """Timebase and zoom window. `reference_position` is a percentage (50 = centre). Measured
+        on the instrument: all of these setters are accepted; a scale or delay write can be
+        silently ignored (no error) while the scope is settling, for example right after
+        autoset, so after `*OPC?` the scale and delay are read back, re-sent up to three
+        times, and a ScopeError says so if the scope still reports another value.
+        `zoom_delay` uses `:TIM:WIND:DEL` (accepted; its effect was not checked)."""
         cmds: list[str] = []
+        checks: list[tuple[str, str, float]] = []  # (command, query, wanted)
         if scale is not None:
             if not scale > 0:
                 raise ValueError("timebase scale must be positive")
             cmds.append(f":TIM:SCAL {fmt_num(scale)}")
+            checks.append((cmds[-1], ":TIM:SCAL?", scale))
         if delay is not None:
             cmds.append(f":TIM:DEL {fmt_num(delay)}")
+            checks.append((cmds[-1], ":TIM:DEL?", delay))
         if reference_position is not None:
             if not 0 <= reference_position <= 100:
                 raise ValueError("reference position is a percentage, 0-100")
@@ -774,6 +798,20 @@ class Scope:
             cmds.append(f":TIM:WIND {onoff(zoom_enabled)}")
         for c in cmds:
             self.write(c)
+        if checks:
+            self.query("*OPC?")
+            for cmd, query, wanted in checks:
+                for attempt in range(3):
+                    got = self._f(query)
+                    if abs(got - wanted) <= 1e-6 * max(abs(wanted), 1e-12) + 1e-15:
+                        break
+                    if attempt < 2:
+                        self.sleep(0.3)
+                        self.write(cmd)
+                        self.query("*OPC?")
+                else:
+                    raise ScopeError(f"{cmd!r} was accepted but the scope still reports {query[:-1]} = {got:g} "
+                                     f"after three tries; it may be settling (autoset, a mode change): try again")
         return self.timebase()
 
     # ----------------------------------------------------------- acquisition
@@ -791,15 +829,33 @@ class Scope:
 
     def set_acquisition(self, *, type: str | None = None, memory_depth: str | None = None,
                         interpolation: bool | None = None, sequence: bool | None = None,
-                        sequence_count: int | None = None) -> AcquisitionState:
-        """Setters: TODO-VERIFY. Memory depth is text like `1M` or `20M`; the
-        scope may only accept it in certain run states (TODO-VERIFY). The
-        sequence count command `:ACQ:SEQ:COUN` was not probed; the average count
-        (`:ACQ:AVER`) is not recognised on this unit, so it is not offered."""
+                        sequence_count: int | None = None, average_count: int | None = None,
+                        eres_bits: float | None = None) -> AcquisitionState:
+        """Acquisition type, memory depth, interpolation, sequence mode. Measured on the
+        instrument: `AVERage` and `ERES` are rejected (-200) without their argument and read back
+        as `AVERage,16` / `ERES,1.0`, so the driver always sends one: `average_count` (default 16,
+        one of 4 16 32 ... 8192) and `eres_bits` (default 1.0, 0.5 to 4.0). Memory depth (text like
+        `2M` or `20M`; `2M`, `20M` accepted, `20M` and `10M` seen) is waited on with `*OPC?` (about
+        0.9 s); `:ACQ:SEQ` and `:ACQ:SEQ:COUN` are accepted."""
         cmds: list[str] = []
         slow: set[str] = set()
         if type is not None:
-            cmds.append(f":ACQ:TYPE {choose(type, ACQ_TYPES, 'acquisition type')}")
+            ty = choose(type, ACQ_TYPES, "acquisition type")
+            if ty == "AVERage":
+                n = 16 if average_count is None else int(average_count)
+                if n not in AVERAGE_COUNTS:
+                    raise ValueError(f"average count must be one of {AVERAGE_COUNTS}")
+                ty = f"AVERage,{n}"
+            elif ty == "ERES":
+                bits = 1.0 if eres_bits is None else float(eres_bits)
+                if bits not in ERES_BITS:
+                    raise ValueError(f"ERES bits must be one of {ERES_BITS}")
+                ty = f"ERES,{bits:.1f}"
+            elif average_count is not None or eres_bits is not None:
+                raise ValueError("average_count and eres_bits only apply to the AVERage and ERES types")
+            cmds.append(f":ACQ:TYPE {ty}")
+        elif average_count is not None or eres_bits is not None:
+            raise ValueError("average_count and eres_bits need type='AVERage' or 'ERES'")
         if memory_depth is not None:
             md = str(memory_depth).strip()
             if not _MEM_DEPTH.match(md):
@@ -830,22 +886,27 @@ class Scope:
             st.slope = self._k(":TRIG:EDGE:SLOP?", SLOPES)
             st.coupling = self._k(":TRIG:EDGE:COUP?", TRIGGER_COUPLINGS)
             st.holdoff = self._f(":TRIG:EDGE:HLDT?")
+            st.holdoff_mode = self.query(":TRIG:EDGE:HOLD?").strip()
         return st
 
     def set_trigger(self, *, mode: str | None = None, source: str | None = None,
                     level: float | None = None, slope: str | None = None,
                     coupling: str | None = None, holdoff: float | None = None) -> TriggerState:
         """Edge-trigger setup. Setting any edge parameter first selects the edge
-        trigger type if another type is active. The trigger source is deliberately
-        not checked for being switched on: triggering on a channel that is not
-        displayed is a legitimate thing to do (unlike reading its waveform). Setters: TODO-VERIFY (the
-        hold-off enable, if there is one, is not handled)."""
+        trigger type if another type is active. The source must be a channel that is
+        on (measured: the scope answers an off channel with -200). `holdoff` in seconds
+        sets the hold-off time and switches the hold-off to TIME; 0 switches it OFF."""
         cmds: list[str] = []
         edge_args = any(v is not None for v in (source, level, slope, coupling, holdoff))
         if edge_args and self.query(":TRIG:TYPE?").strip().upper() != "EDGE":
             cmds.append(":TRIG:TYPE EDGE")
         if source is not None:
-            cmds.append(f":TRIG:EDGE:SOUR {_source(source)}")
+            src = _source(source)
+            if not self._source_on(src):
+                # measured: the scope rejects an off channel as the trigger source (-200)
+                raise ScopeError(f"channel {src} is off: the scope refuses an off channel as the edge "
+                                 "trigger source; switch it on first")
+            cmds.append(f":TRIG:EDGE:SOUR {src}")
         if level is not None:
             cmds.append(f":TRIG:EDGE:LEV {fmt_num(level)}")
         if slope is not None:
@@ -855,7 +916,12 @@ class Scope:
         if holdoff is not None:
             if holdoff < 0:
                 raise ValueError("hold-off must not be negative")
-            cmds.append(f":TRIG:EDGE:HLDT {fmt_num(holdoff)}")
+            if holdoff == 0:
+                cmds.append(":TRIG:EDGE:HOLD OFF")
+            else:
+                # measured: HLDTime alone changes nothing visible while HOLDoff is OFF
+                cmds.append(f":TRIG:EDGE:HLDT {fmt_num(holdoff)}")
+                cmds.append(":TRIG:EDGE:HOLD TIME")
         if mode is not None:
             cmds.append(f":TRIG:MODE {choose(mode, TRIGGER_MODES, 'trigger mode')}")
         for c in cmds:
@@ -877,7 +943,7 @@ class Scope:
         user already had on the screen is therefore switched off too). The
         simple-measurement source is pointed at `source` and put back.
         A value the scope cannot compute comes back as None.
-        TODO-VERIFY: `:MEAS?` and `:MEAS ON|OFF` (guide p.336), the
+        Measured: `:MEAS?` answers OFF; `:MEAS ON|OFF`, the
         `:MEAS:SIMP:ITEM` and `:MEAS:SIMP:SOUR` setters and `:MEAS:SIMP:VAL?
         <item>` were not probed."""
         src = _source(source)
@@ -966,7 +1032,7 @@ class Scope:
 
     def set_dvm(self, *, enabled: bool | None = None, source: str | None = None,
                 mode: str | None = None) -> dict:
-        """Setters: TODO-VERIFY (`:DVM ON|OFF`, `:DVM:SOUR`, `:DVM:MODE`)."""
+        """Setters measured: `:DVM ON|OFF`, `:DVM:SOUR`, `:DVM:MODE` (all five modes)."""
         cmds = []
         if source is not None:
             src = _source(source)
@@ -983,7 +1049,7 @@ class Scope:
 
     def counter(self) -> dict:
         """The value is only asked for while the counter is on.
-        TODO-VERIFY: `:COUN:CURR?` (the reading) was not probed."""
+        Measured: `:COUN:CURR?` answers 0.0 on an open input."""
         enabled = self._b(":COUN?")
         out = {"enabled": enabled, "source": self.query(":COUN:SOUR?"),
                "mode": self.query(":COUN:MODE?"), "value": None}
@@ -1085,12 +1151,22 @@ class Scope:
             self.write(":WAV:INT 1")
             if width == "WORD":
                 try:
-                    self.write(":WAV:BYT LSB")  # LSB is what `:WAV:BYT?` answered (measured); setter TODO-VERIFY
+                    self.write(":WAV:BYT LSB")  # LSB is what `:WAV:BYT?` answered (measured); the setter was accepted
                 except CommandRejected:
                     warnings.append("the scope does not accept :WAV:BYT; WORD byte order assumed LSB")
             self.write(f":WAV:STAR {start}")
             self.write(f":WAV:POIN {chunk}")
-            pre = decode_preamble(parse_block(self._query_bytes(":WAV:PRE?", PREAMBLE_TIMEOUT_S)).payload)
+            try:
+                pre = decode_preamble(parse_block(self._query_bytes(":WAV:PRE?", PREAMBLE_TIMEOUT_S)).payload)
+            except BlockError:
+                status = self.trigger_status()
+                if status.strip().upper() in ("READY", "ARM"):
+                    # measured: while armed and waiting for a trigger there is no complete record and
+                    # the descriptor holds a non-finite horizontal interval
+                    raise ScopeError(f"the acquisition is armed and waiting for a trigger (status {status}): "
+                                     "there is no complete record to read; wait for it to stop, force a "
+                                     "trigger, or stop the acquisition first") from None
+                raise
             if pre.comm_type != (0 if width == "BYTE" else 1):
                 warnings.append(f"preamble comm_type {pre.comm_type} does not match width {width}")
             interval = max(pre.data_interval, 1)
@@ -1195,11 +1271,11 @@ class Scope:
             raise NotConfirmed("*RST restores factory defaults and discards the current setup: pass confirm=True")
         self._guard()
         self.transport.write("*RST", self.timeout)
-        self._await_completion("*RST", SLOW_TIMEOUT_S)  # TODO-VERIFY the duration and that *OPC? answers
+        self._await_completion("*RST", SLOW_TIMEOUT_S)  # not yet sent to the real unit: the duration and that *OPC? answers are TODO-VERIFY
         self._confirm("*RST")
 
     def recall_factory_default(self, confirm: bool = False) -> None:
-        """`:RECall:FDEFault` (guide EN11D). TODO-VERIFY it behaves as `*RST` does."""
+        """`:RECall:FDEFault` (guide EN11D). Not yet sent to the real unit (TODO-VERIFY it behaves as `*RST` does)."""
         if not confirm:
             raise NotConfirmed("recalling the factory default discards the current setup: pass confirm=True")
         self.slow_write(":RECall:FDEFault")

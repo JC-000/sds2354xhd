@@ -23,8 +23,9 @@ non-block text `C2:WF DAT2,#90000000` plus LF (24 bytes on the real unit; the fa
 uses the text as quoted). WORD samples are 12-bit values
 left-aligned in 16-bit little-endian words (low nibble zero); BYTE is word >> 8.
 
-Busy. `busy_for(n)` makes the next n reads time out while replies stay queued, as a
-scope does while it is busy: the replies arrive later, in order.
+Busy. `busy_for(n)` makes the next n reads time out, and the replies pending at that
+moment are lost, as measured on the instrument: a reply whose request timed out is
+dropped, it does not come back with a later request (so a sentinel has to be re-sent).
 """
 
 from __future__ import annotations
@@ -92,7 +93,8 @@ for _n in (1, 2, 3, 4):
         (f"CHANnel{_n}:LABel:TEXT", str(_n), "quoted", True),
     ]
 _ENTRIES += [
-    ("ACQuire:TYPE", "NORMal", ("NORMal", "PEAK", "AVERage", "ERES"), True),
+    ("ACQuire:TYPE", "NORMal", "acqtype", True),
+    ("ACQuire:SEQuence:COUNt", 2, "int", True),
     ("ACQuire:MODE", "YT", "str", False),
     ("ACQuire:SRATe", 2e9, "float", False),
     ("ACQuire:MDEPth", "20M", "str", True),
@@ -111,6 +113,7 @@ _ENTRIES += [
     ("TRIGger:EDGE:SLOPe", "RISing", ("RISing", "FALLing", "ALTernate"), True),
     ("TRIGger:EDGE:COUPling", "DC", ("DC", "AC", "LFReject", "HFReject"), True),
     ("TRIGger:EDGE:HLDTime", 8e-9, "float", True),
+    ("TRIGger:EDGE:HOLDoff", "OFF", ("OFF", "EVENts", "TIME"), True),
     ("DVM", False, "bool", True),
     ("DVM:SOURce", "C1", _OFF_ON_CH, True),
     ("DVM:MODE", "DCavg", ("DCavg", "DCRMs", "ACRMs", "PKPK", "AMPLitude"), True),
@@ -189,6 +192,7 @@ class FakeScope(Transport):
         self.measure_items: set[str] = set()
         self.measure_values = {"PKPK": 2.0, "MEAN": 0.5, "FREQ": 1000.0, "RMS": None}
         self.wedge_cause: str | None = None
+        self.ignore_timebase_writes = 0  # timebase scale writes silently ignored (settling)
         self.wedge_delay = 0  # commands still answered after the -200 of a cursor wedge
 
     @property
@@ -210,7 +214,8 @@ class FakeScope(Transport):
 
     def read_message(self, timeout=None):
         if self.busy_reads > 0:
-            self.busy_reads -= 1  # busy: nothing now, the queued replies come later
+            self.busy_reads -= 1  # busy: this read times out and the reply it was waiting for is lost
+            self.replies.clear()
             raise NoReply("no reply from the scope (timed out)")
         if not self.replies:
             raise NoReply("no reply from the scope (timed out)")
@@ -401,6 +406,20 @@ class FakeScope(Transport):
                     value = parse_float(num)
                 else:
                     raise ValueError
+            elif kind == "acqtype":
+                # measured: AVERage and ERES need their argument (-200 without), and read back with it
+                import re as _re
+
+                a = args.strip()
+                if a.upper() in ("NORMAL", "NORM", "PEAK"):
+                    value = "NORMal" if a.upper().startswith("NORM") else "PEAK"
+                elif _re.fullmatch(r"(?i)AVER(age)?,(4|16|32|64|128|256|512|1024|2048|4096|8192)", a):
+                    value = "AVERage," + a.split(",")[1]
+                elif _re.fullmatch(r"(?i)ERES,(0\.5|1\.0|1\.5|2\.0|2\.5|3\.0|3\.5|4\.0)", a):
+                    value = "ERES," + a.split(",")[1]
+                else:
+                    self.push_error(-200, "Execution error")
+                    return None
             elif kind == "int":
                 value = int(parse_float(args))
             elif kind == "bool":
@@ -416,6 +435,14 @@ class FakeScope(Transport):
                 value = choose(args, kind, "value")
         except ValueError:
             self.push_error(-224, "Illegal parameter value")
+            return None
+        if pattern == "TRIGger:EDGE:SOURce":
+            n = int(str(value)[1])
+            if not self.state[f"CHANnel{n}:SWITch"]:
+                self.push_error(-200, "Execution error")  # measured: an off channel is refused
+                return None
+        if pattern == "TIMebase:SCALe" and self.ignore_timebase_writes > 0:
+            self.ignore_timebase_writes -= 1  # measured: silently ignored right after autoset
             return None
         self.state[pattern] = value
         if pattern == "TRIGger:MODE" and value == "SINGle":
@@ -457,7 +484,9 @@ class FakeScope(Transport):
             vertical_gain=float(self.state[f"CHANnel{n}:SCALe"]),
             vertical_offset=float(self.state[f"CHANnel{n}:OFFSet"]),
             probe_attenuation=float(self.state[f"CHANnel{n}:PROBe"]),
-            horizontal_interval=1.0 / float(self.state["ACQuire:SRATe"]),
+            # measured: while armed and waiting for a trigger the descriptor has no finite interval
+            horizontal_interval=(float("nan") if self.trigger_status in ("Ready", "Arm")
+                                 else 1.0 / float(self.state["ACQuire:SRATe"])),
             wave_source=n - 1,
         )
         return b"#9000000346" + desc + b"\n"

@@ -20,26 +20,25 @@ disagree, the probe wins.
   and inverse tag. The driver asks for 64 KiB per request, so a multi-megabyte
   reply takes many requests; this is conservative on purpose (other Siglent
   models have hung on very large requests) and tunable (`max_transfer`).
-  Within a transfer a **short packet ends it** (shorter than the endpoint packet
-  size, a zero-length one included). The first bulk read is one packet (enough
-  to learn the size from the 12-byte header); the rest of the declared
-  `12 + size` bytes is read in whole packets, so a transfer that ends exactly on
-  a packet boundary needs no extra read, and as soon as the declared bytes are
-  in, or a short packet has ended the transfer, the transfer is over. Alignment
-  padding after the data is tolerated if the device sends it and never waited
-  for if it does not; zero-length packets are skipped; a timeout after the
-  header is a stalled transfer (`TransportError`), not "no reply". Replies to
-  earlier requests are read to their end and dropped. The probe client read
-  each transfer with one large bulk read, which is indifferent to padding, and
-  did not log transfer lengths, so whether this scope pads is unknown; the fake
-  models both and the tests cover every reply length from 1 to 600 bytes in
-  each case. All of it has only run against the fake USB device (TODO-VERIFY).
-- A reply that arrives *after* its query timed out answers the next request,
-  stamped with that request's tag, so the tag check cannot see it, and it can
-  look like anything (`1`, `0`, `ON`, `1.00E-06`, an error entry). After every
-  missed reply the driver therefore runs a sentinel exchange that cannot be
-  confused with a stray (below), then reads the error queue accepting only the
-  strict shape `<integer>,"<text>"`; any other reply is a stray and is discarded.
+  **Measured on hardware** (first live session, macOS, libusb 1.0): the bulk-IN endpoint
+  delivers **64-byte packets** and every bulk read returns at most one packet, however
+  much is asked for (a 74-byte `*IDN?` transfer came back as reads of 64 and 12 bytes),
+  so a short read is **not** the end of a transfer: the declared `12 + size` bytes are
+  authoritative and reading goes on until they are in. The device **pads transfers to
+  4 bytes** (76 bytes received for 74 declared, 24 for 21), the padding arriving in the
+  same read as the data. A transfer of exactly a multiple of 64 bytes (every full 64 KiB
+  transfer) is followed by a **zero-length packet**, which the next transfer's first read
+  returns as an empty read and skips; each 64 KiB transfer also starts with a 12-byte
+  read of just the header. Bytes before a valid header (the tail of a transfer abandoned
+  by a killed process, measured: `implausible transfer size 775106098`) are dropped by
+  scanning for a header with the expected tag. The reader asks for whole packets (the
+  rounded-up remainder), tolerates padding and zero-length packets, and treats a timeout
+  after the header as a stalled transfer.
+  **Throughput** is set by the 64-byte reads: about 0.6 MB/s (BYTE) and 0.5 MB/s
+  (WORD), roughly 100 us per read. 100 kpts BYTE 0.26 s, 1 Mpts 1.65 s, 2 Mpts 3.1 s,
+  **20 Mpts (the whole 20M record, 20 pages of 1 Mpts) 33 s**; `:WAV:MAXP?` is 5 000 000
+  but pages are capped at 1 Mpts (about 1.7 s BYTE, 3.5 s WORD, inside the 30 s page
+  timeout).
 - **Sync at session start and after a missed reply.** Replies can be left in the
   scope's output queue by a killed process, a Ctrl-C in the middle of a query, or
   a failure that was swallowed, and they would answer the next queries one off,
@@ -73,18 +72,22 @@ disagree, the probe wins.
     (`*ESE?`, `*ESE n`, `*ESE?`, `*ESE orig`, `:SYST:ERR?`, `*IDN?`), "idn" 3
     (`*IDN?`, `:SYST:ERR?`, `*IDN?`). After a missed reply: "ese" 3 commands
     (`*ESE n`, `*ESE?`, `*ESE orig`), "idn" 1.
-  - **TODO-VERIFY, first on hardware:** `*ESE` is IEEE 488.2 but has never been sent
-    to this unit and is the first write the package makes. Choose the method there
-    (try `SDS2354XHD_SYNC=idn` first if in doubt). Candidate to evaluate, not
-    implemented: USBTMC `INITIATE_CLEAR` at connect, the standard way to flush a
-    device's I/O buffers. It returned success at USB level on the unit while it was
-    hung; its effect on a healthy unit is untested.
-  - Assumption not yet checked: the pending reply survives the USBTMC abort the
-    transport sends after a timed-out read (`INITIATE_ABORT_BULK_IN`); if this
-    firmware drops it, a merely busy scope would be called hung after 22 s. A safe
-    read-only check: `screenshot(timeout=0.5)` (the scope needs about 1.8 s to
-    render), then read again with a normal timeout and see whether the PNG still
-    arrives.
+  - **Measured on hardware:** `*ESE?` answers a plain `0`; `*ESE 44` then `*ESE?` reads
+    back `44`; the original (0) is written back and a fresh session reads 0 again, with
+    no error-queue entry anywhere. `auto` therefore uses "ese". Session start costs
+    about 130 ms with "ese" and 69 ms with "idn" (median of five, including the 50 ms
+    quiet window and the `*IDN?` identity check); a command round trip is about
+    1.0 ms (`*IDN?` median over 50). Candidate to evaluate, not implemented: USBTMC
+    `INITIATE_CLEAR` at connect; it returned success at USB level on the unit while it
+    was hung, its effect on a healthy unit is untested.
+  - **Measured on hardware: a reply whose request timed out is LOST.** After
+    `:PRIN? PNG` with a 0.5 s timeout the PNG (ready after about 1.8 s) never came back
+    on a later read, with the abort and clear_halt, with clear_halt only, and with
+    neither. So late replies do not desync the stream on this unit (the stale-tag glitch
+    the mapper saw was something else), and waiting longer on the same request cannot work:
+    the patient check **re-sends** the sentinel (one try of 2 s, then tries of at most
+    5 s up to 20 s). The late-reply tests in the suite model a firmware that queues them
+    (`late_next`) as well as this one (`lose_next`).
 - Queries answer in 1 to 4 ms, `*OPC?` in about 10 ms, `:PRIN? PNG` in
   about 1.8 s, a 20 kpt waveform read in about 0.2 s.
 
@@ -104,12 +107,12 @@ timeout (default 5 s).
 
 Operations that keep the scope busy (autoset, `*RST`, recall default, memory
 depth changes) are sent without reading the error queue, then waited on with
-`*OPC?` and a 30 s timeout (TODO-VERIFY that `*OPC?` waits for them), and only
+`*OPC?` and a 30 s timeout (measured: `*OPC?` does wait: autoset 3.46 s, a memory-depth change 0.9 s), and only
 then is the error queue read. Waveform pages and the screenshot get their own
 generous timeouts (30 s, 10 s for the preamble, 20 s). A missed reply is not
-called a hang until a patient check fails: one `*IDN?` sentinel, waited on for
-2 s and then 20 s more (a single sentinel, not a burst, since each extra command
-only queues another reply); if it answers, the scope was busy or the query was
+called a hang until a patient check fails: the sentinel is sent, waited on for 2 s and
+then re-sent for up to 20 s more in tries of at most 5 s (re-sent because a reply whose
+request timed out is lost); if it answers, the scope was busy or the query was
 unknown, and the stream is back in step. A setter whose confirming read gets no
 reply says the setting may or may not have been applied.
 
@@ -203,89 +206,77 @@ is off is not selected again when the pointers are restored.
    advances by the points that actually arrived.
 5. The channel must be on first (a waveform read of a disabled channel is not
    attempted). `:WAV:INT 1` is set (and restored) so the preamble interval is
-   1; WORD also sends `:WAV:BYT LSB` (the query answers LSB; the setter is
-   TODO-VERIFY) and carries on with a warning if the scope rejects it.
+   1; WORD also sends `:WAV:BYT LSB` (measured: accepted) and carries on with a warning if
+   the scope ever rejects it.
 6. Time of sample `i`: `t0 + i*dt`, `t0 = delay - timebase*10/2 + start*dt`
    (guide EN11G p.759). `dt` = data interval / `:ACQ:SRAT?`, not the float32
    preamble interval (which drifts by 0.57 sample over 20 Mpts); a disagreement
    above 0.1 % is reported as a warning.
 
+## Measured on hardware (first live session)
+
+Unit: SDS2354X HD, firmware string `2.5.0.1.2.3.4`, nothing on the inputs, found state
+CH1 on (1 V/div, DC, 1 Mohm, 1X), CH2-4 off, 1 us/div, 2 GSa/s, 20M, AUTO edge trigger
+on C1. Every setter was read back and restored; the final state matched the found state.
+
+- **Channel setters (CH2):** `:SWIT`, `:SCAL`, `:OFFS`, `:COUP` (DC/AC/GND), `:BWL`
+  (FULL/20M/200M), `:INV`, `:LAB` + `:LAB:TEXT`, `:UNIT` (V/A), `:SKEW` all accepted and
+  read back exactly, each in 30-90 ms. Switching CH2 on halves the acquisition to
+  1 GSa/s and 10M, off restores 2 GSa/s and 20M.
+- **Probe ratio:** `:CHANn:PROB VALue,10` and `VAL,10` accepted (read back `1.00E+01`),
+  `DEFault` accepted (`1.00E+00`), the **bare number is rejected** (`-224`, "Illegal
+  parameter value", no hang). With a 10x probe the scale and offset read back 10x.
+- **Timebase:** scale, delay, `:TIM:REF:POS` (changes the delay readout), `:TIM:WIND`,
+  `:TIM:WIND:SCAL` and `:TIM:WIND:DEL` accepted. A scale write was **silently ignored** (no
+  error) twice in a row right after autoset, and once at the start of an unrelated session;
+  `*OPC?` does not prevent it. The driver reads the scale and delay back after `*OPC?` and
+  re-sends up to three times.
+- **Acquisition:** `NORMal`, `PEAK` accepted. **`AVERage` and `ERES` are rejected (`-200`)
+  without their argument** and read back as `AVERage,16` / `ERES,1.0` with it (`AVERage,4`,
+  `AVERage,64`, `ERES,1.0`, `ERES,2.5` tried). Memory depth `2M` accepted (0.89 s including
+  `*OPC?`), `20M` back; `:ACQ:INT` and `:ACQ:SEQ` accepted, `:ACQ:SEQ:COUN` accepted (default 2).
+  The unit survived the `-200` replies: the error queue read normally afterwards.
+- **Trigger:** level, slope (RISing/FALLing/ALTernate), coupling (DC/AC/LFReject/HFReject),
+  mode (AUTO/NORMal) accepted. `:TRIG:EDGE:HLDTime` changes nothing visible while
+  `:TRIG:EDGE:HOLDoff` is `OFF`; the driver sets `HOLDoff TIME` with it and `OFF` for 0.
+  **An off channel is refused as the edge trigger source (`-200`, no hang, no side effect)**;
+  the driver refuses it without sending.
+- **Run control:** `:TRIG:STOP` -> status `Stop`; `:TRIG:RUN` -> `Auto`. `single()` (STOP then
+  `:TRIG:MODE SING`) -> mode `SINGle`, status `Ready`, and with an open input it never triggers.
+  `:TRIG:MODE FTRIG` is a mode that stays: from SINGle the status goes `Ready` and then
+  `FStop` about a second later, the mode reads `FTRIG` (not re-armed, left for the caller);
+  from AUTO the driver puts AUTO back. While armed (`Ready`) `:WAV:PRE?` has a non-finite
+  horizontal interval, so the driver reports "armed and waiting for a trigger" instead.
+- **DVM, counter, measure:** `:DVM ON` + all five modes and `:COUN ON` read `0.0` with the
+  input open; `:MEAS?` answers `OFF`; `sds_measure` with `enable=True` returned
+  `0.000000E+00` for PKPK/MEAN/FREQ/RMS (the reply has six decimals) and the restore left
+  `:MEAS?` OFF and the source C1 with no error.
+- **Autoset (open input):** `*OPC?` waited 3.46 s, no error-queue entry; it changed the
+  timebase (500 ns/div and a non-zero delay) and nothing else the snapshot shows.
+- **Waveform:** BYTE and WORD of C1 through `sds_waveform` (CSV and NPY with sidecar), 20 000
+  points each; all `:WAV:SOUR/WIDT/STAR/POIN/INT/BYT` unchanged afterwards. WORD means were
+  within 3 mV of 0 at 1 V/div (steps of 2.1 mV = 16/7680 V); BYTE means were -14 to -26 mV
+  (a code is 33 mV and BYTE truncates, a bias of about half a code), consistent. A request for
+  C2 while it was off was refused with **no `:WAV:SOUR` and no `:CHAN2:SWIT` change sent**
+  (only the sync and `:CHAN2:SWIT?`), and CH2 stayed off.
+- **Screenshot:** `:PRIN? PNG` 1024 x 600 RGB PNG, about 20 kB, 1.8 s.
+
 ## Not yet verified on hardware
 
-Every item is marked `TODO-VERIFY` in the code. The first probe sent only
-queries (plus `*CLS` and `:WAV:SOUR C1`), so **no setter has been run on the
-instrument**.
-
-Setters (spelling from the guide; the matching queries were probed):
-- All channel setters (`:CHANn:SWIT/SCAL/OFFS/COUP/BWL/PROB/IMP/UNIT/INV/
-  SKEW/LAB/LAB:TEXT`). The probe ratio is sent as `:CHANn:PROB VALue,<ratio>`
-  (or `DEFault`), the form in the guide (EN11D p.57).
-- `:TIM:SCAL/DEL/REF:POS/WIND/WIND:SCAL`, and `:TIM:WIND:DEL` (neither setter
-  nor query probed).
-- `:ACQ:TYPE/MDEP/INT/SEQ`, `:ACQ:SEQ:COUN` (not probed; `:ACQ:SEQ:CNT?` was
-  undefined, `:ACQ:AVER` is undefined, so no average count is offered). Whether
-  memory depth can change in the current run state.
-- `:TRIG:MODE/TYPE/EDGE:SOUR/LEV/SLOP/COUP/HLDT`. Whether a hold-off enable
-  exists.
-- `:DVM`, `:DVM:SOUR`, `:DVM:MODE`, `:COUN`, `:COUN:SOUR`, `:COUN:MODE`.
-
-Acquisition control:
-- `:TRIG:RUN`, `:TRIG:STOP` (the `?` forms are undefined, as expected for
-  commands). `single` = `:TRIG:STOP` then `:TRIG:MODE SING` (the sequence
-  ngscopeclient uses). `force_trigger` = `:TRIG:MODE FTRIG`: whether the mode
-  reverts afterwards (AUTO/NORMal are put back; SINGle is not re-armed).
-- `:AUToset` spelling and whether `*OPC?` waits for it; `*RST` duration and
-  `*OPC?` after it; `:RECall:FDEFault`.
-
-Queries not probed:
-- `:MEAS?`, `:MEAS ON|OFF` (guide p.336), `:MEAS:SIMP:ITEM <item>,ON`,
-  `:MEAS:SIMP:VAL? <item>` and the `:MEAS:SIMP:SOUR` setter; the reply for a
-  value it cannot compute. The driver switches the item on before reading (the
-  guide says the value is the one shown on the screen) and never reads while
-  measurement is off; if `:MEAS?` goes unanswered it refuses.
-- `:COUN:CURR?` (the counter reading; read only while the counter is on, and not
-  in the raw allow-list). `:MEAS:SIMP:ITEM` cannot be queried, so the driver
-  switches the items it used off again (an item the user already had on the
-  screen is switched off too) unless `leave_on`.
-
-Waveform:
-- WAVEDESC fields marked TODO-VERIFY in `wavedesc.py` (everything not
-  consistent with the one capture), in particular the vertical and horizontal
-  offsets, `comm_order`, `comm_type` for WORD, and the sequence-mode fields. The
-  capture has probe 1.0 at both offset 328 and 336; offset 328 is the guide's.
-- Whether the guide's formula multiplies the offset by the probe ratio, and
-  the probe setter form `:CHANn:PROB VALue,<n>` / `DEFault` (guide EN11D p.57).
+- `*RST` and `:RECall:FDEFault` (deliberately not sent in the first live session);
+  `*TST?`, `*CAL?`, self-calibration (never).
+- The sign of the trigger delay in the waveform time axis (needs a signal).
+- WAVEDESC offsets that read 0 on the open input (vertical and horizontal offset) and the
+  sequence-mode fields; sequence-mode frames; `:WAV:BYT MSB`; `:WAV:INT` other than 1.
+- Whether the guide's formula multiplies the offset by the probe ratio (needs a signal).
 - What `:ACQ:RES? 16Bits` means for the 12-bit ADC.
-- Sign of the trigger delay in the time axis.
-- Behaviour with 20 Mpt records (several MB per page), and whether
-  `:WAV:INT` other than 1 changes the preamble interval.
-- Sequence-mode frames.
-- Whether the scope locks its front panel during transfers (seen on another
-  HD model).
-
-## What the first live session should verify, in order
-
-1. **Choose the sync method** (`SDS2354XHD_SYNC`): does `*ESE?` answer, does
-   `*ESE <n>` then `*ESE?` return `n`, is the original value put back; compare with
-   `idn`; read `sync` in `sds_health_check`. Consider `INITIATE_CLEAR` at connect
-   (not implemented).
-2. `sds_identify`, `sds_status` (read-only typed paths), one command at a time.
-3. The abort check above (does a reply survive the USB abort?).
-4. A WORD and a BYTE waveform read of a channel that is on, then a screenshot.
-5. Only then typed setters, one at a time, reading each back: probe ratio form,
-   timebase, trigger, then acquisition (memory depth with `*OPC?`), then `:MEAS?` and
-   the measurement items (probe `:MEAS?` read-only first), DVM and counter.
-6. Run control (`:TRIG:RUN/STOP`, single, force) and, last, autoset, reset, recall
-   default with the owner present.
-Triggering on a channel that is off (`set_trigger(source=)`) is deliberately not gated:
-it is legitimate, unlike reading the channel's waveform.
-Avoid Ctrl-C in the middle of a command; if a call fails with "replies are out of
-step", run `sds_health_check` (it syncs) before anything else.
+- Whether the scope locks its front panel during transfers.
+- Measurement values with a real signal (only the open-input zeros were seen).
+- Why timebase writes are sometimes ignored (settling after autoset is the only hint).
 
 ## Exercised only offline
 
-Behaviour of this package that exists only against the fakes: packet-aware
-reads (both padding and non-padding devices) and the abort/clear recovery
-(`tests/fake_usb.py`), the sentinel resync, busy-versus-dead, the unresponsive
-latch, the file confinement. Treat these as designed, not proven, until a live
-session has exercised them.
+The reply-loss handling beyond the one measured case, the busy-scope paths (the fakes model
+them; the unit was never busy long enough), the latch, the file confinement, and the
+`INITIATE_ABORT_BULK_IN` recovery as a means of recovery (it is sent after each timeout and
+did no harm).

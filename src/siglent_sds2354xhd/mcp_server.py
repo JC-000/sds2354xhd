@@ -273,7 +273,9 @@ async def sds_set_timebase(
 @mcp.tool(annotations=SAFE_CHANGE)
 async def sds_set_acquisition(
     type: Literal["NORMal", "PEAK", "AVERage", "ERES"] | None = None,
-    memory_depth: str | None = Field(default=None, description="For example 1M or 20M"),
+    average_count: int | None = Field(default=None, description="With type AVERage: 4 16 32 64 128 256 512 1024 2048 4096 8192 (default 16)"),
+    eres_bits: float | None = Field(default=None, description="With type ERES: 0.5 to 4.0 in steps of 0.5 (default 1.0)"),
+    memory_depth: str | None = Field(default=None, description="For example 2M or 20M"),
     interpolation: bool | None = None,
     sequence: bool | None = None,
     sequence_count: int | None = Field(default=None, ge=1),
@@ -283,7 +285,8 @@ async def sds_set_acquisition(
     change in some run states: check the readback."""
     return await _run(lambda s: s.set_acquisition(type=type, memory_depth=memory_depth,
                                                   interpolation=interpolation, sequence=sequence,
-                                                  sequence_count=sequence_count).to_dict())
+                                                  sequence_count=sequence_count, average_count=average_count,
+                                                  eres_bits=eres_bits).to_dict())
 
 
 @mcp.tool(annotations=SAFE_CHANGE)
@@ -293,10 +296,10 @@ async def sds_set_trigger(
     level: float | None = Field(default=None, description="Volts"),
     slope: Literal["RISing", "FALLing", "ALTernate"] | None = None,
     coupling: Literal["DC", "AC", "LFReject", "HFReject"] | None = None,
-    holdoff: float | None = Field(default=None, ge=0, description="Seconds"),
+    holdoff: float | None = Field(default=None, ge=0, description="Seconds; switches the hold-off to TIME. 0 = hold-off OFF"),
 ) -> dict[str, Any]:
-    """Edge-trigger setup (selects the edge trigger type if another is active).
-    Returns the trigger state read back."""
+    """Edge-trigger setup (selects the edge trigger type if another is active). The source must
+    be a channel that is on. Returns the trigger state read back."""
     return await _run(lambda s: s.set_trigger(mode=mode, source=source, level=level, slope=slope,
                                               coupling=coupling, holdoff=holdoff).to_dict())
 
