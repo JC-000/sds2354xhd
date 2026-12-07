@@ -151,9 +151,9 @@ disconnected), `*RST` and the factory default. Self-calibration and
   spec-driven setter is one table in `src/siglent_sds2354xhd/status.py`; `docs/surface-status.md` is generated
   from it and a test keeps them equal. `Scope.allow_unverified` exists for live verification only; no tool sets
   it, and known-hang setters stay refused even then.
-- **Second hang class (measured):** setting a 20-value X/L/H list, `:TRIGger:PATTern:INPut`, on a unit with four
-  channels and no logic probe was followed by USB bulk-OUT write timeouts on every later command (see
-  docs/protocol-notes.md). `:TRIGger:PATTern:INPut` and `:TRIGger:DELay:SOURce` setters are denied in the raw path
+- **Second event (measured):** setting a 20-value X/L/H list, `:TRIGger:PATTern:INPut`, on a unit with four
+  channels and no logic probe was followed by USB bulk-OUT write timeouts on every later command for a long period,
+  while the front panel stayed responsive (see docs/protocol-notes.md; not a confirmed total hang). `:TRIGger:PATTern:INPut` and `:TRIGger:DELay:SOURce` setters are denied in the raw path
   in every spelling and refused by the driver. Reading them is allowed.
 - **A query that logs `-200` and gets no reply is not always a hang** (`:FUNCtion1:FILTer:HFRequency?`,
   `:TRIGger:PATTern:LEVel?` without its source argument): treat it as gated, find the argument or mode it

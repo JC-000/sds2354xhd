@@ -306,14 +306,18 @@ did no harm).
   it is reported with `coerced: true` and a note, not retried. Whether the real unit snaps off-grid
   scale or delay values is TODO-VERIFY (not measured yet).
 
-## Second hang class: a list-valued trigger setter (measured on hardware)
+## Second event: USB writes time out after a list-valued trigger setter (measured on hardware)
 
 - **What was sent:** `:TRIGger:PATTern:INPut L,X,X,X,X,X,X,X,X,X,X,X,X,X,X,X,X,X,X,H`, 20 comma-separated values,
   while the trigger type was PATTern (selected a moment earlier, read back as PATTern, no error queued).
   The unit has four analog channels and no logic probe. `:TRIGger:PATTern:INPut?` reads back 20 `X` entries.
-- **What happened:** the next command, `:SYST:ERR?`, failed with a USB bulk-OUT write timeout (`Errno 60`; not
-  just "no reply"), and so did a fresh `*IDN?` from a new session 30 s later. The instrument stopped accepting
-  writes at the USB level. No recovery was attempted; the owner was asked to look at the screen and power-cycle.
+- **What was observed:** the next command, `:SYST:ERR?`, failed with a USB bulk-OUT write timeout (`Errno 60`; not
+  just "no reply"), and so did a fresh `*IDN?` from a new session 30 s later, and again after the owner had looked
+  at the unit (a later fresh-session `*IDN?` also failed in the write). The owner reported that the front panel
+  stayed responsive (they navigated the Utility menu) and that they had not power-cycled the scope. So this is
+  not a confirmed total hang as the cursor case was: for a period at least, the USB side stopped accepting
+  writes while the user interface was alive. Whether it was a long busy state or a stuck USB function is
+  unknown. No recovery was attempted from software (no reset, no re-enumeration).
 - **Hypothesis, unproven:** the list addresses C1-C4 plus D0-D15; setting a digital input state without MSO
   hardware (or setting the whole list at once) is what hung it. It is not known whether a shorter list, a single
   channel, or any of these settings with the type not selected would also hang.
