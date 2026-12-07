@@ -143,3 +143,13 @@ slope read RISing with search off and FALLing with search on), so features that 
 Switching decode, a bus and the UART protocol on rewrote the decode thresholds of bus 1 from 0.2 V to 0.041 V on an open input; switching back did not undo it. The IIC
 thresholds returned to 0.2 V after a factory default, the **UART thresholds stayed at 0.041 V**, and **no verified setter restores them** (the decode threshold setters are
 ignored while decode is off and were not verified with decode on). Decode and math verification covers bus 1 and F1 only.
+
+## Measurements after a change, acquisition settling, and other fixes from the function check
+
+- `sds_measure` returns `invalid` (items that answered error text, value null), `settled` and `notes`. After a setting change it waits (about 3 s at most) for two new
+  acquisitions; with the acquisition stopped it says the values may describe the record from before the change.
+- `sds_set_acquisition`: the memory depth is checked against the channels that are on (the error names the allowed set); the result carries `settled` (rate and points agree
+  with depth and timebase) and `coerced` (ERES above 3.0 bits is coerced to 3.0 at 2 GSa/s); `sds_waveform` waits for settled values after a recent change and never sizes pages
+  from stale ones; its result has `notes` (informational) apart from `warnings`.
+- `sds_set_timebase` reports `coerced` when a request is beyond the limit the scale already sits at. `sds_dvm` waits 1.5 s after a change (`settled_after_s`). `sds_counter`
+  returns `below_range: true` (value null) when the counter reads 1.0.

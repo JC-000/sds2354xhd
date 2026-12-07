@@ -175,9 +175,9 @@ def test_slow_operations_wait_on_opc_before_the_error_queue():
     cmds = fake.commands()
     assert cmds.index(":AUToset") < cmds.index("*OPC?") < cmds.index(":SYST:ERR?")
     fake.log.clear()
-    s.set_acquisition(memory_depth="1M")
+    s.set_acquisition(memory_depth="2M")
     cmds = fake.commands()
-    assert cmds.index(":ACQ:MDEP 1M") < cmds.index("*OPC?") < cmds.index(":SYST:ERR?")
+    assert cmds.index(":ACQ:MDEP 2M") < cmds.index("*OPC?") < cmds.index(":SYST:ERR?")
     fake.log.clear()
     s.recall_factory_default(confirm=True)
     s.reset(confirm=True)
@@ -191,7 +191,6 @@ def test_slow_operations_wait_on_opc_before_the_error_queue():
 @pytest.mark.parametrize("op", [
     lambda s: s.autoset(confirm=True),
     lambda s: s.recall_factory_default(confirm=True),
-    lambda s: s.set_acquisition(memory_depth="200M"),
     lambda s: s.reset(confirm=True),
 ])
 @pytest.mark.parametrize("busy", [1, 2])  # reads that time out: the patient wait is one more
@@ -207,6 +206,24 @@ def test_a_busy_scope_is_not_called_hung_and_the_stream_stays_in_step(op, busy):
     assert s.query("*OPC?") == "1"
     assert s.identify().model == "SDS2354X HD"
     assert s.drain_errors() == []
+
+
+@pytest.mark.parametrize("busy", [1, 2])
+def test_a_memory_depth_change_on_a_busy_scope_is_not_a_hang(busy):
+    fake, s = mk()
+    orig = fake.respond
+
+    def respond(cmd):  # the scope gets busy with the depth change itself (the validation reads came first)
+        if cmd.startswith(":ACQ:MDEP "):
+            fake.busy_for(busy)
+        return orig(cmd)
+
+    fake.respond = respond
+    try:
+        s.set_acquisition(memory_depth="20M")
+    except ScopeError as e:
+        assert not isinstance(e, InstrumentUnresponsive)
+    assert not s.dead and s.identify().model == "SDS2354X HD"
 
 
 def test_a_setter_on_a_busy_scope_says_it_may_have_been_applied():
@@ -329,9 +346,10 @@ def test_a_busy_scope_does_not_latch_the_server(tools, name):
 
 
 def test_memory_depth_change_on_a_busy_scope_does_not_latch(tools):
-    tools.busy_for(2)
+    orig = tools.respond
+    tools.respond = lambda cmd: (tools.busy_for(2) if cmd.startswith(":ACQ:MDEP ") else None, orig(cmd))[1]
     try:
-        run_tool("sds_set_acquisition", {"memory_depth": "200M"})
+        run_tool("sds_set_acquisition", {"memory_depth": "20M"})
     except ToolError as e:
         assert "still answering" in str(e)
     assert srv._unresponsive is None

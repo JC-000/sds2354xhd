@@ -204,7 +204,7 @@ _ENTRIES += [
 class FakeScope(Transport):
     name = "fake"
 
-    def __init__(self, *, points: int = 20000, idn: str = FAKE_IDN, page_cap: int | None = None,
+    def __init__(self, *, points: int | None = None, idn: str = FAKE_IDN, page_cap: int | None = None,
                  maxp: int = 5000000, byte_order_command: bool = True, ese_supported: bool = True,
                  ese: int = 0):
         self.state: dict[str, object] = {}
@@ -213,7 +213,10 @@ class FakeScope(Transport):
             self.state[pattern] = default
             self.entries.append((pattern, kind, writable))
         self.state["WAVeform:MAXPoint"] = maxp
-        self.points = points
+        self._points_fixed = points  # None: the point count follows the depth and timebase (as the real unit does)
+        self.stale_reads = 0  # after a depth change, this many rate/point queries answer the OLD values (measured: ~1-1.5 s)
+        self._stale: tuple[float, int, int] | None = None
+        self.numacq = 9000
         self.idn = idn
         self.ese_supported = ese_supported  # *ESE is IEEE 488.2 but was never tried on the real unit
         self.ese = ese
@@ -245,6 +248,29 @@ class FakeScope(Transport):
         self.wave_output = False
         self.generic: dict[tuple, str] = {}  # values written to queries that only the defaults fixture knows
         self.levels: dict[str, float] = {}  # source,level style settings (PATTern/DELay LEVel)
+
+    @property
+    def points(self) -> int:
+        if self._points_fixed is not None:
+            return self._points_fixed
+        return int(self._model()[1])
+
+    @points.setter
+    def points(self, value: int) -> None:
+        self._points_fixed = value
+
+    def _on_channels(self) -> list[int]:
+        return [n for n in (1, 2, 3, 4) if self.state[f"CHANnel{n}:SWITch"]]
+
+    def _model(self) -> tuple[float, float]:
+        """(sample rate, points) the unit reports once settled: rate = min(max rate, depth / window), points = min(depth, rate x window)."""
+        m = re.fullmatch(r"(\d+(?:\.\d+)?)([KM]?)", str(self.state["ACQuire:MDEPth"]).upper())
+        depth = float(m.group(1)) * {"": 1, "K": 1e3, "M": 1e6}[m.group(2)]
+        window = 10 * float(self.state["TIMebase:SCALe"])
+        on = self._on_channels()
+        maxrate = 2e9 if len(on) == 1 or tuple(on) in ((1, 3), (2, 4), (1, 4), (2, 3)) else 1e9
+        rate = min(maxrate, depth / window)
+        return rate, min(depth, rate * window)
 
     @property
     def wedged(self) -> bool:
@@ -298,7 +324,7 @@ class FakeScope(Transport):
         default also switches the buzzer off."""
         keep = {k: v for k, v in self.state.items() if k.startswith("WAVeform:")}
         ese, log, replies = self.ese, self.log, self.replies
-        self.__init__(points=self.points, idn=self.idn, page_cap=self.page_cap,
+        self.__init__(points=self._points_fixed, idn=self.idn, page_cap=self.page_cap,
                       byte_order_command=self.byte_order_command, ese_supported=self.ese_supported)
         self.state.update(keep)
         self.ese, self.log, self.replies = ese, log, replies
@@ -405,7 +431,18 @@ class FakeScope(Transport):
             self._wedge("edge-trigger query while another trigger type is selected (assumed)")
             return None
         if header_matches("ACQuire:POINts", mnemonics) and is_query:
+            if self._stale and self._stale[2] > 0:
+                self._stale = (self._stale[0], self._stale[1], self._stale[2] - 1)
+                return (_f(float(self._stale[1])) + "\n").encode()
             return (_f(float(self.points)) + "\n").encode()
+        if header_matches("ACQuire:SRATe", mnemonics) and is_query and self._points_fixed is None:
+            if self._stale and self._stale[2] > 0:
+                return (_f(self._stale[0]) + "\n").encode()
+            return (_f(self._model()[0]) + "\n").encode()
+        if header_matches("ACQuire:NUMACq", mnemonics) and is_query:
+            if self.trigger_status not in ("Stop", "FStop"):
+                self.numacq += 1
+            return f"{self.numacq}\n".encode()
         if header_matches("PRINt", mnemonics) and is_query:
             return self.png + b"\n" if args.upper() == "PNG" else self._undefined(command, is_query)
         if header_matches("WAVeform:PREamble", mnemonics) and is_query:
@@ -661,6 +698,8 @@ class FakeScope(Transport):
                     value = "AVERage," + a.split(",")[1]
                 elif _re.fullmatch(r"(?i)ERES,(0\.5|1\.0|1\.5|2\.0|2\.5|3\.0|3\.5|4\.0)", a):
                     value = "ERES," + a.split(",")[1]
+                    if float(a.split(",")[1]) > 3.0:
+                        value = "ERES,3.0"  # measured at 2 GSa/s: 4.0 is coerced to 3.0 without an error
                 else:
                     self.push_error(-200, "Execution error")
                     return None
@@ -680,6 +719,14 @@ class FakeScope(Transport):
         except ValueError:
             self.push_error(-224, "Illegal parameter value")
             return None
+        if pattern == "ACQuire:MDEPth":
+            on = self._on_channels()
+            fast = ("20K", "200K", "2M", "20M") if len(on) == 1 or tuple(on) in ((1, 3), (2, 4), (1, 4), (2, 3)) else ("10K", "100K", "1M", "10M")
+            if str(value).upper() not in fast:
+                self.push_error(-224, "Illegal parameter value")  # measured
+                return None
+            if self.stale_reads:
+                self._stale = (self._model()[0], int(self._model()[1]), self.stale_reads)
         if pattern == "FUNCtion1:OPERation" and not self.state["FUNCtion1"]:
             return None  # measured: accepted but ignored while the function is off
         if pattern == "TRIGger:EDGE:SOURce":
@@ -690,6 +737,8 @@ class FakeScope(Transport):
         if pattern == "TIMebase:SCALe" and self.ignore_timebase_writes > 0:
             self.ignore_timebase_writes -= 1  # measured: silently ignored right after autoset
             return None
+        if pattern == "TIMebase:SCALe":
+            value = max(value, 1e-9)  # measured: 1 ns/div is the minimum; a smaller request is clipped
         self.state[pattern] = value
         if pattern == "TRIGger:MODE" and value == "SINGle":
             self.trigger_status = "Ready"

@@ -116,8 +116,8 @@ def test_set_timebase(scope):
 
 
 def test_set_acquisition(scope, fake):
-    a = scope.set_acquisition(type="average", memory_depth="1m", interpolation=False, sequence=True)
-    assert a.type == "AVERage,16" and a.memory_depth == "1M" and not a.interpolation and a.sequence
+    a = scope.set_acquisition(type="average", memory_depth="2m", interpolation=False, sequence=True)
+    assert a.type == "AVERage,16" and a.memory_depth == "2M" and not a.interpolation and a.sequence
     with pytest.raises(ValueError):
         scope.set_acquisition(memory_depth="lots")
     assert scope.set_acquisition(sequence_count=5).sequence is True and fake.state["ACQuire:SEQuence:COUNt"] == 5

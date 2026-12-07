@@ -71,6 +71,27 @@ ERES_BITS = (0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0)
 WIDTHS = ("BYTE", "WORD")
 STOPPED_STATES = ("STOP", "FSTOP")
 
+# Measured on hardware (function check part A): the memory depths the unit accepts depend on the channels that are on.
+DEPTHS_FAST = ("20k", "200k", "2M", "20M")  # one channel, or C1+C3, C2+C4, C1+C4, C2+C3: 2 GSa/s per channel
+DEPTHS_SLOW = ("10k", "100k", "1M", "10M")  # C1+C2, C3+C4, or three or four channels: 1 GSa/s per channel
+FAST_PAIRS = ((1, 3), (2, 4), (1, 4), (2, 3))
+ACQ_SETTLE_S = 3.0  # :ACQ:SRAT? / :ACQ:POIN? lag a depth change by 1-1.5 s even after *OPC? (38 of 48 cases)
+RECENT_CHANGE_S = 5.0  # a setting changed by this driver less than this long ago may not have reached the readings yet
+DVM_SETTLE_S = 1.5  # the DVM reading lags a mode change by about 1 s
+TIMEBASE_MIN = 1e-9  # 1 ns/div, the smallest the unit offers
+COUNTER_BELOW_RANGE = 1.0  # the counter answers 1.0 when the frequency is below its range (the screen shows < 2.0 Hz)
+
+
+def depth_points(text: str) -> float:
+    m = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*([kKmM]?)\s*", text)
+    if not m:
+        raise ValueError(f"not a memory depth: {text!r}")
+    return float(m.group(1)) * {"": 1.0, "k": 1e3, "m": 1e6}[m.group(2).lower()]
+
+
+def allowed_depths(on: list[int]) -> tuple[str, ...]:
+    return DEPTHS_FAST if len(on) == 1 or tuple(sorted(on)) in FAST_PAIRS else DEPTHS_SLOW
+
 _MEM_DEPTH = re.compile(r"^\d+(\.\d+)?[kKmM]?$")
 _UNRESPONSIVE = ("the scope's SCPI processor is not answering (no reply to {what}, and then none to "
                  "the sync check in {wait:g} s). Treat it as hung. " + "{guidance}")
@@ -156,9 +177,15 @@ class AcquisitionState:
     resolution: str
     interpolation: bool
     sequence: bool
+    settled: bool = True  # False: the rate and points could not be confirmed consistent with the depth and timebase
+    coerced: bool = False  # the scope changed a requested value (see notes)
+    notes: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict:
-        return asdict(self)
+        d = asdict(self)
+        if d["settled"] and not d["coerced"] and not d["notes"]:
+            del d["settled"], d["coerced"], d["notes"]
+        return d
 
 
 @dataclass
@@ -198,6 +225,10 @@ class Scope(ExtrasMixin):
     _last_token: int = field(default=0, init=False, repr=False)
     sync_mode: str = field(default_factory=lambda: os.environ.get("SDS2354XHD_SYNC", "auto").strip().lower())
     sync_info: dict = field(default_factory=dict, init=False)
+    _acq_changed_at: float | None = field(default=None, init=False, repr=False)  # last driver change that affects the acquisition
+    _run_at: float | None = field(default=None, init=False, repr=False)
+    _meas_pending: bool = field(default=False, init=False, repr=False)  # a change not yet followed by a confirmed fresh acquisition
+    _last_measure: dict = field(default_factory=dict, init=False, repr=False)
     # Live-test switch (status.py): lets the spec-driven setters that are not yet verified be sent. No tool
     # sets it; known-hang setters stay refused regardless.
     allow_unverified: bool = field(default=False, init=False)
@@ -627,6 +658,7 @@ class Scope(ExtrasMixin):
     # --------------------------------------------------- acquisition control
     def run(self) -> None:
         self.write(":TRIG:RUN")  # measured: status goes to Auto
+        self._run_at = time.monotonic()
 
     def stop(self) -> None:
         self.write(":TRIG:STOP")  # measured: status goes to Stop
@@ -678,6 +710,42 @@ class Scope(ExtrasMixin):
         if not confirm:
             raise NotConfirmed("autoset rewrites the vertical, horizontal and trigger setup: pass confirm=True")
         self.slow_write(":AUToset")  # measured: accepted, *OPC? waits 3.5 s, no error
+
+    # ------------------------------------------------ settling of readings after a change
+    def _mark_changed(self) -> None:
+        """Remember that a setting that affects the acquisition or the measurements was just changed."""
+        self._acq_changed_at = time.monotonic()
+        self._meas_pending = True
+
+    def _recently_changed(self, within: float = RECENT_CHANGE_S) -> bool:
+        return self._acq_changed_at is not None and time.monotonic() - self._acq_changed_at < within
+
+    def _on_channels(self) -> list[int]:
+        return [n for n in CHANNELS if self._channel_on(n)]
+
+    def _acq_consistent(self) -> tuple[bool, dict]:
+        """Are the rate and the point count the ones the depth and the timebase imply? (rate = min(max rate, depth / window),
+        points = min(depth, rate x window), window = 10 divisions). Measured: after a depth change the scope answers the old
+        rate and points for 1-1.5 s even after *OPC?."""
+        depth = self.query(":ACQ:MDEP?").strip()
+        pts_depth = depth_points(depth)
+        srat = self._f(":ACQ:SRAT?")
+        poin = parse_int(self.query(":ACQ:POIN?"))
+        window = GRID_DIVISIONS * self._f(":TIM:SCAL?")
+        on = self._on_channels()
+        maxrate = 2e9 if (len(on) == 1 or tuple(sorted(on)) in FAST_PAIRS) else 1e9
+        exp_rate = min(maxrate, pts_depth / window)
+        exp_pts = min(pts_depth, srat * window)
+        ok = abs(srat - exp_rate) <= 0.02 * exp_rate and abs(poin - exp_pts) <= max(2.0, 0.02 * exp_pts)
+        return ok, {"depth": depth, "sample_rate": srat, "points": poin, "expected_rate": exp_rate, "expected_points": exp_pts}
+
+    def _settle_acquisition(self, timeout: float = ACQ_SETTLE_S, poll: float = 0.25) -> bool:
+        """Poll until the sample rate and point count agree with the depth and timebase, or `timeout`. True if they do."""
+        for _ in range(int(timeout / poll) + 1):
+            if self._acq_consistent()[0]:
+                return True
+            self.sleep(poll)
+        return False
 
     # -------------------------------------------------------------- channels
     def channel(self, n: int) -> ChannelState:
@@ -765,6 +833,8 @@ class Scope(ExtrasMixin):
             cmds.append(f"{p}:SWIT {onoff(enabled)}")
         for c in cmds:
             self.write(c)
+        if cmds:
+            self._mark_changed()
         return self.channel(n)
 
     # -------------------------------------------------------------- timebase
@@ -811,6 +881,8 @@ class Scope(ExtrasMixin):
             cmds.append(f":TIM:WIND {onoff(zoom_enabled)}")
         for c in cmds:
             self.write(c)
+        if cmds:
+            self._mark_changed()
         notes: list[str] = []
         if checks:
             self.query("*OPC?")
@@ -833,6 +905,10 @@ class Scope(ExtrasMixin):
                         self.write(cmd)
                         self.query("*OPC?")
                 else:
+                    if query == ":TIM:SCAL?" and wanted < got and got <= TIMEBASE_MIN * 1.001:
+                        # measured: a request below 1 ns/div while the scale already sits there is clipped without a change
+                        notes.append(f"{query[:-1]}: asked {wanted:g}, the scope stays at {got:g} (its minimum, 1 ns/div): clipped at the limit")
+                        continue
                     raise ScopeError(f"{cmd!r} was accepted but the scope still reports {query[:-1]} = {got:g} "
                                      f"(unchanged) after three tries; it may be settling (autoset, a mode change): try again")
         st = self.timebase()
@@ -860,11 +936,12 @@ class Scope(ExtrasMixin):
         """Acquisition type, memory depth, interpolation, sequence mode. Measured on the
         instrument: `AVERage` and `ERES` are rejected (-200) without their argument and read back
         as `AVERage,16` / `ERES,1.0`, so the driver always sends one: `average_count` (default 16,
-        one of 4 16 32 ... 8192) and `eres_bits` (default 1.0, 0.5 to 4.0). Memory depth (text like
+        one of 4 16 32 ... 8192) and `eres_bits` (default 1.0; 0.5 to 3.0 observed, 3.5 and 4.0 were coerced to 3.0 at 2 GSa/s: the result says `coerced`). Memory depth (checked against the channels that are on; text like
         `2M` or `20M`; `2M`, `20M` accepted, `20M` and `10M` seen) is waited on with `*OPC?` (about
         0.9 s); `:ACQ:SEQ` and `:ACQ:SEQ:COUN` are accepted."""
         cmds: list[str] = []
         slow: set[str] = set()
+        want_type: str | None = None
         if type is not None:
             ty = choose(type, ACQ_TYPES, "acquisition type")
             if ty == "AVERage":
@@ -880,12 +957,18 @@ class Scope(ExtrasMixin):
             elif average_count is not None or eres_bits is not None:
                 raise ValueError("average_count and eres_bits only apply to the AVERage and ERES types")
             cmds.append(f":ACQ:TYPE {ty}")
+            want_type = ty
         elif average_count is not None or eres_bits is not None:
             raise ValueError("average_count and eres_bits need type='AVERage' or 'ERES'")
         if memory_depth is not None:
             md = str(memory_depth).strip()
             if not _MEM_DEPTH.match(md):
                 raise ValueError(f"memory depth looks like '1M' or '20M', not {memory_depth!r}")
+            allowed = allowed_depths(self._on_channels())
+            if md.upper() not in {a.upper() for a in allowed}:
+                raise ScopeError(f"memory depth {md} is not available with the channels that are on: the unit accepts "
+                                 f"{', '.join(allowed)} for this combination (one channel or C1+C3, C2+C4, C1+C4, C2+C3: "
+                                 f"{', '.join(DEPTHS_FAST)}; C1+C2, C3+C4 or three or four channels: {', '.join(DEPTHS_SLOW)})")
             cmds.append(f":ACQ:MDEP {md.upper()}")
             slow.add(cmds[-1])  # a memory-depth change can keep the scope busy for a while
         if interpolation is not None:
@@ -898,7 +981,20 @@ class Scope(ExtrasMixin):
             cmds.append(f":ACQ:SEQ {onoff(sequence)}")
         for c in cmds:
             self.slow_write(c) if c in slow else self.write(c)
-        return self.acquisition()
+        if cmds:
+            self._mark_changed()
+        depth_changed = any(c.startswith(":ACQ:MDEP") for c in cmds)
+        settled = self._settle_acquisition() if depth_changed else True
+        state = self.acquisition()
+        if not settled:
+            state.settled = False
+            state.notes.append("the sample rate and point count do not (yet) agree with the memory depth and timebase: they were "
+                               "still being updated after 3 s; read them again before sizing a waveform fetch")
+        if want_type is not None and state.type.strip().upper() != want_type.upper():
+            state.coerced = True
+            state.notes.append(f"asked for {want_type}, the scope uses {state.type}: coerced (ERES above 3.0 bits is coerced to 3.0 "
+                               "at 2 GSa/s; the limit may depend on the sample rate)")
+        return state
 
     # --------------------------------------------------------------- trigger
     def trigger(self) -> TriggerState:
@@ -996,6 +1092,8 @@ class Scope(ExtrasMixin):
         original = self.query(":MEAS:SIMP:SOUR?").strip()
         values: dict[str, float | None] = {}
         raw: dict[str, str] = {}
+        invalid: dict[str, str] = {}
+        settled, mnotes = True, []
         switched: list[str] = []
         try:
             if original.upper() != src:
@@ -1003,10 +1101,19 @@ class Scope(ExtrasMixin):
             for name in names:
                 self.write(f":MEAS:SIMP:ITEM {name},ON")
                 switched.append(name)
+            settled, mnotes = self._await_fresh_measurement()
             for name in names:
                 text = self.query(f":MEAS:SIMP:VAL? {name}")
                 raw[name] = text
                 values[name] = parse_float_or_none(text)
+                if values[name] is None and re.search(r"[A-Za-z]{3,}", text):
+                    invalid[name] = text.strip()  # measured: "The number of measurements is zero" and similar
+                prev = self._last_measure.get((src, name))
+                if self._recently_changed(10.0) and prev is not None and prev == text and name not in invalid:
+                    settled = False
+                    mnotes.append(f"{name}: identical to the previous call right after a setting change: the scope may be "
+                                  "showing a stale value")
+                self._last_measure[(src, name)] = text
         except BaseException as e:
             problems = self._restore_measure(original, src, turned_on, [] if leave_on else switched)
             if problems:
@@ -1014,8 +1121,28 @@ class Scope(ExtrasMixin):
             raise
         problems = self._restore_measure(original, src, turned_on, [] if leave_on else switched)
         left_on = [n for n in switched if leave_on or any(f"item {n} " in x for x in problems)]
-        return {"source": src, "values": values, "raw": raw, "items_left_on": left_on,
-                "restore_problems": problems, "partial_restore": bool(problems)}
+        if invalid:
+            mnotes.append("some items returned error text instead of a measurement: they are in `invalid` and their value is null "
+                          "(measured: the scope answers this for a while after a range change)")
+        return {"source": src, "values": values, "raw": raw, "invalid": invalid, "settled": settled and not invalid,
+                "notes": mnotes, "items_left_on": left_on, "restore_problems": problems, "partial_restore": bool(problems)}
+
+    def _await_fresh_measurement(self) -> tuple[bool, list[str]]:
+        """After a setting change by this driver, measurements keep showing the previous range's values for seconds (measured:
+        12 of 12 first calls). Wait, bounded, until two NEW acquisitions have completed; if the acquisition is stopped or never
+        advances, say the values may belong to the record before the change."""
+        if not self._meas_pending or not self._recently_changed():
+            return True, []
+        status = self.trigger_status().strip().lower()
+        if status in ("stop", "fstop"):
+            return False, ["the acquisition is stopped: the measurements may describe the record from before the last setting change"]
+        first = parse_int(self.query(":ACQ:NUMACq?"))
+        for _ in range(16):
+            if parse_int(self.query(":ACQ:NUMACq?")) >= first + 2:
+                self._meas_pending = False
+                return True, []
+            self.sleep(0.2)
+        return False, ["fewer than two new acquisitions completed within 3 s of the last setting change: the values may be stale"]
 
     def _restore_measure(self, original: str, src: str, turned_on: bool, items_off: list[str]) -> list[str]:
         """Put the measurement items, source and enable back, every step tried
@@ -1071,7 +1198,12 @@ class Scope(ExtrasMixin):
             cmds.append(f":DVM {onoff(enabled)}")
         for c in cmds:
             self.write(c)
-        return self.dvm()
+        if cmds:
+            self.sleep(DVM_SETTLE_S)  # measured: the reading lags a mode change by about 1 s
+        out = self.dvm()
+        if cmds:
+            out["settled_after_s"] = DVM_SETTLE_S
+        return out
 
     def counter(self) -> dict:
         """The value is only asked for while the counter is on.
@@ -1082,6 +1214,10 @@ class Scope(ExtrasMixin):
         if enabled:
             if self._source_on(out["source"]):
                 out["value"] = parse_float_or_none(self.query(":COUN:CURR?"))
+                if out["mode"].strip().upper().startswith("FREQ") and out["value"] == COUNTER_BELOW_RANGE:
+                    # measured: 1.0 is what the counter answers when the frequency is below its range (the screen shows < 2.0 Hz)
+                    out["raw_value"], out["value"], out["below_range"] = out["value"], None, True
+                    out["note"] = "the counter reads 1.0 when the frequency is below its range (the screen shows < 2.0 Hz): not a 1 Hz measurement"
             else:
                 out["note"] = f"the counter source {out['source']} is off: no reading was asked for"
         return out
@@ -1149,6 +1285,7 @@ class Scope(ExtrasMixin):
             self.stop()
         saved: dict[str, str] = {}
         warnings: list[str] = []
+        notes: list[str] = []
         if restore:
             # `:WAV:BYT?` answers (measured on hardware), so byte order is restored too
             saved = {k: self.query(f":WAV:{k}?").strip() for k in ("SOUR", "WIDT", "STAR", "POIN", "INT", "BYT")}
@@ -1156,9 +1293,13 @@ class Scope(ExtrasMixin):
             if prev and not self._channel_on(int(prev.group(1))):
                 # selecting a channel that is off as the source can switch it on (measured on hardware)
                 del saved["SOUR"]
-                warnings.append(f"the previous waveform source {prev.group(0)} is off, so it was not "
-                                f"selected again: the source is left at {src}")
+                notes.append(f"the waveform source is left at {src}: the previous source {prev.group(0)} is off and selecting an "
+                             "off channel would switch it on")
         try:
+            if self._recently_changed() and not self._settle_acquisition():
+                raise ScopeError("the sample rate and point count do not agree with the memory depth and timebase yet (a setting "
+                                 "was changed moments ago and the scope still reports the old values): not sizing the transfer "
+                                 "from them; wait a few seconds and fetch again")
             total = parse_int(self.query(":ACQ:POIN?"))
             maxp = parse_int(self.query(":WAV:MAXP?"))
             srate = self._f(":ACQ:SRAT?")
@@ -1184,8 +1325,13 @@ class Scope(ExtrasMixin):
             self.write(f":WAV:POIN {chunk}")
             try:
                 pre = decode_preamble(parse_block(self._query_bytes(":WAV:PRE?", PREAMBLE_TIMEOUT_S)).payload)
-            except BlockError:
+            except BlockError as e_pre:
                 status = self.trigger_status()
+                if "not finite" in str(e_pre) and status.strip().lower() in ("stop", "fstop") and self._run_at is not None \
+                        and time.monotonic() - self._run_at < 30:
+                    raise ScopeError("the record is not there: run() restarted the acquisition, which clears the record, and it "
+                                     "was stopped again before a new one was acquired. Run, wait for a trigger (AUTO gives "
+                                     "one within moments), then stop and fetch") from None
                 if status.strip().upper() in ("READY", "ARM"):
                     # measured: while armed and waiting for a trigger there is no complete record and
                     # the descriptor holds a non-finite horizontal interval
@@ -1234,7 +1380,7 @@ class Scope(ExtrasMixin):
             tscale = self._f(":TIM:SCAL?")
             t0 = delay - tscale * GRID_DIVISIONS / 2 + start * dt
             return Waveform(source=src, width=width, codes=codes, gain=gain, offset=offset, t0=t0,
-                            dt=dt, start=start, preamble=pre, alignment=used, warnings=warnings,
+                            dt=dt, start=start, preamble=pre, alignment=used, warnings=warnings, notes=notes,
                             sample_rate_hz=srate / interval)
         except InstrumentUnresponsive as e:
             raise InstrumentUnresponsive(f"{e}. The scope's :WAV: pointers may have been left changed.") from None

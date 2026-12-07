@@ -96,6 +96,7 @@ class Waveform:
     preamble: Preamble
     alignment: str = "n/a"
     warnings: list[str] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)  # informational, not problems
     sample_rate_hz: float | None = None  # from :ACQ:SRAT? when known; else 1 / dt
 
     @property
@@ -160,4 +161,5 @@ class Waveform:
             "stats": s.to_dict(),
             "preamble": self.preamble.to_dict(),
             "warnings": list(self.warnings),
+            "notes": list(self.notes),
         }

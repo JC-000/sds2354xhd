@@ -470,3 +470,27 @@ The feature-on stage verified the search mode and the settings of the SLOPe, PUL
 `search.interval.slope`), which were skipped by the runner as changed since the plan and never sent**, and except the pulse and runt polarity (ignored). Values read
 while search is off may not be the ones in force: a search slope read RISing with search off and FALLing with search on, so the tools do not read the mode
 settings while search is off. Several verifications are same-value-only; the status table lists them as `verified_same_value`.
+
+## Measured on hardware, function check part A (inputs open)
+
+About 6 400 driver operations, no hang. Facts that changed the driver (details and tables: docs/function-check/part-a-no-signal.md):
+
+- **Simple measurements lag a setting change.** After a vertical-scale change the first `measure()` call returned the previous range's values in 12 of 12 cases;
+  `:MEAS:SIMP:VAL?` also answers error text instead of a number (`The number of measurements is zero`), and in the lag experiment the same values
+  (`5.208E-02`, `6.1078E-03`) came back unchanged for 8 s while the acquisition was running. The driver therefore (chosen mechanism): marks every
+  setting change it makes; the next measurement waits, bounded to about 3 s, until two NEW acquisitions have completed (`:ACQ:NUMACq?` advances),
+  reports error text as `invalid` (value null), flags a value identical to the previous call right after a change, and returns `settled: false` with a
+  note when it cannot confirm freshness (acquisition stopped, counter not advancing).
+- **`:ACQ:SRAT?` and `:ACQ:POIN?` are stale for about 1-1.5 s after a memory-depth change even after `*OPC?`** (38 of 48 accepted changes). Settled values satisfy
+  rate = min(max rate, depth / window) and points = min(depth, rate x window) (window = 10 divisions, max rate 2 GSa/s, or 1 GSa/s with the slow channel
+  combinations). `set_acquisition` polls (3 s bound) until they do and returns `settled: false` otherwise; `fetch_waveform` refuses to size pages from values read
+  within 5 s of a change until they are consistent.
+- **ERES:** 0.5, 1.0, 2.0 and 3.0 bits were accepted as asked; 4.0 was coerced to 3.0 with no error (2 GSa/s; the limit may depend on the sample rate). The driver reports `coerced`.
+- **Timebase:** 2e-10 s/div from 1e-6 was clipped to 1 ns/div (the minimum); a request below 1 ns/div while the scale already sits there is accepted without error and
+  nothing changes: reported as coerced (clipped at the limit) instead of a failure.
+- **`fetch_waveform` right after `run()` then `stop()`:** the restart clears the record and the descriptor's interval is not a finite number; the driver now says so.
+- **DVM:** the reading lags a mode change by about 1 s; `set_dvm` waits 1.5 s and says so (`settled_after_s`).
+- **Counter:** `:COUN:CURR?` answers 1.0 when the frequency is below the counter's range (the screen shows `< 2.0 Hz`): returned as `below_range: true`, value null.
+- **Memory depth by channel combination:** one channel, or C1+C3, C2+C4, C1+C4, C2+C3: 20k, 200k, 2M, 20M (2 GSa/s per channel); C1+C2, C3+C4, or three or four channels:
+  10k, 100k, 1M, 10M (1 GSa/s). Other values answer `-224`; the driver checks before sending and names the allowed set.
+- `*ESR?` read 48 at the end of the check with an empty error queue (the `-224` rejections explain the execution-error bit; the command-error bit has no queued error).

@@ -266,5 +266,5 @@ def test_previous_source_that_is_off_is_not_selected_again(fake):
     s = Scope(fake, sleep=lambda x: None)
     fake.state["WAVeform:SOURce"] = "C2"  # left over from earlier; C2 is off
     wf = s.fetch_waveform("C1", points=10)
-    assert fake.state["WAVeform:SOURce"] == "C1" and any("is off" in w for w in wf.warnings)
+    assert fake.state["WAVeform:SOURce"] == "C1" and any("is off" in w for w in wf.notes) and not wf.warnings
     assert fake.state["CHANnel2:SWITch"] is False and fake.off_channel_reads == 0
