@@ -40,7 +40,7 @@ from .safety import check_raw
 from .scpi import (ScpiError, canon_reply, choose, fmt_num, onoff, parse_bool, parse_error,
                    parse_float, parse_float_or_none, parse_int, quote, unquote)
 
-from .surface import SurfaceMixin
+from .surface import AreasMixin
 from .transport import Transport, open_transport
 from .wavedesc import decode_preamble
 from .waveform import Waveform, decode_samples
@@ -192,7 +192,7 @@ class TriggerState:
 
 
 @dataclass
-class Scope(SurfaceMixin):
+class Scope(AreasMixin):
     """One scope behind one transport. Not thread-safe: one command in flight."""
 
     transport: Transport

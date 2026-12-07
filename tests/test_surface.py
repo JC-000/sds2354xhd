@@ -128,3 +128,46 @@ def test_status_table_and_doc_agree():
     assert doc == __import__('siglent_sds2354xhd.status', fromlist=['doc']).doc()
     assert setter_status("trigger.pulse", "level") == "verified"
     assert ("trigger.pattern", "input") in KNOWN_HANG and "input" not in VERIFIED.get("trigger.pattern", ())
+
+
+def test_math_operator_fields_are_read_only_while_on_and_matching():
+    fake, s = mk()
+    r = s.math_config(1)
+    assert r["enabled"] is False and not any(k.startswith(("fft_", "filter_")) for k in r["settings"])
+    assert any("FILTer" in c for c in fake.commands()) is False
+    assert not any(":FFT" in c.upper() or "FILT" in c.upper() for c in fake.commands())
+    fake.state["FUNCtion1"] = True
+    fake.state["FUNCtion1:OPERation"] = "FFT"
+    r = s.math_config(1)
+    assert "fft_window" in r["settings"] and not any(k.startswith("filter_") for k in r["settings"])
+    assert not any("FILT" in c.upper() for c in fake.commands())
+
+
+def test_math_setter_for_the_wrong_operation_is_refused_unsent():
+    fake, s = mk()
+    s.allow_unverified = True
+    with pytest.raises(ScopeError, match="belongs to the FFT"):
+        s.math_config(1, settings={"fft_window": "HANNing"})
+    assert fake.writes() == []
+
+
+@pytest.mark.parametrize("area", ["display", "mask_test", "history", "digital", "system", "search", "measure_setup"])
+def test_area_reads_never_wedge(area):
+    fake, s = mk()
+    out = s.area_config(area)
+    assert out["area"] == area and not fake.wedged and fake.errors == []
+
+
+@pytest.mark.parametrize("area", ["mask_test", "history", "digital", "search"])
+def test_switching_a_feature_on_is_refused_while_unverified(area):
+    fake, s = mk()
+    with pytest.raises(NotAllowed, match="unverified"):
+        s.area_config(area, enabled=True)
+    assert fake.writes() == []
+
+
+def test_history_settings_are_not_read_while_history_is_off():
+    fake, s = mk()
+    out = s.area_config("history")
+    assert out["enabled"] is False and out["settings"] == {}
+    assert not any("HIST" in c.upper() and "INTERVAL" in c.upper() for c in fake.commands())

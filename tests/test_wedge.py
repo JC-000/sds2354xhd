@@ -225,6 +225,12 @@ TOOL_CALLS = [
     ("sds_trigger_config", {"type": "DELay", "settings": {"source": "XX"}}),
     ("sds_decode_state", {}), ("sds_decode", {"bus": 1, "enabled": True}), ("sds_decode", {"bus": 2, "protocol": "SPI"}),
     ("sds_decode_result", {"bus": 1}), ("sds_decode_result", {"bus": 2, "max_chars": 200}),
+    ("sds_display", {}), ("sds_display", {"settings": {"intensity": 40}}), ("sds_mask_test", {}), ("sds_history", {}),
+    ("sds_history", {"enabled": True}), ("sds_digital", {}), ("sds_system", {}), ("sds_search", {}),
+    ("sds_search", {"enabled": True}), ("sds_measure_setup", {}), ("sds_measure_setup", {"settings": {"mode": "ADVanced"}}),
+    ("sds_math", {"function": 1}), ("sds_math", {"function": 3, "settings": {"fft_window": "HANNing"}}),
+    ("sds_math", {"function": 2, "settings": {"operation": "FFT"}, "enabled": True}),
+    ("sds_math", {"function": 4, "settings": {"filter_type": "LPASs"}}),
     ("sds_raw_query", {"command": ":ACQ:SRAT?"}), ("sds_raw_write", {"command": ":TIM:DEL 0"}),
 ]
 
@@ -250,7 +256,12 @@ def run_tool(name, args):
 # a decoder that is off. Anything else has to succeed.
 REFUSED = [("sds_trigger_config", {"type": "DELay", "settings": {"source": "XX"}}),
            ("sds_decode", {"bus": 1, "enabled": True}), ("sds_decode", {"bus": 2, "protocol": "SPI"}),
-           ("sds_decode_result", {"bus": 1}), ("sds_decode_result", {"bus": 2, "max_chars": 200})]
+           ("sds_decode_result", {"bus": 1}), ("sds_decode_result", {"bus": 2, "max_chars": 200}),
+           ("sds_display", {"settings": {"intensity": 40}}), ("sds_history", {"enabled": True}),
+           ("sds_search", {"enabled": True}), ("sds_measure_setup", {"settings": {"mode": "ADVanced"}}),
+           ("sds_math", {"function": 3, "settings": {"fft_window": "HANNing"}}),
+           ("sds_math", {"function": 2, "settings": {"operation": "FFT"}, "enabled": True}),
+           ("sds_math", {"function": 4, "settings": {"filter_type": "LPASs"}})]
 
 
 @pytest.mark.parametrize("name,args", TOOL_CALLS)

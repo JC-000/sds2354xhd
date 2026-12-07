@@ -49,6 +49,8 @@ EXPECTED = {
     "sds_screenshot": "action", "sds_waveform": "action", "sds_raw_query": "action",
     "sds_raw_write": "destructive", "sds_reset": "destructive", "sds_recall_default": "destructive",
     "sds_trigger_config": "safe", "sds_decode_state": "ro", "sds_decode": "safe", "sds_decode_result": "ro",
+    "sds_display": "safe", "sds_mask_test": "safe", "sds_history": "safe", "sds_digital": "safe", "sds_system": "safe",
+    "sds_search": "safe", "sds_measure_setup": "safe", "sds_math": "safe",
 }
 
 

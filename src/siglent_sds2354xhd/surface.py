@@ -132,3 +132,104 @@ class SurfaceMixin(GroupMixin):
         text = self.query(f":DEC:BUS{n}:RES?", timeout=10.0)
         return {"bus": n, "protocol": proto, "result": text[:max_chars], "truncated": len(text) > max_chars,
                 "length": len(text)}
+
+
+# ---------------------------------------------------------------------------------------------
+# Other settings areas: display, search, mask test, history, digital, system, measurement setup, math.
+# All reads are state/setting queries the matrix shows answered; the ones that belong to a feature
+# are only made while its on/off (or mode) selector, read just before, says it is in force.
+# ---------------------------------------------------------------------------------------------
+MATH_OPERATIONS_WITH_FIELDS = {  # field-key prefix -> operations it belongs to
+    "fft_": ("FFT",), "filter_": ("FILTer",), "integrate_": ("INTegrate",), "diff_": ("DIFF",),
+    "eres_": ("ERES",), "average_": ("AVERage",), "maxhold_": ("MAXHold",), "minhold_": ("MINHold",),
+    "interpolate_": ("INTErpolate",),
+}
+# area -> (group, on/off query header or None, mode-specific fields need the area on)
+AREAS: dict[str, tuple[str, str | None, bool]] = {
+    "display": ("display", None, False),
+    "mask_test": ("mtest", ":MTES", False),
+    "history": ("history", ":HIST", True),
+    "digital": ("digital", ":DIG", True),
+    "system": ("system", None, False),
+    "search": ("search", ":SEAR", False),
+    "measure_setup": ("measure", None, False),
+}
+
+
+class AreasMixin(SurfaceMixin):
+    def area_config(self, area: str, settings: dict[str, Any] | None = None, enabled: bool | None = None) -> dict:
+        """Read (and optionally change) one settings area. `enabled` switches the area's feature on or off
+        (where it has an on/off). Mode- or feature-specific fields are read only while the feature is on."""
+        if area not in AREAS:
+            raise ValueError(f"unknown area {area!r}; one of {', '.join(AREAS)}")
+        gname, on_cmd, needs_on = AREAS[area]
+        plan = self._plan(gname, settings)
+        if enabled is not None:
+            if on_cmd is None:
+                raise ValueError(f"{area} has no on/off switch")
+            self._require_verified(f"{area} on/off")
+            self.write(f"{on_cmd} {onoff(bool(coerce_bool(enabled)))}")
+        self._gwrite(plan)
+        on = self._b(f"{on_cmd}?") if on_cmd else None
+        out: dict[str, Any] = {"area": area}
+        if on is not None:
+            out["enabled"] = on
+        if needs_on and not on:
+            out["settings"] = {}
+            out["note"] = f"{area} is off: its settings are not read while it is off"
+            return out
+        skip: set[str] = set()
+        if area == "measure_setup":
+            mode = self.query(":MEAS:MODE?").strip()
+            out["mode"] = mode
+            if self._b(":MEAS:GATE?") is False:
+                skip |= {"gate_ga", "gate_gb"}
+            out["settings"] = self._gread(gname, skip=skip)
+            if mode.upper().startswith("ADV"):
+                out["advanced"] = self._gread("measure.adv")
+            return out
+        out["settings"] = self._gread(gname, skip=skip)
+        if area == "search" and on:
+            mode = canon_reply(out["settings"].get("mode", ""), ("EDGE", "SLOPe", "PULSe", "INTerval", "RUNT"))
+            if mode in ("EDGE", "SLOPe", "PULSe", "INTerval", "RUNT"):
+                out["mode_settings"] = self._gread(f"search.{mode.lower()}")
+        return out
+
+    # ----------------------------------------------------------------- math
+    def math_config(self, function: int, settings: dict[str, Any] | None = None,
+                    enabled: bool | None = None) -> dict:
+        """Math function F1-F4: operation, sources, scale/position and the settings of the operation in
+        force (FFT, filter, integrate, ...). Operator-specific fields are read and written only while the
+        function is on and its operation matches (the filter frequency queries gave -200 otherwise)."""
+        if function not in (1, 2, 3, 4) or isinstance(function, bool):
+            raise ValueError("function must be 1-4")
+        n = function
+        settings = dict(settings or {})
+        g = group("function")
+        want_op = settings.get("operation")
+        cur_op = self.query(f":FUNC{n}:OPER?").strip()
+        op = cur_op if want_op is None else choose(want_op, g.field("operation").options, "operation")
+        for key in settings:
+            for prefix, ops in MATH_OPERATIONS_WITH_FIELDS.items():
+                if key.startswith(prefix) and not any(op.upper() == o.upper() or o.upper().startswith(op.upper())
+                                                      for o in ops):
+                    raise ScopeError(f"{key} belongs to the {ops[0]} operation; function {n} has {op}: set "
+                                     "operation first")
+        plan = self._plan("function", settings, n)
+        if enabled is not None:
+            self._require_verified(f"function {n} on/off")
+            self.write(f":FUNC{n} {onoff(bool(coerce_bool(enabled)))}")
+        self._gwrite(plan)
+        on = self._b(f":FUNC{n}?")
+        op_now = self.query(f":FUNC{n}:OPER?").strip()
+        skip = set()
+        for f in g.fields:
+            for prefix, ops in MATH_OPERATIONS_WITH_FIELDS.items():
+                if f.key.startswith(prefix) and (not on or not any(
+                        op_now.upper() == o.upper() or o.upper().startswith(op_now.upper()) for o in ops)):
+                    skip.add(f.key)
+        out = {"function": n, "enabled": on, "operation": op_now,
+               "settings": self._gread("function", n, skip=skip)}
+        if skip:
+            out["not_read"] = sorted(skip)
+        return out

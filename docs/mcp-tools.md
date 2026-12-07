@@ -29,6 +29,14 @@ setup or can do anything.
 | `sds_decode_state` | RO | Serial decode state per bus (settings only while a bus is on) |
 | `sds_decode` | change | Configure a decode bus (on/off, protocol, format, settings, list view); unverified setters are refused |
 | `sds_decode_result` | RO | Decoded frames of a bus; refused unless decode, the bus and its source channels are on |
+| `sds_math` | change | Math function F1-F4; operator-specific fields only while the function is on and has that operation |
+| `sds_measure_setup` | change | Measurement mode, thresholds, gate, strategy, statistics setup |
+| `sds_search` | change | Search on/off, mode and mode settings (read only while on) |
+| `sds_mask_test` | change | Mask test configuration |
+| `sds_history` | change | History on/off, play, interval (read only while on) |
+| `sds_display` | change | Persistence, grid, intensity, transparency, colour grade, menu |
+| `sds_system` | change | Buzzer and screen saver only |
+| `sds_digital` | change | Digital channel configuration (no logic probe on this unit) |
 | `sds_measure` | change | Simple-mode measurements of a channel that is on; needs measurement on or `enable=true`; items are switched off again unless `leave_on` |
 | `sds_dvm` | change | Read or change the digital voltmeter (the reading needs the source channel on; a note says so otherwise) |
 | `sds_counter` | change | Read or change the frequency counter (same rule) |

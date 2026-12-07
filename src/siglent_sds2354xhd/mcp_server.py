@@ -413,6 +413,56 @@ async def sds_decode_result(bus: Literal[1, 2], max_chars: int = Field(default=4
     return await _run(lambda s: s.decode_result(bus, max_chars=max_chars))
 
 
+# ------------------------------------------------- settings areas (spec-driven)
+def _area_tool(name: str, area: str, groups: list[str], summary: str, has_enable: bool) -> None:
+    async def tool(
+        settings: dict[str, Any] | None = Field(default=None, description="Setting keys and values (see the description)"),
+        enabled: bool | None = Field(default=None, description="Switch the feature on or off") if has_enable else None,
+    ) -> dict[str, Any]:
+        return await _run(lambda s: s.area_config(area, settings=settings, enabled=enabled))
+
+    tool.__name__ = name
+    tool.__doc__ = _doc(summary, groups)
+    mcp.tool(name=name, annotations=SAFE_CHANGE)(tool)
+
+
+_area_tool("sds_display", "display", ["display"],
+           "Display settings: persistence, grid style, intensity, transparency, colour grade, menu style and hide time, "
+           "type (vectors/dots), axis, backlight, graticule. Returns the settings read back.", False)
+_area_tool("sds_mask_test", "mask_test", ["mtest"],
+           "Mask test configuration: on/off, source, mask type (pass/fail rule), run state, stop-on-fail and "
+           "buzzer options. Returns the settings read back.", True)
+_area_tool("sds_history", "history", ["history"],
+           "History (waveform recording) on/off, play direction and interval. Settings are read only while history is on.", True)
+_area_tool("sds_digital", "digital", ["digital"],
+           "Digital (MSO) channels: on/off and settings, read only while on. This unit has no logic probe, so only "
+           "configuration is meaningful.", True)
+_area_tool("sds_system", "system", ["system"],
+           "System settings: buzzer and screen saver. (Language, network, remote lock and clock source are never "
+           "exposed.)", False)
+_area_tool("sds_search", "search", ["search", "search.edge", "search.slope", "search.pulse", "search.interval", "search.runt"],
+           "Search configuration: on/off, search mode and the mode's own settings (read only while search is on).", True)
+_area_tool("sds_measure_setup", "measure_setup", ["measure", "measure.adv"],
+           "Measurement setup: mode (simple/advanced), thresholds, gate, top/base strategy, statistics, display style. "
+           "Values are read with sds_measure.", False)
+
+
+async def sds_math(
+    function: Literal[1, 2, 3, 4],
+    settings: dict[str, Any] | None = Field(default=None, description="Setting keys and values (see the description)"),
+    enabled: bool | None = Field(default=None, description="Switch the math trace on or off"),
+) -> dict[str, Any]:
+    """Math function F1-F4 (operators, FFT, filter, integrate, differentiate, ...): read or change. Settings that
+    belong to an operator (fft_*, filter_*, integrate_*, ...) are read and written only while the function is
+    on and has that operation; set `operation` first. The filter frequency queries are never sent otherwise
+    (they answered -200)."""
+    return await _run(lambda s: s.math_config(function, settings=settings, enabled=enabled))
+
+
+sds_math.__doc__ = _doc(sds_math.__doc__ or "", ["function"])
+mcp.tool(annotations=SAFE_CHANGE)(sds_math)
+
+
 # ------------------------------------------------------------------ captures
 @mcp.tool(annotations=FILE_WRITE)
 async def sds_screenshot(
