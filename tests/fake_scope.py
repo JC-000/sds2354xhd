@@ -159,7 +159,8 @@ class FakeScope(Transport):
     name = "fake"
 
     def __init__(self, *, points: int = 20000, idn: str = FAKE_IDN, page_cap: int | None = None,
-                 maxp: int = 5000000, byte_order_command: bool = True):
+                 maxp: int = 5000000, byte_order_command: bool = True, ese_supported: bool = True,
+                 ese: int = 0):
         self.state: dict[str, object] = {}
         self.entries: list[tuple[str, object, bool]] = []
         for pattern, default, kind, writable in _ENTRIES:
@@ -168,6 +169,8 @@ class FakeScope(Transport):
         self.state["WAVeform:MAXPoint"] = maxp
         self.points = points
         self.idn = idn
+        self.ese_supported = ese_supported  # *ESE is IEEE 488.2 but was never tried on the real unit
+        self.ese = ese
         self.page_cap = page_cap  # quirk: never return more than this per DATA?
         self.byte_order_command = byte_order_command  # :WAV:BYT is EN11G only
         self.errors: list[str] = []
@@ -267,6 +270,20 @@ class FakeScope(Transport):
             return b"0,0,0,0,0,0,0,0,0,0,0\n"
         if head == "*OPC":
             return b"1\n"
+        if head == "*ESE":
+            if not self.ese_supported:
+                return self._undefined(command, is_query)
+            if is_query:
+                return f"{self.ese}\n".encode()
+            try:
+                value = int(parse_float(args))
+                if not 0 <= value <= 255:
+                    raise ValueError
+            except ValueError:
+                self.push_error(-224, "Illegal parameter value")
+                return None
+            self.ese = value
+            return None
         if head == "*STB":
             return b"0\n"
         if head == "*ESR":
@@ -279,7 +296,7 @@ class FakeScope(Transport):
         if head == "*RST":
             log = self.log
             self.__init__(points=self.points, idn=self.idn, page_cap=self.page_cap,
-                          byte_order_command=self.byte_order_command)
+                          byte_order_command=self.byte_order_command, ese_supported=self.ese_supported)
             self.log = log
             return None
         if header_matches("SYSTem:ERRor", mnemonics) and is_query:

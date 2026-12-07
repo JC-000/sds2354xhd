@@ -14,7 +14,8 @@ forced power-off recovered it (settings were intact afterwards). USB-level
 recovery (abort, device clear, reopen) reported success and did not help. So:
 
 - **Never ask for a computed value of a feature that is off.** The driver
-  checks first: `measure` needs the channel on, `:MEAS?` on (or `enable=True`)
+  checks first (the DVM and counter readings also need their *source channel*
+  on): `measure` needs the channel on, `:MEAS?` on (or `enable=True`)
   and switches each item on before reading it; `fetch_waveform` needs the
   channel on *before it sends `:WAV:SOUR`* (selecting an off channel and reading
   it switched it on, measured); the DVM and counter readings are only requested
@@ -27,6 +28,11 @@ recovery (abort, device clear, reopen) reported success and did not help. So:
   read, with generous timeouts. After any missed reply the driver sends one
   `*IDN?` sentinel and waits 2 s and then 20 s for it; only silence for all of
   that is called a hang. A scope that answers is never latched for being slow.
+- **Every session syncs first.** Replies left queued by a killed process or a
+  Ctrl-C would answer the next queries one off, so `connect()` runs the sentinel
+  exchange described in protocol-notes.md (a unique `*ESE` value, or the `*IDN?`
+  fallback) before it trusts any reply, and the same exchange runs after a missed
+  reply.
 - **A hang is reported once**, as `InstrumentUnresponsive` ("not answering, do
   not retry, forced power-off required"), on the first call: either total
   silence for the patient check, or a `-200` in the error queue after a missed
@@ -76,7 +82,11 @@ recovery (abort, device clear, reopen) reported success and did not help. So:
      configuration setters the driver itself uses, and nothing else. In
      particular raw writes **cannot touch `:CHANnel<n>:IMPedance` at all** (50 ohm
      goes through `set_channel` with confirmation), nor `:WAVeform:INTerval` and
-     `:WAVeform:BYTeorder`, nor autoset. Also refused: `*RST/*RCL/*SAV/*TST/*CAL/*LRN`,
+     `:WAVeform:BYTeorder`, nor autoset, nor any *source* selection (waveform, DVM,
+     counter, measurement, trigger): the typed methods check the channel is on first.
+     A `?` outside a quoted string in a write (`:TRIG:EDGE:SOUR ?`) is refused as an
+     ambiguous query, and so is any character other than printable ASCII, space or
+     tab. Also refused: `*RST/*RCL/*SAV/*TST/*CAL/*LRN`,
      recall, save, memory, reboot, shutdown, self-calibration, network, clock, touch
      and remote lock, the generator, firmware and delete mnemonics, and the whole
      legacy LeCroy-style dialect (`C1:CPL`, `ASET`, `RCPN`, ...) that this
@@ -87,7 +97,11 @@ recovery (abort, device clear, reopen) reported success and did not help. So:
    supported way to operate the scope.
 5. **Error queue** after every setter: anything the scope queued is raised as
    `CommandRejected` with the codes.
-6. **Leave it as found.** Waveform reads restore `:WAV:SOUR/WIDT/STAR/POIN/INT/BYT`
+6. **Say what was left changed.** `sds_measure` tries every restore step whatever
+   the others did and reports `restore_problems`, `partial_restore` and the items
+   still on; a waveform read whose pointer restore could not be confirmed adds a
+   warning.
+7. **Leave it as found.** Waveform reads restore `:WAV:SOUR/WIDT/STAR/POIN/INT/BYT`
    (a previous source that is off is not selected again); measurements restore
    the simple-measurement source and the measurement on/off state, and switch the
    items they used off again unless `leave_on` (items cannot be queried, so an

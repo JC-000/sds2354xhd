@@ -24,6 +24,7 @@ if the scope queued anything.
 from __future__ import annotations
 
 import re
+import secrets
 import time
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
@@ -74,7 +75,7 @@ MEASURE_ITEMS = (
 
 _MEM_DEPTH = re.compile(r"^\d+(\.\d+)?[kKmM]?$")
 _UNRESPONSIVE = ("the scope's SCPI processor is not answering (no reply to {what}, and then none to "
-                 "*IDN? in {wait:g} s). Treat it as hung: do not retry or try other commands. On this "
+                 "the sync check in {wait:g} s). Treat it as hung: do not retry or try other commands. On this "
                  "unit a hang freezes the display and front panel, unplugging USB does not help, and "
                  "only a forced power-off recovers it (settings are kept)")
 _PROBABLE_HANG = ("the scope logged -200 (Execution error) after {what} got no reply. That is how the hang "
@@ -186,7 +187,12 @@ class Scope:
     sleep: Callable[[float], None] = field(default=time.sleep, repr=False)
     liveness_timeout: float = LIVENESS_TIMEOUT_S
     health_timeout: float = HEALTH_TIMEOUT_S
+    quiet_timeout: float = 0.2  # how long "nothing more is coming" is waited for at session start
     dead: str | None = field(default=None, init=False)
+    sync_method: str | None = field(default=None, init=False)  # "ese", "idn" or None (not yet synced)
+    _ese_original: int | None = field(default=None, init=False, repr=False)
+    _idn_text: str | None = field(default=None, init=False, repr=False)
+    _last_token: int = field(default=0, init=False, repr=False)
 
     # ------------------------------------------------------------ low level
     def _guard(self) -> None:
@@ -228,12 +234,17 @@ class Scope:
         self._confirm(command)
 
     def _await_completion(self, command: str, timeout: float) -> None:
+        """Wait on `*OPC?`. If it is not answered in time but the scope is still
+        answering, read the error queue anyway (a rejection is reported as such)
+        and say the completion was not seen."""
         try:
             self.query("*OPC?", timeout=timeout)
         except NoReply as e:  # still answering (else InstrumentUnresponsive), just not done
+            self._confirm(command)
             raise ScopeError(f"{command!r} was sent but the scope did not report completion within "
-                             f"{timeout:g} s; it is still answering, so it may only be slow: the setting "
-                             "may or may not have been applied, read it back") from e
+                             f"{timeout:g} s (or the completion reply came late); it is still answering, "
+                             "so it may only be slow: the setting may or may not have been applied, "
+                             "read it back") from e
 
     def query(self, command: str, *, timeout: float | None = None) -> str:
         self._guard()
@@ -249,38 +260,130 @@ class Scope:
         except NoReply as e:
             raise self._no_reply(command, e) from None
 
-    @staticmethod
-    def _is_idn(text: str) -> bool:
-        """An `*IDN?` reply: four comma-separated fields, the first not a number.
-        Nothing else on this instrument looks like it (error entries start with
-        an integer, values are single tokens)."""
+    def _is_idn(self, text: str) -> bool:
+        """An `*IDN?` reply: the exact identity seen earlier in this session when
+        there is one, else four comma-separated fields, the first not a number."""
+        if self._idn_text is not None:
+            return text.strip() == self._idn_text
         return text.count(",") >= 3 and not re.match(r"\s*[+-]?\d", text)
 
     def _read_text(self, timeout: float) -> str:
         return self.transport.read_message(timeout).decode("ascii", errors="replace").strip()
 
+    def _flush_quiet(self, limit: int = 16) -> int:
+        """Read and discard whatever the scope has queued, until nothing more
+        comes for `quiet_timeout`. Returns how many replies were discarded."""
+        n = 0
+        for _ in range(limit):
+            try:
+                self._read_text(self.quiet_timeout)
+            except NoReply:
+                break
+            n += 1
+        return n
+
+    def _token(self) -> int:
+        """A value for the `*ESE` sentinel: 101-250, different from the last one
+        and unlike the small integers other queries answer (0, 1, 50, ...)."""
+        while True:
+            t = secrets.randbelow(150) + 101
+            if t != self._last_token and t != self._ese_original:
+                self._last_token = t
+                return t
+
+    def _put_ese_back(self) -> None:
+        self.transport.write(f"*ESE {self._ese_original if self._ese_original is not None else 0}",
+                             self.timeout)
+
+    def sync(self) -> str:
+        """Put the reply stream in step before trusting anything: replies left in the
+        scope's output queue by a killed process, a Ctrl-C in the middle of a query,
+        or a swallowed failure would otherwise answer the next queries one off.
+
+        Method "ese": discard what is queued (until quiet), read `*ESE?` (the
+        original value), then set `*ESE` to a fresh random value, read `*ESE?` and
+        discard every reply until that value comes back, and put the original
+        back. A reply to a command sent earlier is queued ahead of ours, so
+        reading up to the unique value consumes every stray; nothing else the
+        scope says looks like it. TODO-VERIFY on hardware: this is the first
+        write the real unit sees; `*ESE` is IEEE 488.2 but was never exercised.
+        Method "idn" (fallback if `*ESE?` is not answered): discard until quiet,
+        then wait for `*IDN?` replies, with the error-queue entries a rejected
+        `*ESE` left behind drained. Returns the method used; raises
+        InstrumentUnresponsive if the scope does not answer at all."""
+        self._guard()
+        self._flush_quiet()
+        try:
+            text = self.transport.query("*ESE?", self.liveness_timeout)
+            ese_answers = True
+        except NoReply:
+            text = ""
+            ese_answers = False
+        if ese_answers:
+            self._ese_original = int(text) if re.fullmatch(r"\d{1,3}", text.strip()) else None
+            self.sync_method = "ese"
+            dead = self._alive_ese("session start")
+        else:
+            self.sync_method = "idn"
+            self._idn_text = None
+            dead = self._alive_idn("session start")
+            if not dead:
+                try:
+                    self._drain(self.timeout)  # whatever the silent *ESE? left in the error queue
+                except (NoReply, SdsError, ValueError):
+                    pass
+        if dead:
+            raise dead
+        return self.sync_method
+
     def _alive(self, what: str) -> InstrumentUnresponsive | None:
         """After a missed reply, find out whether the scope is answering, and
-        leave the reply stream in step. Sends one `*IDN?` as a sentinel, waits
-        briefly, then patiently (`health_timeout`, on the same sentinel: more
-        commands would only queue more replies) in case the scope is merely busy.
-        Replies that are not the sentinel's (late answers to the missed query,
-        whatever they look like) are discarded. Returns None if answering;
-        otherwise latches this object and returns the error."""
+        leave the reply stream in step, with the mechanism `sync()` chose. A
+        single sentinel is waited on, briefly and then patiently (`health_timeout`,
+        on the same sentinel: more commands would only queue more replies) in
+        case the scope is merely busy. Replies that are not the sentinel's (late
+        answers to the missed query, whatever they look like) are discarded.
+        Returns None if answering; otherwise latches this object and returns the
+        error."""
+        if self.sync_method == "ese":
+            return self._alive_ese(what)
+        return self._alive_idn(what)
+
+    def _latch(self, what: str) -> InstrumentUnresponsive:
+        self.dead = _UNRESPONSIVE.format(what=repr(what), wait=self.liveness_timeout + self.health_timeout)
+        return InstrumentUnresponsive(self.dead)
+
+    def _wait_for(self, command: str, matches) -> None:
+        text_reply = self._first_reply(command)
+        for _ in range(8):
+            if matches(text_reply):
+                return
+            text_reply = self._read_text(self.liveness_timeout)
+        raise ScopeError("replies are out of step with the commands (the sync reply is not among the "
+                         "strays); reopen the scope")
+
+    def _first_reply(self, command: str) -> str:
         try:
-            try:
-                text = self.transport.query("*IDN?", self.liveness_timeout)
-            except NoReply:
-                text = self._read_text(self.health_timeout)
-            for _ in range(8):
-                if self._is_idn(text):
-                    return None
-                text = self._read_text(self.liveness_timeout)
+            return self.transport.query(command, self.liveness_timeout)
         except NoReply:
-            self.dead = _UNRESPONSIVE.format(what=repr(what), wait=self.liveness_timeout + self.health_timeout)
-            return InstrumentUnresponsive(self.dead)
-        raise ScopeError("replies are out of step with the commands (no *IDN? reply among the strays); "
-                         "reopen the scope")
+            return self._read_text(self.health_timeout)
+
+    def _alive_ese(self, what: str) -> InstrumentUnresponsive | None:
+        token = self._token()
+        try:
+            self.transport.write(f"*ESE {token}", self.timeout)
+            self._wait_for("*ESE?", lambda t: t.strip() == str(token))
+            self._put_ese_back()
+            return None
+        except NoReply:
+            return self._latch(what)
+
+    def _alive_idn(self, what: str) -> InstrumentUnresponsive | None:
+        try:
+            self._wait_for("*IDN?", self._is_idn)
+            return None
+        except NoReply:
+            return self._latch(what)
 
     def _no_reply(self, command: str, e: NoReply) -> NoReply:
         """Explain a missed reply. If the scope is not answering at all that is
@@ -305,7 +408,8 @@ class Scope:
             self.dead = _PROBABLE_HANG.format(what=repr(command))
             return InstrumentUnresponsive(self.dead)  # type: ignore[return-value]
         detail = "; ".join(f"{x.code}: {x.message}" for x in errors)
-        msg = f"no reply to {command!r} (the scope ignores queries it does not know)"
+        msg = (f"no reply to {command!r} (the scope is answering other commands: it either does not know "
+               "this query, or answered too late)")
         return NoReply(msg + (f"; error queue: {detail}" if detail else ""), errors)
 
     def _read_error(self, timeout: float) -> ScpiError:
@@ -351,9 +455,11 @@ class Scope:
 
     # -------------------------------------------------------------- identity
     def identify(self) -> Identity:
-        parts = [p.strip() for p in self.query("*IDN?").split(",", 3)]
+        text = self.query("*IDN?")
+        parts = [p.strip() for p in text.split(",", 3)]
         if len(parts) != 4:
             raise ScopeError(f"unexpected *IDN? reply: {parts!r}")
+        self._idn_text = text.strip()
         return Identity(*parts)
 
     def verify_identity(self) -> Identity:
@@ -460,6 +566,12 @@ class Scope:
 
     def _channel_on(self, n: int) -> bool:
         return self._b(f":CHAN{_chan(n)}:SWIT?")
+
+    def _source_on(self, source: str) -> bool:
+        """Is the channel named by a source reply (`C1`) on? Anything that is not
+        an analog channel counts as off: no value is asked for."""
+        m = re.fullmatch(r"C([1-4])", source.strip().upper())
+        return bool(m) and self._channel_on(int(m.group(1)))
 
     def set_channel(self, n: int, *, enabled: bool | None = None, scale: float | None = None,
                     offset: float | None = None, coupling: str | None = None,
@@ -697,25 +809,41 @@ class Scope:
                 text = self.query(f":MEAS:SIMP:VAL? {name}")
                 raw[name] = text
                 values[name] = parse_float_or_none(text)
-        finally:
-            self._restore_measure(original, src, turned_on, [] if leave_on else switched)
-        return {"source": src, "values": values, "raw": raw, "items_left_on": names if leave_on else []}
+        except BaseException as e:
+            problems = self._restore_measure(original, src, turned_on, [] if leave_on else switched)
+            if problems:
+                e.add_note("measurement restore incomplete: " + "; ".join(problems))
+            raise
+        problems = self._restore_measure(original, src, turned_on, [] if leave_on else switched)
+        left_on = [n for n in switched if leave_on or any(f"item {n} " in x for x in problems)]
+        return {"source": src, "values": values, "raw": raw, "items_left_on": left_on,
+                "restore_problems": problems, "partial_restore": bool(problems)}
 
-    def _restore_measure(self, original: str, src: str, turned_on: bool, items_off: list[str]) -> None:
-        """Put the measurement items, source and enable back. Never masks an
-        error that is already in flight, and does nothing once the scope has
-        stopped answering."""
+    def _restore_measure(self, original: str, src: str, turned_on: bool, items_off: list[str]) -> list[str]:
+        """Put the measurement items, source and enable back, every step tried
+        whatever the others did. Returns what could not be put back (empty when all
+        is as found). Never raises, and does nothing once the scope has stopped
+        answering."""
         if self.dead:
-            return
-        try:
-            for name in items_off:
-                self.write(f":MEAS:SIMP:ITEM {name},OFF")
-            if original.upper() != src:
-                self.write(f":MEAS:SIMP:SOUR {original}")
-            if turned_on:
-                self.write(":MEAS OFF")
-        except SdsError:
-            pass
+            return ["the scope stopped answering: measurement items, source and enable may be left changed"]
+        problems: list[str] = []
+
+        def attempt(cmd: str, what: str) -> None:
+            if self.dead:
+                problems.append(f"{what} (the scope stopped answering)")
+                return
+            try:
+                self.write(cmd)
+            except SdsError as e:
+                problems.append(f"{what} ({e})")
+
+        for name in items_off:
+            attempt(f":MEAS:SIMP:ITEM {name},OFF", f"item {name} left on")
+        if original.upper() != src:
+            attempt(f":MEAS:SIMP:SOUR {original}", f"measurement source left at {src} (was {original})")
+        if turned_on:
+            attempt(":MEAS OFF", "measurement left switched on (it was off)")
+        return problems
 
     # ------------------------------------------------------------ DVM, counter
     def dvm(self) -> dict:
@@ -724,7 +852,10 @@ class Scope:
         out = {"enabled": enabled, "source": self.query(":DVM:SOUR?"),
                "mode": self._k(":DVM:MODE?", DVM_MODES), "value": None}
         if enabled:
-            out["value"] = parse_float_or_none(self.query(":DVM:CURR?"))
+            if self._source_on(out["source"]):
+                out["value"] = parse_float_or_none(self.query(":DVM:CURR?"))
+            else:
+                out["note"] = f"the DVM source {out['source']} is off: no reading was asked for"
         return out
 
     def set_dvm(self, *, enabled: bool | None = None, source: str | None = None,
@@ -732,7 +863,10 @@ class Scope:
         """Setters: TODO-VERIFY (`:DVM ON|OFF`, `:DVM:SOUR`, `:DVM:MODE`)."""
         cmds = []
         if source is not None:
-            cmds.append(f":DVM:SOUR {_source(source)}")
+            src = _source(source)
+            if not self._source_on(src):
+                raise ScopeError(f"channel {src} is off: switch it on before making it the DVM source")
+            cmds.append(f":DVM:SOUR {src}")
         if mode is not None:
             cmds.append(f":DVM:MODE {choose(mode, DVM_MODES, 'DVM mode')}")
         if enabled is not None:
@@ -748,7 +882,10 @@ class Scope:
         out = {"enabled": enabled, "source": self.query(":COUN:SOUR?"),
                "mode": self.query(":COUN:MODE?"), "value": None}
         if enabled:
-            out["value"] = parse_float_or_none(self.query(":COUN:CURR?"))
+            if self._source_on(out["source"]):
+                out["value"] = parse_float_or_none(self.query(":COUN:CURR?"))
+            else:
+                out["note"] = f"the counter source {out['source']} is off: no reading was asked for"
         return out
 
     def set_counter(self, *, enabled: bool | None = None, source: str | None = None,
@@ -757,7 +894,10 @@ class Scope:
         (`FREQuency` is the only value seen)."""
         cmds = []
         if source is not None:
-            cmds.append(f":COUN:SOUR {_source(source)}")
+            src = _source(source)
+            if not self._source_on(src):
+                raise ScopeError(f"channel {src} is off: switch it on before making it the counter source")
+            cmds.append(f":COUN:SOUR {src}")
         if mode is not None:
             if not re.fullmatch(r"[A-Za-z]{3,12}", mode):
                 raise ValueError(f"invalid counter mode {mode!r}")
@@ -891,28 +1031,40 @@ class Scope:
         except InstrumentUnresponsive as e:
             raise InstrumentUnresponsive(f"{e}. The scope's :WAV: pointers may have been left changed.") from None
         finally:
-            self._restore_waveform(saved)
+            self._restore_waveform(saved, warnings)
 
-    def _restore_waveform(self, saved: dict[str, str]) -> None:
+    def _restore_waveform(self, saved: dict[str, str], notes: list[str]) -> None:
         """Put the waveform pointers back. Skipped once the scope has stopped
-        answering (they are then left changed, and the error says so)."""
+        answering (they are then left changed, and the error says so). A restore
+        whose confirmation read gets no reply is followed by the sync check, so a
+        late reply cannot stay queued and answer the next query."""
         if not saved or self.dead:
             return
         try:
             for key, value in saved.items():
                 self.write(f":WAV:{key} {value}", check=False)
             self._drain(self.liveness_timeout)
-        except (SdsError, ValueError):
-            pass
+        except NoReply:
+            dead = self._alive("the waveform pointer restore")
+            notes.append("the waveform pointers may not all have been restored (no reply to the "
+                         "confirmation read); read them back" + ("; the scope has stopped answering" if dead else ""))
+        except (SdsError, ValueError) as e:
+            notes.append(f"the waveform pointers may not all have been restored ({e})")
 
     # ------------------------------------------------------------ raw access
     def _gate(self, gate: str | None) -> None:
         if gate == "trig_edge" and self.query(":TRIG:TYPE?").strip().upper() != "EDGE":
             raise NotAllowed("edge-trigger settings are only queried while the trigger type is EDGE")
-        if gate == "dvm" and not self._b(":DVM?"):
-            raise NotAllowed("the DVM reading is only queried while the DVM is on")
-        if gate == "counter" and not self._b(":COUN?"):
-            raise NotAllowed("the counter reading is only queried while the counter is on")
+        if gate == "dvm":
+            if not self._b(":DVM?"):
+                raise NotAllowed("the DVM reading is only queried while the DVM is on")
+            if not self._source_on(self.query(":DVM:SOUR?")):
+                raise NotAllowed("the DVM reading is only queried while its source channel is on")
+        if gate == "counter":
+            if not self._b(":COUN?"):
+                raise NotAllowed("the counter reading is only queried while the counter is on")
+            if not self._source_on(self.query(":COUN:SOUR?")):
+                raise NotAllowed("the counter reading is only queried while its source channel is on")
 
     def raw_query(self, command: str, timeout: float | None = None) -> str:
         """A query that passed the raw allow-list (safety.py), after any
@@ -979,6 +1131,7 @@ def connect(serial: str | None = None, lock_timeout: float = 10.0,
     transport = open_transport(serial, lock_timeout=lock_timeout, timeout=timeout)
     try:
         scope = Scope(transport, timeout=timeout)
+        scope.sync()
         scope.verify_identity()
         yield scope
     finally:

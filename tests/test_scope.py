@@ -226,6 +226,11 @@ def test_measure_restores_source_when_a_query_goes_unanswered(scope, fake):
 def test_dvm_and_counter(scope, fake):
     d = scope.dvm()
     assert d == {"enabled": False, "source": "C1", "mode": "DCavg", "value": None}
+    with pytest.raises(ScopeError, match="channel C3 is off"):
+        scope.set_dvm(source="c3")
+    with pytest.raises(ScopeError, match="channel C2 is off"):
+        scope.set_counter(source="C2")
+    fake.state["CHANnel3:SWITch"] = fake.state["CHANnel2:SWITch"] = True
     d = scope.set_dvm(enabled=True, source="c3", mode="acrms")
     assert d["enabled"] and d["source"] == "C3" and d["mode"] == "ACRMs" and d["value"] == 1.23
     c = scope.set_counter(enabled=True, source="C2")

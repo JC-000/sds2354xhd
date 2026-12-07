@@ -37,10 +37,29 @@ disagree, the probe wins.
 - A reply that arrives *after* its query timed out answers the next request,
   stamped with that request's tag, so the tag check cannot see it, and it can
   look like anything (`1`, `0`, `ON`, `1.00E-06`, an error entry). After every
-  missed reply the driver therefore sends one `*IDN?` as a sentinel and discards
-  every reply that is not an `*IDN?` reply (four comma-separated fields, the
-  first not a number), then reads the error queue accepting only the strict shape
-  `<integer>,"<text>"`; any other reply is a stray and is discarded.
+  missed reply the driver therefore runs a sentinel exchange that cannot be
+  confused with a stray (below), then reads the error queue accepting only the
+  strict shape `<integer>,"<text>"`; any other reply is a stray and is discarded.
+- **Sync at session start and after a missed reply.** Replies can be left in the
+  scope's output queue by a killed process, a Ctrl-C in the middle of a query, or
+  a failure that was swallowed, and they would answer the next queries one off,
+  across sessions. `connect()` therefore syncs before anything else, and the same
+  mechanism runs after every missed reply. Method "ese": discard what is queued
+  (until nothing comes for 0.2 s), read `*ESE?` (the original value), write `*ESE`
+  with a fresh random value in 101-250 (different from the last), read `*ESE?`
+  discarding every reply until that value returns (strays are queued ahead of it,
+  and nothing else the scope says looks like it), then write the original back.
+  Method "idn" (fallback if `*ESE?` is not answered): discard until quiet, then
+  wait for the exact `*IDN?` text, and drain the error entries the silent `*ESE?`
+  left behind. **TODO-VERIFY, and the first thing to check on hardware:** `*ESE` is
+  IEEE 488.2 but has never been sent to this unit, and it is the first write the
+  package makes. The wait for the sentinel is one `*IDN?`/`*ESE?` waited on for 2 s
+  and then 20 s (no burst of commands). Assumption not yet checked: the pending
+  reply survives the USBTMC abort the transport sends after a timed-out read
+  (`INITIATE_ABORT_BULK_IN`); if this firmware drops it, a merely busy scope would be
+  called hung after 22 s. A safe read-only check: `screenshot(timeout=0.5)` (the scope
+  needs about 1.8 s to render), then read again with a normal timeout and see
+  whether the PNG still arrives.
 - Queries answer in 1 to 4 ms, `*OPC?` in about 10 ms, `:PRIN? PNG` in
   about 1.8 s, a 20 kpt waveform read in about 0.2 s.
 
@@ -218,6 +237,21 @@ Waveform:
 - Sequence-mode frames.
 - Whether the scope locks its front panel during transfers (seen on another
   HD model).
+
+## What the first live session should verify, in order
+
+1. `connect()`'s sync: does `*ESE?` answer, does `*ESE <n>` then `*ESE?` return `n`,
+   and is the original value put back (`sync_method` says `ese` or `idn`)?
+2. `sds_identify`, `sds_status` (read-only typed paths), one command at a time.
+3. The abort check above (does a reply survive the USB abort?).
+4. A WORD and a BYTE waveform read of a channel that is on, then a screenshot.
+5. Only then typed setters, one at a time, reading each back: probe ratio form,
+   timebase, trigger, then acquisition (memory depth with `*OPC?`), then `:MEAS?` and
+   the measurement items (probe `:MEAS?` read-only first), DVM and counter.
+6. Run control (`:TRIG:RUN/STOP`, single, force) and, last, autoset, reset, recall
+   default with the owner present.
+Avoid Ctrl-C in the middle of a command; if a call fails with "replies are out of
+step", run `sds_health_check` (it syncs) before anything else.
 
 ## Exercised only offline
 

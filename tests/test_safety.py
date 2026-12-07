@@ -42,6 +42,12 @@ DENIED = [
     ":CHAN1:IMPEDANCE FIFTY", ":CHANnel1:IMPedance1 FIFTy", ":CHAN1:IMPED FIFT",
     ":WAV:INT1 100", ":WAV:BYT1 MSB", ":WAV:INTE 100", ":WAV:BYTE MSB", ":WAVeform:BYTeorder1 MSB",
     ":DISP:TYPE VECTor", ":TRIG:EDGE:LEV1 0",
+    # source selections go through the typed methods (which check the channel is on)
+    ":WAV:SOUR C2", ":WAVeform:SOURce C1", ":DVM:SOUR C3", ":COUN:SOUR C2", ":MEAS:SIMP:SOUR C2",
+    ":TRIG:EDGE:SOUR C4", ":TRIG:EDGE:SOUR C2",
+    # a detached '?' after a header is not a write, and odd whitespace is not whitespace
+    ":TRIG:EDGE:SOUR ?", ":TRIG:EDGE:SOUR  ?", ":TRIG:EDGE:SOUR\t?", ":TRIG:EDGE:SOUR\x0b?", ":TRIG:EDGE:SOUR\x0c?",
+    ":MEAS:SIMP:ITEM ?", ":CHAN1:SWIT ?", ":CHAN1:SWIT\x1f?", ":CHAN1:SWIT\xa0?", ":TIM:SCAL 1 ?", ":CHAN1:LAB:TEXT \"a\" ?",
     # indices out of range, missing or wrong where none is taken
     ":CHAN0:SWIT?", ":CHAN5:SWIT?", ":CHAN:SWIT?", ":CHAN10:SWIT?", ":FUNC9?", ":FUNC?", ":FUNC2?", ":FUNC1:OPER1?",
     ":TIM1:SCAL?", ":ACQ2:TYPE?", ":CHAN2:LAB:TEXT?", ":CHAN3:LAB:TEXT?", ":COUN:CURR?",
@@ -67,7 +73,7 @@ ALLOWED = [
     ":TIM:SCAL?", ":TIM:DEL?", ":TIMebase:DELay 1e-6", ":TIM:DEL 0", ":TIM:REF:POS?", ":TIM:WIND?", ":TIM:WIND:SCAL?",
     ":CHAN1:SCAL 1", ":CHAN2:SCAL?", ":CHAN4:SWIT?", ":CHAN3:PROB?", ":CHAN1:IMP?", ":CHAN1:LAB:TEXT?", ":CHAN1:LAB:TEXT \"CLK\"", ":CHAN1:COUP AC", ":CHAN1:PROB VAL,10",
     ":TRIG:MODE?", ":TRIG:TYPE?", ":TRIG:STAT?", ":TRIG:EDGE:LEV 0.5", ":TRIG:RUN", ":TRIG:STOP", ":TRIG:MODE SING",
-    ":WAV:SOUR?", ":WAV:SOUR C2", ":WAV:WIDT BYTE", ":WAV:STAR 0", ":WAV:POIN 100", ":WAV:MAXP?", ":WAV:INT?",
+    ":WAV:SOUR?", ":WAV:WIDT BYTE", ":WAV:STAR 0", ":WAV:POIN 100", ":WAV:MAXP?", ":WAV:INT?",
     ":DVM?", ":DVM:SOUR?", ":DVM:MODE?", ":DVM ON", ":COUN?", ":COUN:MODE?", ":COUN ON", ":COUNter:SOURce?", ":CHANnel1:SCALE?", ":CHANnel2:SWITch?",
     ":MEAS:MODE?", ":MEAS:SIMP:SOUR?", ":MEAS:ADV:STAT?", ":MEAS ON", ":MEAS:SIMP:ITEM PKPK,ON",
     ":DISP:TYPE?", ":DISP:GRID?", ":DISP:INT?", ":DISP:PERS?", ":DISP:TRAN?", ":DISP:MENU?", ":DISP:COL?",

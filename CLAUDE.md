@@ -26,7 +26,8 @@ belong in `CLAUDE.local.md`, which is not committed.
   CLI and the MCP server cannot collide. One command in flight at a time.
 - Never select 50 ohm input (about 5 Vrms limit) unless the user confirmed the
   source. Never send firmware, storage, network, reboot or reset commands
-  casually; the raw allow-list and the confirm flags exist for that.
+  casually; the raw allow-list and the confirm flags exist for that. Every session syncs the
+  reply stream first (`Scope.sync`); do not bypass `connect()`.
 - Changing settings alters what the user sees: read state first, leave the
   instrument as found unless asked.
 - No serial numbers, IP or MAC addresses, usernames or machine paths in

@@ -26,8 +26,8 @@ setup or can do anything.
 | `sds_set_acquisition` | change | Type, memory depth, interpolation, sequence |
 | `sds_set_trigger` | change | Edge trigger: mode, source, level, slope, coupling, hold-off |
 | `sds_measure` | change | Simple-mode measurements of a channel that is on; needs measurement on or `enable=true`; items are switched off again unless `leave_on` |
-| `sds_dvm` | change | Read or change the digital voltmeter |
-| `sds_counter` | change | Read or change the frequency counter |
+| `sds_dvm` | change | Read or change the digital voltmeter (the reading needs the source channel on; a note says so otherwise) |
+| `sds_counter` | change | Read or change the frequency counter (same rule) |
 | `sds_screenshot` | action | Screen as image content; optional save to a new file in the data directory |
 | `sds_waveform` | action | Waveform of a channel that is on, to a new file plus statistics and optional preview |
 | `sds_raw_query` | action | One query from the allow-list; reply cut at 8000 characters |
@@ -82,3 +82,7 @@ Stop. Do not retry or try other commands. The hang freezes the display and the
 front panel, a USB unplug does not help, and only a forced power-off recovers it.
 Every tool then fails fast (the latch is per server process) until the owner has
 done that and `sds_health_check` passes.
+
+`sds_measure` results carry `restore_problems` (what could not be put back),
+`partial_restore` and `items_left_on`; check them. `sds_dvm`/`sds_counter` refuse a
+source channel that is off.

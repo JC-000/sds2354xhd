@@ -108,7 +108,9 @@ READ_ALLOW: tuple[tuple[str, str | None], ...] = (
 )
 
 # Writes: the configuration setters the driver uses (all TODO-VERIFY on hardware).
-# Not here, on purpose: impedance, autoset, waveform interval/byte order (typed methods only).
+# Not here, on purpose (typed methods only): impedance, autoset, waveform interval and byte
+# order, and every *source* selection (waveform, DVM, counter, measurement, trigger): a source
+# that is a channel that is off is checked by the typed methods first.
 WRITE_ALLOW: tuple[str, ...] = (
     "*CLS",
     "CHANnel<1-4>:SWITch", "CHANnel<1-4>:SCALe", "CHANnel<1-4>:OFFSet", "CHANnel<1-4>:COUPling",
@@ -117,11 +119,11 @@ WRITE_ALLOW: tuple[str, ...] = (
     "ACQuire:TYPE", "ACQuire:MDEPth", "ACQuire:INTerpolation", "ACQuire:SEQuence", "ACQuire:SEQuence:COUNt",
     "TIMebase:SCALe", "TIMebase:DELay", "TIMebase:REFerence:POSition", "TIMebase:WINDow",
     "TIMebase:WINDow:SCALe", "TIMebase:WINDow:DELay",
-    "TRIGger:MODE", "TRIGger:TYPE", "TRIGger:RUN", "TRIGger:STOP", "TRIGger:EDGE:SOURce",
+    "TRIGger:MODE", "TRIGger:TYPE", "TRIGger:RUN", "TRIGger:STOP",
     "TRIGger:EDGE:LEVel", "TRIGger:EDGE:SLOPe", "TRIGger:EDGE:COUPling", "TRIGger:EDGE:HLDTime",
-    "DVM", "DVM:SOURce", "DVM:MODE", "COUNter", "COUNter:SOURce", "COUNter:MODE",
-    "MEASure", "MEASure:SIMPle:SOURce", "MEASure:SIMPle:ITEM",
-    "WAVeform:SOURce", "WAVeform:STARt", "WAVeform:POINt", "WAVeform:WIDTh",
+    "DVM", "DVM:MODE", "COUNter", "COUNter:MODE",
+    "MEASure", "MEASure:SIMPle:ITEM",
+    "WAVeform:STARt", "WAVeform:POINt", "WAVeform:WIDTh",
     "SYSTem:BUZZer",
 )
 
@@ -171,6 +173,8 @@ def check_raw(command: str) -> tuple[list[str], bool, str | None]:
     confirm on the scope before the query is sent."""
     if "\n" in command or "\r" in command or "\x00" in command:
         raise NotAllowed("raw commands are one line: no line breaks")
+    if not re.fullmatch(r"[\x20-\x7e\t]*", command):
+        raise NotAllowed("raw commands may contain printable ASCII, spaces and tabs only")
     if ";" in command:
         raise NotAllowed("raw commands are one command: no ';' separators")
     if not command.isascii():
@@ -179,6 +183,9 @@ def check_raw(command: str) -> tuple[list[str], bool, str | None]:
     if not mnemonics:
         raise NotAllowed("empty command")
     shown = command.strip().split()[0]
+    if not is_query and "?" in re.sub(r'"[^"]*"', "", args):
+        raise NotAllowed(f"{shown}: a '?' outside a quoted string in a write is ambiguous (a detached "
+                         "query mark); refused")
     if shown.startswith("::"):
         raise NotAllowed(f"{shown}: more than one leading colon; refused")
     for pattern, kind, why in DENY_RULES:
