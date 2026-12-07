@@ -171,8 +171,6 @@ def doc() -> str:
     return DOC_HEADER + table()
 
 
-if __name__ == "__main__":
-    print(doc(), end="")
 
 
 # Enum options that mean hardware, inputs or options this unit lacks, or that need the user's confirmation
@@ -228,3 +226,7 @@ for _g, _ks in _STAGE6_SAME_VALUE_ONLY.items():
     for _k in _ks:
         NOTES.setdefault((_g, _k), "verified with a same-value write only")
 NOTES[('trigger.video', 'fcnt')] = "accepted but read back unchanged (ignored in the found state, e.g. a custom-only setting): not verified"
+
+
+if __name__ == "__main__":
+    print(doc(), end="")

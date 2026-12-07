@@ -42,64 +42,64 @@ hung the instrument, never sent.
 | trigger.pulse | source | unverified |  |
 | trigger.pulse | tlower | unverified |  |
 | trigger.pulse | tupper | verified | accepted; the scope ignores it unless the limit mode uses it (read-back shows 2e-09) |
-| trigger.video | fcnt | unverified |  |
-| trigger.video | field | unverified |  |
-| trigger.video | frate | unverified |  |
-| trigger.video | interlace | unverified |  |
-| trigger.video | lcnt | unverified |  |
-| trigger.video | level | unverified |  |
-| trigger.video | line | unverified |  |
-| trigger.video | source | unverified |  |
-| trigger.video | standard | unverified |  |
-| trigger.video | sync | unverified |  |
+| trigger.video | fcnt | unverified | accepted but read back unchanged (ignored in the found state, e.g. a custom-only setting): not verified |
+| trigger.video | field | verified |  |
+| trigger.video | frate | verified |  |
+| trigger.video | interlace | verified |  |
+| trigger.video | lcnt | verified | verified with a same-value write only |
+| trigger.video | level | verified | verified with a same-value write only |
+| trigger.video | line | verified | verified with a same-value write only |
+| trigger.video | source | verified | verified with a same-value write only |
+| trigger.video | standard | verified |  |
+| trigger.video | sync | verified |  |
 | trigger.window | clevel | unverified |  |
-| trigger.window | coupling | unverified |  |
+| trigger.window | coupling | verified |  |
 | trigger.window | dlevel | unverified |  |
-| trigger.window | hldevent | unverified |  |
-| trigger.window | hldtime | unverified |  |
-| trigger.window | hlevel | unverified |  |
-| trigger.window | holdoff | unverified |  |
-| trigger.window | hstart | unverified |  |
-| trigger.window | llevel | unverified |  |
-| trigger.window | nreject | unverified |  |
-| trigger.window | source | unverified |  |
-| trigger.window | type | unverified |  |
-| trigger.interval | coupling | unverified |  |
-| trigger.interval | hldevent | unverified |  |
-| trigger.interval | hldtime | unverified |  |
-| trigger.interval | holdoff | unverified |  |
-| trigger.interval | hstart | unverified |  |
-| trigger.interval | level | unverified |  |
-| trigger.interval | limit | unverified |  |
-| trigger.interval | nreject | unverified |  |
-| trigger.interval | slope | unverified |  |
-| trigger.interval | source | unverified |  |
-| trigger.interval | tlower | unverified |  |
-| trigger.interval | tupper | unverified |  |
-| trigger.dropout | coupling | unverified |  |
-| trigger.dropout | hldevent | unverified |  |
-| trigger.dropout | hldtime | unverified |  |
-| trigger.dropout | holdoff | unverified |  |
-| trigger.dropout | hstart | unverified |  |
-| trigger.dropout | level | unverified |  |
-| trigger.dropout | nreject | unverified |  |
-| trigger.dropout | slope | unverified |  |
-| trigger.dropout | source | unverified |  |
-| trigger.dropout | time | unverified |  |
-| trigger.dropout | type | unverified |  |
-| trigger.runt | coupling | unverified |  |
-| trigger.runt | hldevent | unverified |  |
-| trigger.runt | hldtime | unverified |  |
-| trigger.runt | hlevel | unverified |  |
-| trigger.runt | holdoff | unverified |  |
-| trigger.runt | hstart | unverified |  |
-| trigger.runt | limit | unverified |  |
-| trigger.runt | llevel | unverified |  |
-| trigger.runt | nreject | unverified |  |
-| trigger.runt | polarity | unverified |  |
-| trigger.runt | source | unverified |  |
-| trigger.runt | tlower | unverified |  |
-| trigger.runt | tupper | unverified |  |
+| trigger.window | hldevent | verified | verified with a same-value write only |
+| trigger.window | hldtime | verified | verified with a same-value write only |
+| trigger.window | hlevel | verified | verified with a same-value write only |
+| trigger.window | holdoff | verified |  |
+| trigger.window | hstart | verified |  |
+| trigger.window | llevel | verified | verified with a same-value write only |
+| trigger.window | nreject | verified |  |
+| trigger.window | source | verified | verified with a same-value write only |
+| trigger.window | type | verified |  |
+| trigger.interval | coupling | verified |  |
+| trigger.interval | hldevent | verified | verified with a same-value write only |
+| trigger.interval | hldtime | verified | verified with a same-value write only |
+| trigger.interval | holdoff | verified |  |
+| trigger.interval | hstart | verified |  |
+| trigger.interval | level | verified | verified with a same-value write only |
+| trigger.interval | limit | verified |  |
+| trigger.interval | nreject | verified |  |
+| trigger.interval | slope | verified |  |
+| trigger.interval | source | verified | verified with a same-value write only |
+| trigger.interval | tlower | verified | verified with a same-value write only |
+| trigger.interval | tupper | verified | verified with a same-value write only |
+| trigger.dropout | coupling | verified |  |
+| trigger.dropout | hldevent | verified | verified with a same-value write only |
+| trigger.dropout | hldtime | verified | verified with a same-value write only |
+| trigger.dropout | holdoff | verified |  |
+| trigger.dropout | hstart | verified |  |
+| trigger.dropout | level | verified | verified with a same-value write only |
+| trigger.dropout | nreject | verified |  |
+| trigger.dropout | slope | verified |  |
+| trigger.dropout | source | verified | verified with a same-value write only |
+| trigger.dropout | time | verified | verified with a same-value write only |
+| trigger.dropout | type | verified |  |
+| trigger.runt | coupling | verified |  |
+| trigger.runt | hldevent | verified | verified with a same-value write only |
+| trigger.runt | hldtime | verified | verified with a same-value write only |
+| trigger.runt | hlevel | verified | verified with a same-value write only |
+| trigger.runt | holdoff | verified |  |
+| trigger.runt | hstart | verified |  |
+| trigger.runt | limit | verified |  |
+| trigger.runt | llevel | verified | verified with a same-value write only |
+| trigger.runt | nreject | verified |  |
+| trigger.runt | polarity | verified |  |
+| trigger.runt | source | verified | verified with a same-value write only |
+| trigger.runt | tlower | verified | verified with a same-value write only |
+| trigger.runt | tupper | verified | verified with a same-value write only |
 | trigger.pattern | hldevent | unverified |  |
 | trigger.pattern | hldtime | unverified |  |
 | trigger.pattern | holdoff | unverified |  |
@@ -110,25 +110,25 @@ hung the instrument, never sent.
 | trigger.pattern | logic | unverified |  |
 | trigger.pattern | tlower | unverified |  |
 | trigger.pattern | tupper | unverified |  |
-| trigger.qualified | elevel | unverified |  |
-| trigger.qualified | eslope | unverified |  |
-| trigger.qualified | esource | unverified |  |
-| trigger.qualified | limit | unverified |  |
-| trigger.qualified | qlevel | unverified |  |
-| trigger.qualified | qsource | unverified |  |
-| trigger.qualified | tlower | unverified |  |
-| trigger.qualified | tupper | unverified |  |
-| trigger.qualified | type | unverified |  |
-| trigger.nedge | source | unverified |  |
-| trigger.nedge | slope | unverified |  |
-| trigger.nedge | idle | unverified |  |
-| trigger.nedge | edge | unverified |  |
-| trigger.nedge | level | unverified |  |
-| trigger.nedge | holdoff | unverified |  |
-| trigger.nedge | hldtime | unverified |  |
-| trigger.nedge | hldevent | unverified |  |
+| trigger.qualified | elevel | verified | verified with a same-value write only |
+| trigger.qualified | eslope | verified |  |
+| trigger.qualified | esource | verified | verified with a same-value write only |
+| trigger.qualified | limit | verified |  |
+| trigger.qualified | qlevel | verified | verified with a same-value write only |
+| trigger.qualified | qsource | verified | verified with a same-value write only |
+| trigger.qualified | tlower | verified | verified with a same-value write only |
+| trigger.qualified | tupper | verified | verified with a same-value write only |
+| trigger.qualified | type | verified | verified with a same-value write only |
+| trigger.nedge | source | verified | verified with a same-value write only |
+| trigger.nedge | slope | verified |  |
+| trigger.nedge | idle | verified | verified with a same-value write only |
+| trigger.nedge | edge | verified | verified with a same-value write only |
+| trigger.nedge | level | verified | verified with a same-value write only |
+| trigger.nedge | holdoff | verified |  |
+| trigger.nedge | hldtime | verified | verified with a same-value write only |
+| trigger.nedge | hldevent | verified | verified with a same-value write only |
 | trigger.nedge | hstart | unverified |  |
-| trigger.nedge | nreject | unverified |  |
+| trigger.nedge | nreject | verified |  |
 | trigger.delay | source | known-hang |  |
 | trigger.delay | source2 | unverified |  |
 | trigger.delay | slope | unverified |  |
@@ -138,79 +138,79 @@ hung the instrument, never sent.
 | trigger.delay | limit | unverified |  |
 | trigger.delay | tupper | unverified |  |
 | trigger.delay | tlower | unverified |  |
-| trigger.shold | type | unverified |  |
-| trigger.shold | csource | unverified |  |
-| trigger.shold | cthreshold | unverified |  |
-| trigger.shold | slope | unverified |  |
+| trigger.shold | type | verified |  |
+| trigger.shold | csource | verified | verified with a same-value write only |
+| trigger.shold | cthreshold | verified | verified with a same-value write only |
+| trigger.shold | slope | verified |  |
 | trigger.shold | dsource | unverified |  |
-| trigger.shold | dthreshold | unverified |  |
-| trigger.shold | level | unverified |  |
-| trigger.shold | limit | unverified |  |
-| trigger.shold | tupper | unverified |  |
-| trigger.shold | tlower | unverified |  |
-| trigger.iic | address | unverified |  |
+| trigger.shold | dthreshold | verified | verified with a same-value write only |
+| trigger.shold | level | verified |  |
+| trigger.shold | limit | verified |  |
+| trigger.shold | tupper | verified | verified with a same-value write only |
+| trigger.shold | tlower | verified | verified with a same-value write only |
+| trigger.iic | address | verified | verified with a same-value write only |
 | trigger.iic | alength | unverified |  |
-| trigger.iic | condition | unverified |  |
-| trigger.iic | dat2 | unverified |  |
-| trigger.iic | data | unverified |  |
-| trigger.iic | dlength | unverified |  |
-| trigger.iic | limit | unverified |  |
-| trigger.iic | rwbit | unverified |  |
-| trigger.iic | sclsource | unverified |  |
-| trigger.iic | sclthreshold | unverified |  |
+| trigger.iic | condition | verified |  |
+| trigger.iic | dat2 | verified | verified with a same-value write only |
+| trigger.iic | data | verified | verified with a same-value write only |
+| trigger.iic | dlength | verified | verified with a same-value write only |
+| trigger.iic | limit | verified |  |
+| trigger.iic | rwbit | verified |  |
+| trigger.iic | sclsource | verified | verified with a same-value write only |
+| trigger.iic | sclthreshold | verified | verified with a same-value write only |
 | trigger.iic | sdasource | unverified |  |
-| trigger.iic | sdathreshold | unverified |  |
-| trigger.spi | bitorder | unverified |  |
-| trigger.spi | clksource | unverified |  |
-| trigger.spi | clkthreshold | unverified |  |
+| trigger.iic | sdathreshold | verified | verified with a same-value write only |
+| trigger.spi | bitorder | verified |  |
+| trigger.spi | clksource | verified | verified with a same-value write only |
+| trigger.spi | clkthreshold | verified | verified with a same-value write only |
 | trigger.spi | cssource | unverified |  |
-| trigger.spi | csthreshold | unverified |  |
-| trigger.spi | cstype | unverified |  |
+| trigger.spi | csthreshold | verified | verified with a same-value write only |
+| trigger.spi | cstype | verified | verified with a same-value write only |
 | trigger.spi | data | unverified |  |
-| trigger.spi | dlength | unverified |  |
-| trigger.spi | latchedge | unverified |  |
+| trigger.spi | dlength | verified | verified with a same-value write only |
+| trigger.spi | latchedge | verified |  |
 | trigger.spi | misosource | unverified |  |
-| trigger.spi | misothreshold | unverified |  |
+| trigger.spi | misothreshold | verified | verified with a same-value write only |
 | trigger.spi | mosisource | unverified |  |
-| trigger.spi | mosithreshold | unverified |  |
+| trigger.spi | mosithreshold | verified | verified with a same-value write only |
 | trigger.spi | ncssource | unverified |  |
-| trigger.spi | ncsthreshold | unverified |  |
-| trigger.spi | ttype | unverified |  |
-| trigger.uart | baud | unverified |  |
-| trigger.uart | bitorder | unverified |  |
-| trigger.uart | condition | unverified |  |
-| trigger.uart | data | unverified |  |
-| trigger.uart | dlength | unverified |  |
-| trigger.uart | idle | unverified |  |
-| trigger.uart | limit | unverified |  |
-| trigger.uart | parity | unverified |  |
-| trigger.uart | rxsource | unverified |  |
-| trigger.uart | rxthreshold | unverified |  |
-| trigger.uart | stop | unverified |  |
+| trigger.spi | ncsthreshold | verified | verified with a same-value write only |
+| trigger.spi | ttype | verified |  |
+| trigger.uart | baud | verified | verified with a same-value write only |
+| trigger.uart | bitorder | verified |  |
+| trigger.uart | condition | verified |  |
+| trigger.uart | data | verified | verified with a same-value write only |
+| trigger.uart | dlength | verified | verified with a same-value write only |
+| trigger.uart | idle | verified |  |
+| trigger.uart | limit | verified |  |
+| trigger.uart | parity | verified |  |
+| trigger.uart | rxsource | verified | verified with a same-value write only |
+| trigger.uart | rxthreshold | verified | verified with a same-value write only |
+| trigger.uart | stop | verified | verified with a same-value write only |
 | trigger.uart | ttype | unverified |  |
 | trigger.uart | txsource | unverified |  |
-| trigger.uart | txthreshold | unverified |  |
-| trigger.lin | baud | unverified |  |
-| trigger.lin | condition | unverified |  |
-| trigger.lin | dat2 | unverified |  |
-| trigger.lin | data | unverified |  |
-| trigger.lin | error_checksum | unverified |  |
-| trigger.lin | error_dlength | unverified |  |
-| trigger.lin | error_id | unverified |  |
-| trigger.lin | error_parity | unverified |  |
-| trigger.lin | error_sync | unverified |  |
-| trigger.lin | id | unverified |  |
-| trigger.lin | source | unverified |  |
-| trigger.lin | standard | unverified |  |
-| trigger.lin | threshold | unverified |  |
-| trigger.can | baud | unverified |  |
-| trigger.can | condition | unverified |  |
-| trigger.can | dat2 | unverified |  |
-| trigger.can | data | unverified |  |
-| trigger.can | id | unverified |  |
+| trigger.uart | txthreshold | verified | verified with a same-value write only |
+| trigger.lin | baud | verified | verified with a same-value write only |
+| trigger.lin | condition | verified |  |
+| trigger.lin | dat2 | verified | verified with a same-value write only |
+| trigger.lin | data | verified | verified with a same-value write only |
+| trigger.lin | error_checksum | verified |  |
+| trigger.lin | error_dlength | verified | verified with a same-value write only |
+| trigger.lin | error_id | verified | verified with a same-value write only |
+| trigger.lin | error_parity | verified |  |
+| trigger.lin | error_sync | verified |  |
+| trigger.lin | id | verified | verified with a same-value write only |
+| trigger.lin | source | verified | verified with a same-value write only |
+| trigger.lin | standard | verified |  |
+| trigger.lin | threshold | verified | verified with a same-value write only |
+| trigger.can | baud | verified | verified with a same-value write only |
+| trigger.can | condition | verified |  |
+| trigger.can | dat2 | verified | verified with a same-value write only |
+| trigger.can | data | verified | verified with a same-value write only |
+| trigger.can | id | verified | verified with a same-value write only |
 | trigger.can | idlength | unverified |  |
-| trigger.can | source | unverified |  |
-| trigger.can | threshold | unverified |  |
+| trigger.can | source | verified | verified with a same-value write only |
+| trigger.can | threshold | verified | verified with a same-value write only |
 | trigger.flexray | baud | unverified |  |
 | trigger.flexray | condition | unverified |  |
 | trigger.flexray | frame_compare | unverified |  |

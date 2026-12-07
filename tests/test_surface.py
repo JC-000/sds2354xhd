@@ -49,8 +49,8 @@ def test_clipped_value_is_reported_in_notes():
     assert "settings" in r  # the fake keeps the value; the check only reports differences
 
 
-@pytest.mark.parametrize("gtype,settings", [("UART", {"baud": "9600bps"}), ("IIC", {"address": 5}),
-                                            ("SPI", {"bitorder": "MSB"}), ("EDGE", {"hstart": "LAST_TRIG"})])
+@pytest.mark.parametrize("gtype,settings", [("PULSe", {"hstart": "LAST_TRIG"}), ("VIDeo", {"fcnt": 2}),
+                                            ("NEDGe", {"hstart": "LAST_TRIG"}), ("EDGE", {"hstart": "LAST_TRIG"})])
 def test_unverified_setters_are_refused_before_anything_is_sent(gtype, settings):
     fake, s = mk()
     with pytest.raises(NotAllowed, match="unverified on this firmware"):
