@@ -26,12 +26,11 @@ VERIFIED: dict[str, set[str]] = {
 # (group, key) -> what happened
 KNOWN_HANG: dict[tuple[str, str], str] = {
     ("trigger.pattern", "input"): (
-        "this setter hung the instrument: sent as 20 comma-separated L/X/H values on a 4-channel unit with no "
-        "logic probe, after which the scope stopped accepting USB bulk-OUT writes at all (write timeout, not "
-        "just no reply); the owner had to power-cycle it"),
+        "this setter was followed by USB bulk-OUT write timeouts for a long period (it was sent as 20 comma-separated "
+        "L/X/H values on a 4-channel unit with no logic probe; the front panel stayed responsive): never sent"),
     ("trigger.delay", "source"): (
-        "this is the same list-valued X/L/H setter as :TRIGger:PATTern:INPut, which hung the instrument; "
-        "it is never sent"),
+        "this is the same list-valued X/L/H setter as :TRIGger:PATTern:INPut, which hung the instrument's USB "
+        "writes; it is never sent"),
 }
 
 # One-off (non-group) commands. id -> (status, note). `withheld`: sendable only with the caller's explicit

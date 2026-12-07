@@ -73,7 +73,7 @@ def describe(name: str) -> str:
         if not f.writable:
             continue
         what = {"b": "on/off", "i": "integer", "f": "number", "s": "channel C1-C4 (must be on)", "t": "text",
-                "pat": "list of X/L/H", "f3": "three numbers upper,middle,lower", "srcval": "'C1,<volts>'"}.get(f.kind, "")
+                "pat": "list of X/L/H", "f3": "three numbers upper,middle,lower", "i3": "three whole numbers upper,middle,lower", "srcval": "'C1,<volts>'"}.get(f.kind, "")
         if f.kind == "e":
             what = "|".join(f.options)
         parts.append(f"{f.key}={what}")
@@ -124,7 +124,7 @@ class GroupMixin:
                 return canon_reply(t, f.options)
             if k == "pat":
                 return [p.strip() for p in t.split(",") if p.strip()]
-            if k == "f3":  # measured: the unit answers THREE values (upper, middle, lower)
+            if k in ("f3", "i3"):  # measured: the unit answers THREE values (upper, middle, lower)
                 return [parse_float(p) for p in t.split(",")]
             if k == "srcval":
                 src, comma, val = t.partition(",")
@@ -156,10 +156,14 @@ class GroupMixin:
                 raise NotAllowed(f"{gname} {f.key}: {opt} implies hardware, an input or an option this unit does not "
                                  "have (or needs the user's confirmation, as 50 ohm does): refused")
             return opt
-        if k == "f3":
+        if k in ("f3", "i3"):
             vals = value.split(",") if isinstance(value, str) else (list(value) if isinstance(value, (list, tuple)) else [value])
             if len(vals) != 3:
                 raise ValueError(f"{f.key} takes three numbers (upper, middle, lower): the unit answers three values")
+            if k == "i3":  # the guide writes the percentages as NR1 integers (80,45,10)
+                if any(isinstance(x, bool) or float(x) != int(float(x)) for x in vals):
+                    raise ValueError(f"{f.key} takes three whole numbers (percent: upper, middle, lower)")
+                return ",".join(str(int(float(x))) for x in vals)
             return ",".join(fmt_num(float(x)) for x in vals)
         if k == "s":
             src = source_name(value)

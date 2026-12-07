@@ -178,3 +178,21 @@ disconnected), `*RST` and the factory default. Self-calibration and
 - **The generator is read-only:** every `sds_wavegen` set command, output OFF included, is refused until the generator
   has been verified; the amplitude cap is 5 Vpp (2.5 Vpp with a 50 ohm load setting).
 - Every header the tools can emit is checked against the matrix in `tests/test_headers.py`.
+
+## System commands that are never exposed
+
+`:SYSTem:REBoot`, `:SHUTdown`, `:PON`, `:EDUMode`, `:NSTorage` (and CONNect/DISConnect), `:REMote`, `:TOUCh`, `:CLOCk`,
+`:LANGuage` and `:COMMunicate` (network) are refused by the raw path in every spelling and are not settings of any tool
+(the system tool offers only the buzzer and the screen saver). Reasons: a reboot or shutdown ends the session and may need
+the owner at the bench; `:REMote` and `:TOUCh` lock the front panel; `:NSTorage` and `:COMMunicate` can lock this link out or
+reconfigure the network; `:CLOCk` changes the clock source; `:EDUMode` changes the instrument mode; `:PON` the power-on
+behaviour; `:LANGuage` the owner's interface language. Tests: `tests/test_safety.py` (raw, long and short forms, with
+arguments) and the system-area test.
+
+## What to do when the scope stops answering (one text, `errors.hang_guidance`)
+
+Two states have been observed: (a) display and clock frozen, front panel dead (after cursor value queries with cursors off):
+only a forced power-off recovered it; (b) front panel alive, USB writes time out (after the list-valued pattern-input
+setter): the USB interface was stuck; recovery is not yet established, and the single place to update once it is known is
+`errors.USB_STUCK_RECOVERY`. Both messages tell the model and the user to stop and not retry; the first USB write timeout
+inside a session already carries that text.

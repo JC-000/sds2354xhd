@@ -54,6 +54,7 @@ DENY_RULES: tuple[tuple[str, str, str], ...] = (
     ("SYSTem:TOUCh", "any", "locks the touch screen"),
     ("SYSTem:CLOCk", "any", "changes the clock source"),
     ("SYSTem:EDUMode", "any", "changes the instrument mode"),
+    ("SYSTem:LANGuage", "set", "changes the user interface language"),
     ("SYSTem:BOARd", "any", "undocumented query that froze another Siglent model"),
     ("SYSTem:SET", "any", "settings dump or load was never exercised on this unit"),
     ("SAVE", "any", "writes to scope or USB storage"),
@@ -66,8 +67,8 @@ DENY_RULES: tuple[tuple[str, str, str], ...] = (
     ("WAVeform:DATA", "any", "binary reply: use the waveform tools"),
     ("PRINt", "any", "binary reply: use the screenshot tool"),
     ("TRIGger:PATTern:INPut", "set", "this list setter hung the instrument (20 X/L/H values on a unit with no logic "
-     "probe; the scope then refused all USB writes until power-cycled): never sent"),
-    ("TRIGger:DELay:SOURce", "set", "the same X/L/H list setter as TRIGger:PATTern:INPut, which hung the instrument: "
+     "probe; USB writes then timed out for a long period): never sent"),
+    ("TRIGger:DELay:SOURce", "set", "the same X/L/H list setter as TRIGger:PATTern:INPut, which hung the instrument's USB writes: "
      "never sent"),
     ("CURSor", "any", "cursor queries hung this firmware's SCPI processor while cursors were off"),
 )

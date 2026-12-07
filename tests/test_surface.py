@@ -186,7 +186,9 @@ def test_threshold_settings_have_the_arity_the_unit_answers():
     with pytest.raises(ValueError, match="three numbers"):
         s.area_config("measure_setup", settings={"threshold_percent": [90, 10]})
     s.area_config("measure_setup", settings={"threshold_percent": [80, 45, 10]})
-    assert ":MEASure:THReshold:PERCent 8.000000000E+01,4.500000000E+01,1.000000000E+01" in fake.commands()
+    assert ":MEASure:THReshold:PERCent 80,45,10" in fake.commands()  # integers, as in the guide
+    with pytest.raises(ValueError, match="whole numbers"):
+        s.area_config("measure_setup", settings={"threshold_percent": [80.5, 45, 10]})
 
 
 def test_blocked_options_cover_every_hardware_implying_enum_value_in_the_specs():

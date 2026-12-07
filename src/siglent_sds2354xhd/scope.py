@@ -34,7 +34,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Callable, ClassVar, Iterator
 
 from .blocks import extract_png, parse_block
-from .errors import (WriteTimeout, BlockError, CommandRejected, InstrumentUnresponsive, NoReply, NotAllowed, NotConfirmed,
+from .errors import (WriteTimeout, hang_guidance, BlockError, CommandRejected, InstrumentUnresponsive, NoReply, NotAllowed, NotConfirmed,
                      ScopeError, SdsError)
 from .safety import check_raw
 from .scpi import (MEASURE_ITEMS, ScpiError, canon_reply, choose, fmt_num, onoff, parse_bool, parse_error,
@@ -73,19 +73,11 @@ STOPPED_STATES = ("STOP", "FSTOP")
 
 _MEM_DEPTH = re.compile(r"^\d+(\.\d+)?[kKmM]?$")
 _UNRESPONSIVE = ("the scope's SCPI processor is not answering (no reply to {what}, and then none to "
-                 "the sync check in {wait:g} s). Treat it as hung: do not retry or try other commands. On this "
-                 "unit a hang freezes the display and front panel, unplugging USB does not help, and "
-                 "only a forced power-off recovers it (settings are kept)")
-_PROBABLE_HANG = ("the scope logged -200 (Execution error) after {what} got no reply. That is how the hang "
-                  "seen on this unit starts: it may stop answering at any moment. Treat it as probably hung: "
-                  "do not send more queries; if it does stop answering, only a forced power-off recovers "
-                  "it (display frozen, front panel dead, USB unplug does not help)")
-
-
-_WRITE_HANG = ("the scope is not accepting commands: USB bulk-OUT writes time out ({what}). This is how the second "
-               "hang seen on this unit looked (after a list-valued trigger setter): treat it as hung, do not retry or "
-               "send anything else. Ask the owner to check the screen (is the display frozen, the front panel dead?) and "
-               "forcibly power the scope off and on; settings are kept")
+                 "the sync check in {wait:g} s). Treat it as hung. " + "{guidance}")
+_PROBABLE_HANG = ("the scope logged -200 (Execution error) after {what} got no reply. That is how the cursor hang "
+                  "seen on this unit started: it may stop answering at any moment. Treat it as probably hung. "
+                  "{guidance}")
+_WRITE_HANG = ("the scope is not accepting commands: USB bulk-OUT writes time out ({what}). {guidance}")
 
 
 def _chan(n: int) -> int:
@@ -235,7 +227,7 @@ class Scope(ExtrasMixin):
         try:
             self.transport.write(command, timeout)
         except WriteTimeout:
-            self.dead = _WRITE_HANG.format(what=repr(command))
+            self.dead = _WRITE_HANG.format(what=repr(command), guidance=hang_guidance())
             raise InstrumentUnresponsive(self.dead) from None
 
     def _confirm(self, command: str) -> None:
@@ -278,7 +270,7 @@ class Scope(ExtrasMixin):
         try:
             return self.transport.query(command, timeout or self.timeout)
         except WriteTimeout:
-            self.dead = _WRITE_HANG.format(what=repr(command))
+            self.dead = _WRITE_HANG.format(what=repr(command), guidance=hang_guidance())
             raise InstrumentUnresponsive(self.dead) from None
         except NoReply as e:
             raise self._no_reply(command, e) from None
@@ -288,7 +280,7 @@ class Scope(ExtrasMixin):
         try:
             return self.transport.query_bytes(command, timeout)
         except WriteTimeout:
-            self.dead = _WRITE_HANG.format(what=repr(command))
+            self.dead = _WRITE_HANG.format(what=repr(command), guidance=hang_guidance())
             raise InstrumentUnresponsive(self.dead) from None
         except NoReply as e:
             raise self._no_reply(command, e) from None
@@ -474,7 +466,7 @@ class Scope(ExtrasMixin):
         return self._alive_idn(what)
 
     def _latch(self, what: str) -> InstrumentUnresponsive:
-        self.dead = _UNRESPONSIVE.format(what=repr(what), wait=self.liveness_timeout + self.health_timeout)
+        self.dead = _UNRESPONSIVE.format(what=repr(what), wait=self.liveness_timeout + self.health_timeout, guidance=hang_guidance())
         return InstrumentUnresponsive(self.dead)
 
     def _wait_for(self, command: str, matches) -> None:
@@ -547,7 +539,7 @@ class Scope(ExtrasMixin):
         except (SdsError, ValueError):
             pass
         if any(x.code == -200 for x in errors):
-            self.dead = _PROBABLE_HANG.format(what=repr(command))
+            self.dead = _PROBABLE_HANG.format(what=repr(command), guidance=hang_guidance())
             return InstrumentUnresponsive(self.dead)  # type: ignore[return-value]
         detail = "; ".join(f"{x.code}: {x.message}" for x in errors)
         msg = (f"no reply to {command!r} (the scope is answering other commands: it either does not know "
@@ -1355,8 +1347,11 @@ def connect(serial: str | None = None, lock_timeout: float = 10.0,
     transport = open_transport(serial, lock_timeout=lock_timeout, timeout=timeout)
     try:
         scope = Scope(transport, timeout=timeout)
-        scope.sync()
-        scope.verify_identity()
+        try:
+            scope.sync()
+            scope.verify_identity()
+        except WriteTimeout as e:
+            raise WriteTimeout(f"the scope is not accepting commands: {e}. {hang_guidance()}") from None
         yield scope
     finally:
         transport.close()

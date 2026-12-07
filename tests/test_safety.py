@@ -1,5 +1,8 @@
 import pytest
 
+from fake_scope import FakeScope
+from siglent_sds2354xhd.scope import Scope
+
 from siglent_sds2354xhd.errors import NotAllowed
 from siglent_sds2354xhd.safety import READ_ALLOW, WRITE_ALLOW, check_raw
 
@@ -145,3 +148,36 @@ def test_the_list_setters_that_hung_the_scope_are_refused_in_every_spelling(cmd)
 def test_the_hang_class_setters_can_still_be_read_raw():
     assert check_raw(":TRIGger:PATTern:INPut?")[1] is True
     assert check_raw(":TRIG:DEL:SOUR?")[1] is True
+
+
+SYSTEM_REFUSED = ["REBoot", "SHUTdown", "PON", "EDUMode", "NSTorage", "NSTorage:CONNect", "NSTorage:DISConnect", "REMote",
+                  "TOUChing", "TOUCh", "CLOCk", "LANGuage", "COMMunicate:LAN:IPADdress", "COMMunicate:LAN:TYPE",
+                  "COMMunicate:VNCPort"]
+
+
+@pytest.mark.parametrize("mn", SYSTEM_REFUSED)
+@pytest.mark.parametrize("form", ["{long}", "{short}"])
+def test_system_mnemonics_that_reboot_lock_or_reconfigure_are_refused_raw(mn, form):
+    from siglent_sds2354xhd.scpi import forms
+
+    parts = mn.split(":")
+    short = ":".join(forms(p)[0] for p in parts)
+    cmd = ":SYSTem:" + form.format(long=mn, short=short)
+    for arg in ("", " ON", " 1", ' "x"', " ENGLish"):
+        with pytest.raises(NotAllowed):
+            check_raw(cmd + arg)
+        with pytest.raises(NotAllowed):
+            check_raw(":SYST:" + short + arg)
+
+
+def test_no_tool_exposes_a_system_setting_other_than_buzzer_and_screen_saver():
+    from siglent_sds2354xhd.groups import group
+
+    assert sorted(group("system").keys()) == ["buzzer", "ssaver"]
+    fake, s = FakeScope(), None
+    s = Scope(fake, sleep=lambda x: None)
+    s.allow_unverified = True
+    for key in ("language", "reboot", "shutdown", "pon", "edumode", "nstorage", "remote", "touch", "clock", "ipaddress"):
+        with pytest.raises(ValueError, match="unknown setting"):
+            s.area_config("system", settings={key: "x"})
+    assert fake.writes() == []

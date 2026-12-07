@@ -20,7 +20,7 @@ from mcp.server.mcpserver.utilities.types import Image
 from mcp.types import ToolAnnotations
 from pydantic import Field
 
-from .errors import InstrumentUnresponsive, NoReply, SdsError, TransportError, WriteTimeout
+from .errors import hang_guidance, InstrumentUnresponsive, NoReply, SdsError, TransportError, WriteTimeout
 from .files import CSV_MAX_POINTS, resolve_output, save_png, save_waveform
 from .groups import describe
 from .scope import Scope, connect
@@ -48,11 +48,12 @@ mcp = MCPServer(
         "use single and sds_trigger_status with wait_seconds; a running scope can change between chunks. "
         "Only ask for values of features that are switched on: this firmware can hang its whole SCPI "
         "processor on a value query for a disabled feature (cursors, measurements, a channel that is "
-        "off), and only a forced power-off recovers it. The tools check this for you; sds_raw_query only "
+        "off). The tools check this for you; sds_raw_query only "
         "allows a short list of state queries for the same reason. If a tool reports that the scope "
         "is not answering, or logged -200 after a missed reply, stop: do not retry or try other "
         "commands, tell the user. The hang is total (display frozen, front panel dead, a USB unplug "
-        "does not help) and only a forced power-off recovers it (settings are kept); use "
+        "does not help) and only a forced power-off recovered it; a second state, USB writes timing out "
+        "with a responsive front panel, has also been seen (the tool message explains how to tell them apart); use "
         "sds_health_check afterwards. This firmware also ignores queries it "
         "does not recognise and each one costs a multi-second timeout. sds_autoset, sds_reset and "
         "sds_recall_default replace the user's setup and need confirm=true: ask first. Tool results "
@@ -91,8 +92,8 @@ def session(wait_s: float = 20, allow_latched: bool = False):
         raise ToolError("the scope is busy with another tool call; try again")
     try:
         if _unresponsive and not allow_latched:
-            raise ToolError(f"{_unresponsive} (latched: no further commands are sent until the scope has "
-                            "been forcibly powered off and on again and sds_health_check passes)")
+            raise ToolError(f"{_unresponsive} (latched: no further commands are sent until the scope answers "
+                            "again and sds_health_check passes)")
         opened = None
         try:
             with connect(lock_timeout=max(10.0, wait_s)) as scope:
@@ -109,15 +110,13 @@ def session(wait_s: float = 20, allow_latched: bool = False):
                 # hang class. The first one may be a hiccup; the second in a row is called a hang.
                 _transport_failures += 1
                 if _transport_failures >= TRANSPORT_FAILURES_TO_LATCH:
-                    _unresponsive = (f"the scope is not accepting commands: USB writes keep timing out ({e}). This is how "
-                                     "the second hang seen on this unit looked: treat it as hung, do not retry. Ask the "
-                                     "owner whether the display is frozen and the front panel dead, and to forcibly power "
-                                     "the scope off and on")
+                    _unresponsive = (f"the scope is not accepting commands: USB writes keep timing out ({e}). "
+                                     + hang_guidance())
             elif opened is not None and isinstance(e, TransportError) and not isinstance(e, NoReply):
                 _transport_failures += 1
                 if _transport_failures >= TRANSPORT_FAILURES_TO_LATCH:
                     _unresponsive = (f"USB transfers to the scope keep failing ({e}); treat it as not "
-                                     "answering: do not retry")
+                                     "answering. " + hang_guidance())
             raise ToolError(str(e)) from e
         except ValueError as e:
             raise ToolError(str(e)) from e
@@ -148,7 +147,7 @@ async def sds_identify() -> dict[str, Any]:
 @mcp.tool(annotations=READ_ONLY)
 async def sds_health_check() -> dict[str, Any]:
     """Check that the scope's SCPI processor answers (`*IDN?` and the error queue).
-    Use it after the user has forcibly powered off and on a scope that stopped answering: when
+    Use it after the owner has recovered a scope that stopped answering (see the message the failing tool gave): when
     it passes, the latch that made every other tool refuse is cleared (the latch
     is per process). A busy scope is given 20 seconds before it is called hung."""
     def _check():
@@ -600,8 +599,9 @@ async def sds_clock() -> dict[str, Any]:
 
 @mcp.tool(annotations=SAFE_CHANGE)
 async def sds_set_clock() -> dict[str, Any]:
-    """Set the scope's clock to this computer's current local time (the scope has no time-zone setting).
-    Returns the time before and after."""
+    """Set the scope's clock to this computer's current local time. The firmware has no time-zone command (it is a
+    front-panel setting only): the tool writes the date (`:SYSTem:DATE`) and the time (`:SYSTem:TIME`) exactly as
+    given, so the result is this computer's wall-clock time. Returns the time before and after."""
     return await _run(lambda s: s.set_clock())
 
 

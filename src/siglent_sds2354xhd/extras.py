@@ -377,7 +377,8 @@ class ExtrasMixin(AreasMixin):
         return {"date": self.query(":SYST:DATE?").strip(), "time": self.query(":SYST:TIME?").strip()}
 
     def set_clock(self, now: datetime | None = None) -> dict:
-        """Set the scope's date and time to the host's local time (or `now`). The scope has no time-zone setting."""
+        """Set the scope's date and time to the host's local time (or `now`), written as given. The firmware has no
+        time-zone command (front panel only)."""
         self._require_verified("system.set_clock")
         before = self.clock()
         now = now or datetime.now()

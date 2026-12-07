@@ -489,7 +489,7 @@ SPECS: dict[str, tuple[str, tuple[tuple[str, str, str, str, str], ...]]] = {
         ('threshold_source', 'THReshold:SOURce', 's', '', ''),
         ('threshold_type', 'THReshold:TYPE', 'e', 'PERCent|ABSolute', ''),
         ('threshold_absolute', 'THReshold:ABSolute', 'f3', '', ''),
-        ('threshold_percent', 'THReshold:PERCent', 'f3', '', ''),
+        ('threshold_percent', 'THReshold:PERCent', 'i3', '', ''),
     )),
     'measure.adv': ('MEASure:ADVanced', (
         ('statistics', 'STATistics', 'b', '', ''),

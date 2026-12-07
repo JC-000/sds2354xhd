@@ -57,3 +57,17 @@ class InstrumentUnresponsive(TransportError):
     the error queue, not `*IDN?`. Do not retry or try other spellings: on
     this unit a query for a disabled feature has hung it (display frozen, front
     panel dead) until it was forcibly powered off."""
+
+
+# ---- what to tell the user when the scope stops answering: ONE place (two distinct states have been observed)
+# UPDATE THIS when the recovery for state (b) is established (cable replug / power-cycle are being tested).
+USB_STUCK_RECOVERY = "not yet established: a USB cable replug and a power-cycle are being tested"
+
+
+def hang_guidance() -> str:
+    """Two different states have been seen on this unit; the message says how to tell them apart."""
+    return ("Treat it as hung: do not retry and send nothing else. Two states have been observed on this unit: (a) the display and clock "
+            "are frozen and the front panel is dead: only a forced power-off (holding the power button) recovered it, "
+            "a USB unplug did not; (b) the front panel still works but USB writes time out: the USB interface is "
+            f"stuck, and recovery for this state is {USB_STUCK_RECOVERY}. Ask the owner which one it is. Settings are "
+            "kept either way. After recovery run sds_health_check.")

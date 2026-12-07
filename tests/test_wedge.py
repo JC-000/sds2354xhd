@@ -424,3 +424,20 @@ def test_write_timeouts_in_the_session_sync_count_towards_the_latch(monkeypatch)
     assert srv._unresponsive and "not accepting commands" in srv._unresponsive
     with pytest.raises(ToolError, match="latched"):
         run_tool("sds_status", {})
+
+
+def test_first_write_timeout_inside_the_session_sync_already_carries_the_guidance(monkeypatch):
+    """Through the real connect(): the very first failure is not a raw 'USB write timed out'."""
+    import siglent_sds2354xhd.scope as scope_mod
+    from siglent_sds2354xhd.errors import WriteTimeout
+
+    fake = FakeScope()
+    _hang2(fake)
+    monkeypatch.setattr(scope_mod, "open_transport", lambda *a, **k: fake)
+    with pytest.raises(WriteTimeout) as ei:
+        with scope_mod.connect():
+            pass
+    msg = str(ei.value)
+    assert "not accepting commands" in msg and "do not retry" in msg
+    assert "front panel is dead" in msg and "front panel still works" in msg and "forced power-off" in msg
+    assert "not yet established" in msg  # the one place to update once the recovery for state (b) is known
