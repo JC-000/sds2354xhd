@@ -398,5 +398,5 @@ host's local wall-clock time is what is written. `sds_set_clock` is verified.
 
 ### Guide typo: serial bit order
 
-The programming guide lists the SPI/UART/I2S bit order as `{LSM|MSB}`; the unit answers `LSB` (and `LSM` is a typo). The field tables use
+The programming guide lists the SPI/UART/I2S bit order as `{LSM|MSB}`; the unit answers `LSB` for SPI and UART (both read on this unit; I2S was never read) and `LSM` is a typo. The field tables use
 `LSB|MSB`; `tests/test_surface.py` fails if `LSM` returns.
