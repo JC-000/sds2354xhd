@@ -496,11 +496,12 @@ hung the instrument, never sent.
 | dvm.config | unverified | :DVM extras: hold, alarm, autorange |
 | wavegen.config | unverified | C1:BSWV waveform, frequency, amplitude, offset |
 | wavegen.output | unverified | C1:OUTP ON|OFF (any state, including OFF); needs confirm_output_load to switch on |
-| query.advanced_value | unverified | :MEASure:ADVanced:P<n>:VALue? |
-| query.advanced_statistics | unverified | :MEASure:ADVanced:P<n>:STATistics? <type> |
+| query.advanced_value | verified | :MEASure:ADVanced:P<n>:VALue? answered a number in NR3 form (7.708E-04 on an open input) with measurement on, ADVanced mode, item on, source on |
+| query.advanced_statistics | verified | :MEASure:ADVanced:P<n>:STATistics? MEAN answered a number with more digits (8.93229E-04); other types not sent |
 | query.cursor_values | unverified | :CURSor:X1?/X2?/XDELta?/Y1?/Y2?/YDELta? (tested last; IXDelta?/MITem? never) |
 | query.mask_counts | unverified | :MTESt:COUNt? |
-| query.search_results | unverified | :SEARch:COUNt? and :SEARch:EVENt? |
-| query.history_frame | unverified | :HISTory:FRAMe? |
-| query.history_time | unverified | :HISTory:TIME? |
+| query.search_count | verified | :SEARch:COUNt? answered an integer (0 on an open input) with search on, EDGE mode, source on |
+| query.search_event | unverified | :SEARch:EVENt?: the guide defines it with the acquisition stopped; a flat trace may have no events (needs a signal) |
+| query.history_frame | verified | :HISTory:FRAMe? answered an integer with history on and the acquisition stopped |
+| query.history_time | verified | :HISTory:TIME? answered `HH: MM: SS. uuuuuu` WITH spaces after the colons; the driver strips them |
 | query.decode_result | unverified | :DECode:BUS<n>:RESult? |

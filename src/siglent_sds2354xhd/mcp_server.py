@@ -562,9 +562,10 @@ async def sds_mask_create(x_margin: float = Field(ge=0.08, le=4.0), y_margin: fl
 
 
 @mcp.tool(annotations=ACTION)
-async def sds_search_results() -> dict[str, Any]:
-    """Search event count and the central event index; refused unless search is on and its source channel is on."""
-    return await _run(lambda s: s.search_results())
+async def sds_search_results(include_event: bool = Field(default=False, description="Also the central event index (unverified: needs a signal and a stopped acquisition)")) -> dict[str, Any]:
+    """Search event count (verified on this unit) and, with include_event, the central event index (unverified); refused
+    unless search is on and its source channel is on."""
+    return await _run(lambda s: s.search_results(include_event=include_event))
 
 
 @mcp.tool(annotations=ACTION)

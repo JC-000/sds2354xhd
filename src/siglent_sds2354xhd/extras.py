@@ -306,16 +306,22 @@ class ExtrasMixin(AreasMixin):
         return self.area_config("mask_test")
 
     # ---------------------------------------------------- search and history
-    def search_results(self) -> dict:
-        """Event count and the central event index, asked for only while search is on, with a channel source on."""
-        self._require_verified("query.search_results")
+    def search_results(self, include_event: bool = False) -> dict:
+        """Event count (and, with `include_event`, the central event index, which is unverified: the guide defines it with the
+        acquisition stopped), asked for only while search is on, with a channel source on."""
+        self._require_verified("query.search_count")
+        if include_event:
+            self._require_verified("query.search_event")
         if not self._b(":SEAR?"):
             raise NotAllowed("search is switched off: its result queries can hang the scope")
         mode = canon_reply(self.query(":SEAR:MODE?"), ("EDGE", "SLOPe", "PULSe", "INTerval", "RUNT"))
         src = self.query(f":SEAR:{mode}:SOUR?").strip()  # the long spelling: INTerval has no 4-letter form
         if not self._source_on(src):
             raise NotAllowed(f"the search source {src!r} is not a channel that is on")
-        return {"mode": mode, "source": src, "count": int(self._f(":SEAR:COUN?")), "event": int(self._f(":SEAR:EVEN?"))}
+        out = {"mode": mode, "source": src, "count": int(self._f(":SEAR:COUN?"))}
+        if include_event:
+            out["event"] = int(self._f(":SEAR:EVEN?"))
+        return out
 
     def history_frames(self, frame: int | None = None, timestamp: bool = True) -> dict:
         """Number of the current history frame and its acquisition timestamp; only while history is on."""
@@ -331,7 +337,7 @@ class ExtrasMixin(AreasMixin):
             self.write(f":HISTory:FRAMe {int(frame)}")
         out: dict[str, Any] = {"frame": int(self._f(":HISTory:FRAMe?"))}
         if timestamp:
-            out["time"] = self.query(":HISTory:TIME?").strip()
+            out["time"] = re.sub(r"\s+", "", self.query(":HISTory:TIME?"))  # measured: "HH: MM: SS. uuuuuu", spaces inside
         return out
 
     # ------------------------------------------------------------- storage

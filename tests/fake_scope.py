@@ -487,7 +487,7 @@ class FakeScope(Transport):
             if not self._on("HISTORy"):
                 self._wedge("history frame/time/list query with history off (assumed)")
                 return None
-            return b"1\n" if n[1].startswith("FRAM") else b"07:48:09.253827\n"
+            return b"1\n" if n[1].startswith("FRAM") else b"07: 48: 09. 253827\n"
         if is_query and len(n) == 3 and n[0].startswith("DEC") and n[1].startswith("BUS") and n[2].startswith("RES"):
             if not self._on("DECode") or not self._on(f"DECode:BUS{digits[1]}"):
                 self._wedge("decode result query with decode off (assumed)")

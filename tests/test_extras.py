@@ -195,8 +195,7 @@ def test_self_calibration_is_withheld_whatever_the_flags_and_sends_nothing():
 def test_value_queries_are_refused_as_unverified_with_nothing_sent():
     fake, s = mk()
     fake.state["MTESt"] = fake.state["SEARch"] = fake.state["CURSor"] = True
-    for call in (lambda: s.advanced_values([1]), s.cursor_values, s.mask_counts, s.search_results, s.history_frames,
-                 lambda: s.decode_result(1)):
+    for call in (s.cursor_values, s.mask_counts, lambda: s.search_results(include_event=True), lambda: s.decode_result(1)):
         with pytest.raises(NotAllowed, match="unverified on this firmware"):
             call()
     assert fake.commands() == []
@@ -231,3 +230,15 @@ def test_wavegen_limits_confirmation_and_unverified_refusal():
     st = s.wavegen_config(output=True, confirm_output_load=True)
     assert st["output_on"] is True
     assert s.wavegen_config(output=False)["output_on"] is False
+
+
+def test_history_time_spaces_are_stripped_and_search_event_is_separate():
+    fake, s = mk(allow=True)
+    fake.generic[(("HISTORY", ""),)] = "ON"
+    assert s.history_frames()["time"] == "07:48:09.253827"  # the unit answers with spaces after the colons
+    fake.state["SEARch"] = True
+    assert "event" not in s.search_results() and s.search_results(include_event=True)["event"] == 1
+    s2 = Scope(fake, sleep=lambda x: None)
+    assert s2.search_results()["count"] == 3  # the count is verified on the unit: no live-test switch
+    with pytest.raises(NotAllowed, match="query.search_event"):
+        s2.search_results(include_event=True)

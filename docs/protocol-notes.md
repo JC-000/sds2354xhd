@@ -438,3 +438,22 @@ and the IIC SCL and SDA thresholds read 0.041 V afterwards). Switching the proto
 `:DECode:BUS1:UART:RXTHreshold 2.0E-01` (and TX) with decode OFF was accepted and ignored (read back 0.041 V): decode setters are ignored while decode is off,
 like every other mode setter. Cause unknown; it looks like an automatic threshold. `sds_decode` therefore reports the thresholds read back, with a note, after it
 enables decode, a bus or a protocol. The IIC thresholds were left as they are (no unreviewed setter was sent).
+
+### First computed-value queries (measured on hardware, features on, gates read just before)
+
+With the feature on, in the matching mode and with the source channel on, on an open input, each followed by `*IDN?` and an empty error queue:
+- `:MEASure:ADVanced:P1:VALue?` -> `7.708E-04` (a number); `:MEASure:ADVanced:P1:STATistics? MEAN` -> `8.93229E-04` (a number, more digits; only MEAN was sent).
+- `:SEARch:COUNt?` -> `0` (an integer, EDGE mode). `:SEARch:EVENt?` was not sent (the guide defines it with the acquisition stopped; a flat trace may have no events).
+- `:HISTory:FRAMe?` -> an integer (acquisition stopped, history on); `:HISTory:TIME?` -> `HH: MM: SS. uuuuuu` with spaces after the colons (the driver strips them).
+  `:TRIG:STOP` and `:TRIG:RUN` through the runner: the acquisition was running again afterwards (status Auto).
+- `:MTESt:COUNt?` was **not** sent: `:MTESt:OPERate ON` was accepted and ignored (read back OFF) even with mask test on, so its gate (operate on) could not be met. It needs a
+  mask (or a signal) first. Cursor values, decode result and `:SEARch:EVENt?` remain unverified.
+- Setters accepted but ignored even with the feature on: `:MTESt:FUNCtion:FTH ON`, `:MTESt:OPERate ON`, the search PULSe and RUNT polarity; rejected with `-200`: `:MTESt:FUNCtion:COF ON`.
+  These need a signal or a precondition not known yet.
+- FFT stage (F1 on, operation FFT, 14 fields, FILTer, back): no slowdown, health checks 4-16 ms.
+
+### Recall factory default as the baseline (measured on hardware)
+
+After `:RECall:FDEFault`: trigger EDGE/AUTO, 20M, 2 GSa/s, C1 on and C2-C4 off, every feature off, generator output OFF. Date and time **survived** the default (no jump). The display
+settings and the buzzer/screen saver were unchanged (as measured before). The IIC decode thresholds returned from 0.041 V to 0.2 V; the UART decode thresholds stayed at 0.041 V
+(UART RX and TX), so the threshold side effect partly survives a default.
