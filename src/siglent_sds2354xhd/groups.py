@@ -149,7 +149,13 @@ class GroupMixin:
                 raise ValueError(f"{f.key} must be a number")
             return fmt_num(float(value))
         if k == "e":
-            return choose(value, f.options, f.key)
+            from .status import blocked_option
+
+            opt = choose(value, f.options, f.key)
+            if blocked_option(opt):
+                raise NotAllowed(f"{gname} {f.key}: {opt} implies hardware, an input or an option this unit does not "
+                                 "have (or needs the user's confirmation, as 50 ohm does): refused")
+            return opt
         if k == "f3":
             vals = value.split(",") if isinstance(value, str) else (list(value) if isinstance(value, (list, tuple)) else [value])
             if len(vals) != 3:

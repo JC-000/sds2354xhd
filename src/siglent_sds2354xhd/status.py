@@ -141,3 +141,20 @@ def doc() -> str:
 
 if __name__ == "__main__":
     print(doc(), end="")
+
+
+# Enum options that mean hardware, inputs or options this unit lacks, or that need the user's confirmation
+# (50 ohm). The settings engine refuses them on every tool and the live-test runner never synthesises them.
+# Deny by meaning: a test walks every enum in specs.py against this.
+import re as _re
+
+BLOCKED_OPTION = _re.compile(
+    r"^(D\d+|ZD\d*|ZD0_ZD15|D0_D15|EX5?|EXT\d*|EXTERNAL|LINE|FIFT\w*|50(OHM)?|DIGITAL|HISTOGRAM|"
+    r"FLEXRAY|CANFD|IIS|M1553|SENT|MANCHESTER|A429|CUSTOM)$", _re.I)
+
+
+def blocked_option(opt: object) -> bool:
+    """True for an option that implies hardware or an input the unit does not have (digital channels, the
+    external trigger input and the AC line, the 50 ohm input, option-gated protocols)."""
+    text = str(opt).strip()
+    return bool(BLOCKED_OPTION.match(text))

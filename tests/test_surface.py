@@ -187,3 +187,33 @@ def test_threshold_settings_have_the_arity_the_unit_answers():
         s.area_config("measure_setup", settings={"threshold_percent": [90, 10]})
     s.area_config("measure_setup", settings={"threshold_percent": [80, 45, 10]})
     assert ":MEASure:THReshold:PERCent 8.000000000E+01,4.500000000E+01,1.000000000E+01" in fake.commands()
+
+
+def test_blocked_options_cover_every_hardware_implying_enum_value_in_the_specs():
+    import re
+
+    from siglent_sds2354xhd.groups import group
+    from siglent_sds2354xhd.specs import SPECS
+    from siglent_sds2354xhd.status import blocked_option
+
+    meaning = re.compile(r"(^D\d|^ZD|EXT|^EX5?$|^LINE$|FIFT|^50(OHM)?$|DIGITAL|HISTOGRAM|FLEXRAY|CANFD|^IIS$|M1553|SENT|MANCHESTER|A429)", re.I)
+    blocked, missed = [], []
+    for name in SPECS:
+        for f in group(name).fields:
+            for o in f.options:
+                if blocked_option(o):
+                    blocked.append((name, f.key, o))
+                elif meaning.search(o):
+                    missed.append((name, f.key, o))
+    assert not missed, missed
+    assert ("trigger.edge", "impedance", "FIFTy") in blocked  # the 50 ohm input of the external trigger
+
+
+def test_a_setter_naming_a_blocked_option_is_refused_unsent_even_in_live_test_mode():
+    fake, s = mk()
+    s.allow_unverified = True
+    with pytest.raises(NotAllowed, match="50 ohm|hardware"):
+        s.trigger_config(type="EDGE", settings={"impedance": "FIFTy"})
+    with pytest.raises(NotAllowed, match="hardware"):
+        s.decode_config(1, protocol="FLEXray")
+    assert fake.writes() == []
