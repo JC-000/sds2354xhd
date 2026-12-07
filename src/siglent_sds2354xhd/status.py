@@ -190,3 +190,41 @@ def blocked_option(opt: object) -> bool:
     external trigger input and the AC line, the 50 ohm input, option-gated protocols)."""
     text = str(opt).strip()
     return bool(BLOCKED_OPTION.match(text))
+
+# stage 6 live run (accepted, read back, health ok, original restored); generated from the run records
+_STAGE6_VERIFIED: dict[str, set[str]] = {
+    'trigger.can': ['baud', 'condition', 'dat2', 'data', 'id', 'source', 'threshold'],
+    'trigger.dropout': ['coupling', 'hldevent', 'hldtime', 'holdoff', 'hstart', 'level', 'nreject', 'slope', 'source', 'time', 'type'],
+    'trigger.iic': ['address', 'condition', 'dat2', 'data', 'dlength', 'limit', 'rwbit', 'sclsource', 'sclthreshold', 'sdathreshold'],
+    'trigger.interval': ['coupling', 'hldevent', 'hldtime', 'holdoff', 'hstart', 'level', 'limit', 'nreject', 'slope', 'source', 'tlower', 'tupper'],
+    'trigger.lin': ['baud', 'condition', 'dat2', 'data', 'error_checksum', 'error_dlength', 'error_id', 'error_parity', 'error_sync', 'id', 'source', 'standard', 'threshold'],
+    'trigger.nedge': ['edge', 'hldevent', 'hldtime', 'holdoff', 'idle', 'level', 'nreject', 'slope', 'source'],
+    'trigger.qualified': ['elevel', 'eslope', 'esource', 'limit', 'qlevel', 'qsource', 'tlower', 'tupper', 'type'],
+    'trigger.runt': ['coupling', 'hldevent', 'hldtime', 'hlevel', 'holdoff', 'hstart', 'limit', 'llevel', 'nreject', 'polarity', 'source', 'tlower', 'tupper'],
+    'trigger.shold': ['csource', 'cthreshold', 'dthreshold', 'level', 'limit', 'slope', 'tlower', 'tupper', 'type'],
+    'trigger.spi': ['bitorder', 'clksource', 'clkthreshold', 'csthreshold', 'cstype', 'dlength', 'latchedge', 'misothreshold', 'mosithreshold', 'ncsthreshold', 'ttype'],
+    'trigger.uart': ['baud', 'bitorder', 'condition', 'data', 'dlength', 'idle', 'limit', 'parity', 'rxsource', 'rxthreshold', 'stop', 'txthreshold'],
+    'trigger.video': ['field', 'frate', 'interlace', 'lcnt', 'level', 'line', 'source', 'standard', 'sync'],
+    'trigger.window': ['coupling', 'hldevent', 'hldtime', 'hlevel', 'holdoff', 'hstart', 'llevel', 'nreject', 'source', 'type'],
+}
+_STAGE6_SAME_VALUE_ONLY: dict[str, set[str]] = {
+    'trigger.can': ['baud', 'dat2', 'data', 'id', 'source', 'threshold'],
+    'trigger.dropout': ['hldevent', 'hldtime', 'level', 'source', 'time'],
+    'trigger.iic': ['address', 'dat2', 'data', 'dlength', 'sclsource', 'sclthreshold', 'sdathreshold'],
+    'trigger.interval': ['hldevent', 'hldtime', 'level', 'source', 'tlower', 'tupper'],
+    'trigger.lin': ['baud', 'dat2', 'data', 'error_dlength', 'error_id', 'id', 'source', 'threshold'],
+    'trigger.nedge': ['edge', 'hldevent', 'hldtime', 'idle', 'level', 'source'],
+    'trigger.qualified': ['elevel', 'esource', 'qlevel', 'qsource', 'tlower', 'tupper', 'type'],
+    'trigger.runt': ['hldevent', 'hldtime', 'hlevel', 'llevel', 'source', 'tlower', 'tupper'],
+    'trigger.shold': ['csource', 'cthreshold', 'dthreshold', 'tlower', 'tupper'],
+    'trigger.spi': ['clksource', 'clkthreshold', 'csthreshold', 'cstype', 'dlength', 'misothreshold', 'mosithreshold', 'ncsthreshold'],
+    'trigger.uart': ['baud', 'data', 'dlength', 'rxsource', 'rxthreshold', 'stop', 'txthreshold'],
+    'trigger.video': ['lcnt', 'level', 'line', 'source'],
+    'trigger.window': ['hldevent', 'hldtime', 'hlevel', 'llevel', 'source'],
+}
+for _g, _ks in _STAGE6_VERIFIED.items():
+    VERIFIED.setdefault(_g, set()).update(_ks)
+for _g, _ks in _STAGE6_SAME_VALUE_ONLY.items():
+    for _k in _ks:
+        NOTES.setdefault((_g, _k), "verified with a same-value write only")
+NOTES[('trigger.video', 'fcnt')] = "accepted but read back unchanged (ignored in the found state, e.g. a custom-only setting): not verified"

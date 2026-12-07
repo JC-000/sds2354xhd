@@ -409,3 +409,14 @@ option setter of a feature that is off is accepted and ignored. The sequence for
 and settings, then restore the settings, then switch it off. The first stage-4 plan had the operation before the switch and stopped at its
 gate (nothing but F1 left on, restored by the plan's own `:FUNCtion1 OFF`). The stage-5 (decode) plan has the same flaw (protocol and format
 before decode and the bus are on) and was not run.
+
+### Stage 6 outcome: the 13 standard trigger types (measured on hardware)
+
+INTerval, RUNT, WINDow, DROPout, VIDeo, QUALified, NEDGe, SHOLd, IIC, SPI, UART, LIN, CAN: each type was selected, its settings were read, written
+(a different value where there is a choice, otherwise the same value), read back, restored, and the type returned to EDGE; `*IDN?` and the error
+queue were checked after every setter. No rejection, no hang, no side effect at the end of any run (trigger type EDGE, C2-C4 off, 20M / 2 GSa/s).
+Accepted but ignored: `:TRIGger:VIDeo:FCNT` (a custom-standard setting, unchanged under NTSC). Skipped by the runner because the value had changed
+since the plan was made: `:TRIGger:NEDGe:HSTart` (it read LAST_TRIG after the hold-off mode had been toggled EVENts and back to OFF earlier in the
+same run, then read ACQ_START again at the end of the run; the hold-off start looks coupled to the hold-off mode). Settings that were written with
+their own value only are marked as such in docs/surface-status.md. Sources that were off (C2-C4: IIC SDA, SPI MISO/MOSI/CS/NCS, UART TX, SHOLd DSource)
+were not written.
