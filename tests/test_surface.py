@@ -232,3 +232,11 @@ def test_the_guides_lsm_typo_is_not_in_the_field_tables():
     assert group("trigger.uart").field("bitorder").options == ("LSB", "MSB")
     fake, s = mk()
     assert s.trigger_config(type="UART")["settings"]["bitorder"] in ("LSB", "MSB")
+
+
+def test_decode_enable_result_carries_the_threshold_note_and_the_read_back_settings():
+    fake, s = mk()
+    s.allow_unverified = True
+    out = s.decode_config(1, enabled=True, decode_enabled=True, protocol="UART")
+    assert "thresholds" in out["note"] and "0.041" in out["note"]
+    assert "rxthreshold" in out["buses"][0]["settings"]

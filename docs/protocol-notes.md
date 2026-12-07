@@ -430,3 +430,11 @@ settings; decode on, bus 1 on, protocol UART, format HEX and the UART settings: 
 **Side effect:** switching decode and bus 1 on and the protocol to UART rewrote the decode thresholds of bus 1 from 0.2 V to 0.041 V (UART RX/TX and
 IIC SCL/SDA read 0.041 V afterwards), and restoring the protocol and switching decode off did not undo it; the stage stopped at its end-of-stage
 re-read with that as LEFT CHANGED. The threshold steps of the plan were skipped (the values had changed since the plan).
+
+### Decode thresholds (measured side effect, precise statement)
+
+With nothing on the inputs, switching decode on, bus 1 on and the protocol to UART rewrote the decode thresholds of bus 1 from 0.2 V to 0.041 V (UART RX and TX,
+and the IIC SCL and SDA thresholds read 0.041 V afterwards). Switching the protocol back to IIC and decode and the bus off did not undo it. Sending the plan's own
+`:DECode:BUS1:UART:RXTHreshold 2.0E-01` (and TX) with decode OFF was accepted and ignored (read back 0.041 V): decode setters are ignored while decode is off,
+like every other mode setter. Cause unknown; it looks like an automatic threshold. `sds_decode` therefore reports the thresholds read back, with a note, after it
+enables decode, a bus or a protocol. The IIC thresholds were left as they are (no unreviewed setter was sent).

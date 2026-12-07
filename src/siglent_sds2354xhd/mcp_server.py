@@ -406,7 +406,9 @@ async def sds_decode(
     """Configure one serial decode bus: on/off, protocol, number format, per-protocol settings (sources,
     thresholds, baud rate, ...), and the event list view. Returns the decode state read back. Changes are
     only possible for settings verified on this unit (docs/surface-status.md); until then this tool reports
-    them as unverified and sends nothing."""
+    them as unverified and sends nothing. Side effect seen on this unit: enabling decode, a bus and the UART protocol
+    rewrote the decode thresholds (0.2 V to 0.041 V on an open input) and switching back did not undo it; the result
+    carries a note and the thresholds read back, check them. Setters of decode settings are ignored while decode is off."""
     return await _run(lambda s: s.decode_config(bus, enabled=enabled, protocol=protocol, format=format,
                                                 settings=settings, list_view=list_view,
                                                 decode_enabled=decode_enabled))

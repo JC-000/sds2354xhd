@@ -113,7 +113,13 @@ class SurfaceMixin(GroupMixin):
             self.write(f":DEC:BUS{n} OFF")
         if list_view is not None:
             self.write(f":DEC:LIST {lv}")
-        return self.decode_state()
+        st = self.decode_state()
+        if enabled or decode_enabled or protocol is not None:
+            st["note"] = ("measured on this unit: switching decode and a bus on and the protocol to UART rewrote the decode "
+                          "thresholds from 0.2 V to 0.041 V on an open input, and switching back did not undo it (cause unknown, "
+                          "it looks like an automatic threshold); the thresholds in `settings` are the values read back now. "
+                          "Decode threshold setters are ignored while decode is off")
+        return st
 
     def decode_result(self, bus: int, max_chars: int = 4000) -> dict:
         """The decoded frames of a bus. Asked for only while decode is on, the bus is on, it has a
