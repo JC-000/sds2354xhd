@@ -26,32 +26,95 @@ def test_measure_returns_error_text_as_invalid_not_as_a_value():
     assert out["settled"] is False and any("error text" in n for n in out["notes"])
 
 
-def test_measure_after_a_setting_change_waits_for_two_new_acquisitions():
-    fake, s = mk()
+def vmk(lag=0.0, jitter=True):
+    """A scope with a virtual clock: sleeps advance the fake's time, the measurement lag model runs without waiting."""
+    fake = FakeScope()
+    fake.measure_lag_s, fake.measure_jitter = lag, jitter
+    s = Scope(fake, sleep=fake.advance, wallclock=fake.now, liveness_timeout=0.01)
+    return fake, s
+
+
+def test_measure_after_a_change_waits_the_settle_time_and_reports_its_evidence():
+    fake, s = vmk(lag=1.0)
+    s.set_channel(1, scale=0.5)
+    t0 = fake.now()
+    out = s.measure("C1", ["PKPK"], enable=True)
+    assert fake.now() - t0 >= 1.5  # it waited out the settle time
+    assert out["settled"] is True and "readout was updating" in out["evidence"] and out["notes"] == []
+    again = s.measure("C1", ["PKPK"], enable=True)  # confirmed once: a single read afterwards
+    assert again["settled"] is True and "confirmed updating" in again["evidence"]
+
+
+def test_a_readout_that_is_still_stale_is_reported_unsettled_and_later_calls_can_settle_it():
+    fake, s = vmk(lag=4.0)  # longer than the settle time plus the re-read interval
     s.set_channel(1, scale=0.5)
     out = s.measure("C1", ["PKPK"], enable=True)
-    assert out["settled"] is True and not out["invalid"]
-    assert any(0 < x <= 1.5 for x in s.sleeps)  # it waited out the settle time since the change
-    assert sum(c.startswith(":ACQ:NUMACq?") for c in fake.commands()) >= 3  # polled for fresh acquisitions
-    n = len(fake.commands())
-    s.measure("C1", ["PKPK"], enable=True)  # a later call without a change does not poll
-    assert not any(c.startswith(":ACQ:NUMACq?") for c in fake.commands()[n:])
+    assert out["settled"] is False and "not evidence of freshness" in out["evidence"]
+    assert any("can lag for several seconds" in n for n in out["notes"])
+    fake.advance(4.0)
+    assert s.measure("C1", ["PKPK"], enable=True)["settled"] is True
 
 
 def test_measure_with_a_stopped_acquisition_after_a_change_says_it_may_be_stale():
-    fake, s = mk()
+    fake, s = vmk(lag=0.5)
     s.set_channel(1, scale=0.5)
     s.stop()
     out = s.measure("C1", ["PKPK"], enable=True)
-    assert out["settled"] is False and any("stopped" in n for n in out["notes"])
+    assert out["settled"] is False and "stopped" in out["evidence"]
 
 
-def test_measure_that_repeats_its_value_right_after_a_change_is_flagged():
+def test_no_recent_change_means_a_single_read_and_no_wait():
+    fake, s = vmk(lag=3.0)
+    t0 = fake.now()
+    out = s.measure("C1", ["PKPK"], enable=True)
+    assert fake.now() == t0 and out["settled"] is True and "no setting change" in out["evidence"]
+
+
+# ---------------------------------------- B-1: the settle state lives where every session and process can see it
+def test_a_fresh_scope_per_call_still_waits_after_a_change_made_by_another():
+    fake, a = vmk(lag=1.0)
+    a.set_channel(1, scale=0.5)
+    b = Scope(fake, sleep=fake.advance, wallclock=fake.now, liveness_timeout=0.01)  # a new session, as every tool call is
+    t0 = fake.now()
+    out = b.measure("C1", ["PKPK"], enable=True)
+    assert fake.now() - t0 >= 1.5 and out["settled"] is True
+
+
+def test_the_settle_state_is_shared_across_processes(tmp_path):
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    tests = Path(__file__).parent
+    code = ("from fake_scope import FakeScope\nfrom siglent_sds2354xhd.scope import Scope\n"
+            "Scope(FakeScope(), sleep=lambda x: None).set_channel(1, scale=0.5)\n")
+    env = {**__import__("os").environ, "PYTHONPATH": f"{tests}:{tests.parent / 'src'}"}  # SDS2354XHD_LOCK is already the test's
+    subprocess.run([sys.executable, "-c", code], cwd=tests, env=env, check=True, timeout=60)
     fake, s = mk()
-    s.measure("C1", ["PKPK"], enable=True)
-    s.set_channel(1, scale=0.5)
-    out = s.measure("C1", ["PKPK"], enable=True)  # the fake answers the same text again
-    assert out["settled"] is False and any("identical to the previous call" in n for n in out["notes"])
+    assert s._recently_changed() is True  # a different process changed the scale moments ago
+    assert s.measure("C1", ["PKPK"], enable=True)["evidence"]
+
+
+def test_through_the_mcp_layer_each_call_gets_a_new_scope_and_still_waits(monkeypatch):
+    import asyncio
+    from contextlib import contextmanager
+
+    import siglent_sds2354xhd.mcp_server as srv
+
+    fake = FakeScope()
+    fake.measure_lag_s, fake.measure_jitter = 1.0, True
+
+    @contextmanager
+    def connect(**kw):
+        yield Scope(fake, sleep=fake.advance, wallclock=fake.now, liveness_timeout=0.01)  # a NEW Scope per tool call
+
+    monkeypatch.setattr(srv, "connect", connect)
+    monkeypatch.setattr(srv, "_unresponsive", None)
+    asyncio.run(srv.mcp.call_tool("sds_set_channel", {"channel": 1, "scale": 0.5}))
+    t0 = fake.now()
+    res = asyncio.run(srv.mcp.call_tool("sds_measure", {"enable": True}))
+    out = res.structured_content or __import__("json").loads(res.content[0].text)
+    assert fake.now() - t0 >= 1.5 and out["settled"] is True and "readout was updating" in out["evidence"]
 
 
 # ----------------------------------------------------------------------- B2 acquisition settling

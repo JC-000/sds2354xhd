@@ -285,7 +285,7 @@ async def sds_set_timebase(
 async def sds_set_acquisition(
     type: Literal["NORMal", "PEAK", "AVERage", "ERES"] | None = None,
     average_count: int | None = Field(default=None, description="With type AVERage: 4 16 32 64 128 256 512 1024 2048 4096 8192 (default 16)"),
-    eres_bits: float | None = Field(default=None, description="With type ERES: 0.5 to 3.0 in steps of 0.5 were observed; 3.5 and 4.0 were coerced to 3.0 at 2 GSa/s (the result says coerced; the limit may depend on the sample rate). Default 1.0"),
+    eres_bits: float | None = Field(default=None, description="With type ERES: 0.5, 1.0, 2.0, 2.5 and 3.0 were accepted as asked; 4.0 was coerced to 3.0 at 2 GSa/s (the result says coerced; the limit may depend on the sample rate); 1.5 and 3.5 were never tried. Default 1.0"),
     memory_depth: str | None = Field(default=None, description="For example 2M or 20M"),
     interpolation: bool | None = None,
     sequence: bool | None = None,

@@ -477,10 +477,10 @@ About 6 400 driver operations, no hang. Facts that changed the driver (details a
 
 - **Simple measurements lag a setting change.** After a vertical-scale change the first `measure()` call returned the previous range's values in 12 of 12 cases;
   `:MEAS:SIMP:VAL?` also answers error text instead of a number (`The number of measurements is zero`), and in the lag experiment the same values
-  (`5.208E-02`, `6.1078E-03`) came back unchanged for 8 s while the acquisition was running. The driver therefore (chosen mechanism): marks every
-  setting change it makes; the next measurement waits, bounded to about 3 s, until two NEW acquisitions have completed (`:ACQ:NUMACq?` advances),
-  reports error text as `invalid` (value null), flags a value identical to the previous call right after a change, and returns `settled: false` with a
-  note when it cannot confirm freshness (acquisition stopped, counter not advancing).
+  (`5.208E-02`, `6.1078E-03`) came back unchanged for 8 s while the acquisition was running. The acquisition counter is no evidence of freshness (stale values were seen
+  0.3 s after two new acquisitions). The driver marks every change it makes in a state file shared by all sessions and processes; a measurement within 10 s of a change waits
+  1.5 s, reads twice 0.4 s apart and reports `settled: true` only when the values changed between the reads, otherwise `settled: false` with the note that the readout can lag
+  for several seconds; error text is returned as `invalid` (value null).
 - **`:ACQ:SRAT?` and `:ACQ:POIN?` are stale for about 1-1.5 s after a memory-depth change even after `*OPC?`** (38 of 48 accepted changes). Settled values satisfy
   rate = min(max rate, depth / window) and points = min(depth, rate x window) (window = 10 divisions, max rate 2 GSa/s, or 1 GSa/s with the slow channel
   combinations). `set_acquisition` polls (3 s bound) until they do and returns `settled: false` otherwise; `fetch_waveform` refuses to size pages from values read

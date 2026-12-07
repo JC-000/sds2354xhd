@@ -41,6 +41,7 @@ from .scpi import (MEASURE_ITEMS, ScpiError, canon_reply, choose, fmt_num, onoff
                    parse_float, parse_float_or_none, parse_int, quote, unquote)
 
 from .extras import ExtrasMixin
+from .state import SharedState
 from .transport import Transport, open_transport
 from .wavedesc import decode_preamble
 from .waveform import Waveform, decode_samples
@@ -77,6 +78,8 @@ DEPTHS_SLOW = ("10k", "100k", "1M", "10M")  # C1+C2, C3+C4, or three or four cha
 FAST_PAIRS = ((1, 3), (2, 4), (1, 4), (2, 3))
 ACQ_SETTLE_S = 3.0  # :ACQ:SRAT? / :ACQ:POIN? lag a depth change by 1-1.5 s even after *OPC? (38 of 48 cases)
 RECENT_CHANGE_S = 5.0  # a setting changed by this driver less than this long ago may not have reached the readings yet
+MEASURE_LAG_WINDOW_S = 10.0  # after a change the readout can lag for several seconds (stale for 8 s in one experiment)
+MEASURE_REREAD_S = 0.4  # a second read this long after the first: values that do not change between reads are not evidence of freshness
 MEASURE_SETTLE_S = 1.5  # live check: a measurement 0.3 s after a range change still showed the previous range's values
 DVM_SETTLE_S = 1.5  # the DVM reading lags a mode change by about 1 s
 TIMEBASE_MIN = 1e-9  # 1 ns/div, the smallest the unit offers
@@ -226,10 +229,8 @@ class Scope(ExtrasMixin):
     _last_token: int = field(default=0, init=False, repr=False)
     sync_mode: str = field(default_factory=lambda: os.environ.get("SDS2354XHD_SYNC", "auto").strip().lower())
     sync_info: dict = field(default_factory=dict, init=False)
-    _acq_changed_at: float | None = field(default=None, init=False, repr=False)  # last driver change that affects the acquisition
-    _run_at: float | None = field(default=None, init=False, repr=False)
-    _meas_pending: bool = field(default=False, init=False, repr=False)  # a change not yet followed by a confirmed fresh acquisition
-    _last_measure: dict = field(default_factory=dict, init=False, repr=False)
+    wallclock: Callable[[], float] = field(default=time.time, repr=False)  # wall clock for the shared settle state (tests inject one)
+    _shared: SharedState | None = field(default=None, init=False, repr=False)
     # Live-test switch (status.py): lets the spec-driven setters that are not yet verified be sent. No tool
     # sets it; known-hang setters stay refused regardless.
     allow_unverified: bool = field(default=False, init=False)
@@ -659,7 +660,7 @@ class Scope(ExtrasMixin):
     # --------------------------------------------------- acquisition control
     def run(self) -> None:
         self.write(":TRIG:RUN")  # measured: status goes to Auto
-        self._run_at = time.monotonic()
+        self._state().update(run_at=self.wallclock())
 
     def stop(self) -> None:
         self.write(":TRIG:STOP")  # measured: status goes to Stop
@@ -713,13 +714,22 @@ class Scope(ExtrasMixin):
         self.slow_write(":AUToset")  # measured: accepted, *OPC? waits 3.5 s, no error
 
     # ------------------------------------------------ settling of readings after a change
+    def _state(self) -> SharedState:
+        if self._shared is None:
+            self._shared = SharedState()
+        return self._shared
+
     def _mark_changed(self) -> None:
-        """Remember that a setting that affects the acquisition or the measurements was just changed."""
-        self._acq_changed_at = time.monotonic()
-        self._meas_pending = True
+        """Remember, for every later session and process, that a setting that affects the acquisition or the measurements was just changed."""
+        self._state().update(changed_at=self.wallclock(), meas_pending=True)
 
     def _recently_changed(self, within: float = RECENT_CHANGE_S) -> bool:
-        return self._acq_changed_at is not None and time.monotonic() - self._acq_changed_at < within
+        ca = self._state().read().get("changed_at")
+        return isinstance(ca, (int, float)) and abs(self.wallclock() - ca) < within  # a clock step either way counts as recent
+
+    def _run_recent(self, within: float = 30.0) -> bool:
+        ra = self._state().read().get("run_at")
+        return isinstance(ra, (int, float)) and 0 <= self.wallclock() - ra < within
 
     def _on_channels(self) -> list[int]:
         return [n for n in CHANNELS if self._channel_on(n)]
@@ -937,7 +947,7 @@ class Scope(ExtrasMixin):
         """Acquisition type, memory depth, interpolation, sequence mode. Measured on the
         instrument: `AVERage` and `ERES` are rejected (-200) without their argument and read back
         as `AVERage,16` / `ERES,1.0`, so the driver always sends one: `average_count` (default 16,
-        one of 4 16 32 ... 8192) and `eres_bits` (default 1.0; 0.5 to 3.0 observed, 3.5 and 4.0 were coerced to 3.0 at 2 GSa/s: the result says `coerced`). Memory depth (checked against the channels that are on; text like
+        one of 4 16 32 ... 8192) and `eres_bits` (default 1.0; 0.5, 1.0, 2.0, 2.5 and 3.0 were accepted as asked, 4.0 was coerced to 3.0 at 2 GSa/s, 1.5 and 3.5 were never tried: the result says `coerced`). Memory depth (checked against the channels that are on; text like
         `2M` or `20M`; `2M`, `20M` accepted, `20M` and `10M` seen) is waited on with `*OPC?` (about
         0.9 s); `:ACQ:SEQ` and `:ACQ:SEQ:COUN` are accepted."""
         cmds: list[str] = []
@@ -1094,7 +1104,7 @@ class Scope(ExtrasMixin):
         values: dict[str, float | None] = {}
         raw: dict[str, str] = {}
         invalid: dict[str, str] = {}
-        settled, mnotes = True, []
+        settled, mnotes, evidence = True, [], ""
         switched: list[str] = []
         try:
             if original.upper() != src:
@@ -1102,19 +1112,38 @@ class Scope(ExtrasMixin):
             for name in names:
                 self.write(f":MEAS:SIMP:ITEM {name},ON")
                 switched.append(name)
-            settled, mnotes = self._await_fresh_measurement()
-            for name in names:
-                text = self.query(f":MEAS:SIMP:VAL? {name}")
-                raw[name] = text
-                values[name] = parse_float_or_none(text)
-                if values[name] is None and re.search(r"[A-Za-z]{3,}", text):
-                    invalid[name] = text.strip()  # measured: "The number of measurements is zero" and similar
-                prev = self._last_measure.get((src, name))
-                if self._recently_changed(10.0) and prev is not None and prev == text and name not in invalid:
+            st_ = self._state().read()
+            recent = bool(st_.get("meas_pending")) and self._recently_changed(MEASURE_LAG_WINDOW_S)
+            if recent:
+                wait = MEASURE_SETTLE_S - (self.wallclock() - st_["changed_at"])
+                if wait > 0:
+                    self.sleep(wait)  # measured: values read 0.3 s after a range change were still the previous range's
+            values, raw, invalid = self._read_items(names)
+            if not recent:
+                changed = self._recently_changed(MEASURE_LAG_WINDOW_S)
+                evidence = ("the readout was confirmed updating after the last setting change (a single read)" if changed else
+                            f"no setting change by this driver in the last {MEASURE_LAG_WINDOW_S:g} s (a single read)")
+            else:
+                stopped = self.trigger_status().strip().lower() in ("stop", "fstop")
+                self.sleep(MEASURE_REREAD_S)
+                v2, r2, inv2 = self._read_items(names)
+                differs = any(v2[n] is not None and values[n] is not None and v2[n] != values[n] for n in names)
+                values, raw, invalid = v2, r2, inv2
+                if stopped:
                     settled = False
-                    mnotes.append(f"{name}: identical to the previous call right after a setting change: the scope may be "
-                                  "showing a stale value")
-                self._last_measure[(src, name)] = text
+                    evidence = "the acquisition is stopped after a setting change: the readout may describe the record from before it"
+                elif differs and not invalid:
+                    settled = True
+                    self._state().update(meas_pending=False)
+                    evidence = (f"waited out the {MEASURE_SETTLE_S:g} s settle time and the values changed between two reads "
+                                f"{MEASURE_REREAD_S:g} s apart (the readout was updating)")
+                else:
+                    settled = False
+                    evidence = ("two reads right after a setting change did not show an updating readout (identical values or error "
+                                "text): not evidence of freshness")
+                if not settled:
+                    mnotes.append("this firmware's measurement readout can lag for several seconds after a range change: read again "
+                                  "in a few seconds before trusting these values")
         except BaseException as e:
             problems = self._restore_measure(original, src, turned_on, [] if leave_on else switched)
             if problems:
@@ -1126,28 +1155,19 @@ class Scope(ExtrasMixin):
             mnotes.append("some items returned error text instead of a measurement: they are in `invalid` and their value is null "
                           "(measured: the scope answers this for a while after a range change)")
         return {"source": src, "values": values, "raw": raw, "invalid": invalid, "settled": settled and not invalid,
-                "notes": mnotes, "items_left_on": left_on, "restore_problems": problems, "partial_restore": bool(problems)}
+                "evidence": evidence, "notes": mnotes, "items_left_on": left_on, "restore_problems": problems, "partial_restore": bool(problems)}
 
-    def _await_fresh_measurement(self) -> tuple[bool, list[str]]:
-        """After a setting change by this driver, measurements keep showing the previous range's values for seconds (measured:
-        12 of 12 first calls; and still one 0.3 s after a change in the live check). Wait until MEASURE_SETTLE_S has passed since
-        the change and, bounded, until two NEW acquisitions have completed; if the acquisition is stopped or never
-        advances, say the values may belong to the record before the change."""
-        if not self._meas_pending or not self._recently_changed():
-            return True, []
-        wait = MEASURE_SETTLE_S - (time.monotonic() - (self._acq_changed_at or 0.0))
-        if wait > 0:
-            self.sleep(wait)  # measured: values read 0.3 s after a range change were still the previous range's
-        status = self.trigger_status().strip().lower()
-        if status in ("stop", "fstop"):
-            return False, ["the acquisition is stopped: the measurements may describe the record from before the last setting change"]
-        first = parse_int(self.query(":ACQ:NUMACq?"))
-        for _ in range(16):
-            if parse_int(self.query(":ACQ:NUMACq?")) >= first + 2:
-                self._meas_pending = False
-                return True, []
-            self.sleep(0.2)
-        return False, ["fewer than two new acquisitions completed within 3 s of the last setting change: the values may be stale"]
+    def _read_items(self, names: list[str]) -> tuple[dict, dict, dict]:
+        values: dict[str, float | None] = {}
+        raw: dict[str, str] = {}
+        invalid: dict[str, str] = {}
+        for name in names:
+            text = self.query(f":MEAS:SIMP:VAL? {name}")
+            raw[name] = text
+            values[name] = parse_float_or_none(text)
+            if values[name] is None and re.search(r"[A-Za-z]{3,}", text):
+                invalid[name] = text.strip()  # measured: "The number of measurements is zero" and similar
+        return values, raw, invalid
 
     def _restore_measure(self, original: str, src: str, turned_on: bool, items_off: list[str]) -> list[str]:
         """Put the measurement items, source and enable back, every step tried
@@ -1332,8 +1352,7 @@ class Scope(ExtrasMixin):
                 pre = decode_preamble(parse_block(self._query_bytes(":WAV:PRE?", PREAMBLE_TIMEOUT_S)).payload)
             except BlockError as e_pre:
                 status = self.trigger_status()
-                if "not finite" in str(e_pre) and status.strip().lower() in ("stop", "fstop") and self._run_at is not None \
-                        and time.monotonic() - self._run_at < 30:
+                if "not finite" in str(e_pre) and status.strip().lower() in ("stop", "fstop") and self._run_recent():
                     raise ScopeError("the record is not there: run() restarted the acquisition, which clears the record, and it "
                                      "was stopped again before a new one was acquired. Run, wait for a trigger (AUTO gives "
                                      "one within moments), then stop and fetch") from None

@@ -146,3 +146,40 @@ def test_same_value_only_fields_have_their_own_status_and_a_first_use_caution():
     assert out["applied"] is True and any("intensity: caution" in n for n in out["notes"])
     out = s.area_config("display", settings={"intensity": 40})  # the value it already has: no caution
     assert not any("caution" in n for n in out.get("notes", []))
+
+
+# ------------------------------------------------------------------------------------ round 13 lows
+def test_history_frames_sends_nothing_after_silence_not_even_run():
+    fake, s = mk()
+    fake.generic[(("HISTORY", ""),)] = "ON"
+    orig = fake.respond
+    fake.respond = lambda c: None if c.startswith(":HISTory:FRAMe?") else orig(c)
+    with pytest.raises(Exception) as ei:
+        s.history_frames()
+    assert "no reply" in str(ei.value).lower() or "not answering" in str(ei.value).lower() or ei.value.__class__.__name__ in ("NoReply", "InstrumentUnresponsive")
+    assert ":TRIG:STOP" in fake.commands() and ":TRIG:RUN" not in fake.commands()
+
+
+def test_decode_protocols_other_than_uart_and_iic_are_refused_unsent():
+    fake, s = mk()
+    for proto in ("SPI", "CAN", "LIN", "FLEXray"):
+        with pytest.raises(NotAllowed, match="decode.protocol.other_values|hardware"):
+            s.decode_config(1, protocol=proto)
+    assert fake.writes() == []
+    s.decode_config(1, protocol="UART")  # verified
+
+
+def test_advanced_value_refuses_an_item_whose_type_is_not_the_verified_one():
+    fake, s = mk()
+    adv_ready(fake)
+    fake.generic[(("MEASURE", ""), ("ADVANCED", ""), ("P", "1"), ("TYPE", ""))] = "MAX"
+    with pytest.raises(NotAllowed, match="other_type"):
+        s.advanced_values([1])
+    assert not any(c.endswith("VAL?") for c in fake.commands())
+
+
+def test_eres_docstring_claims_only_what_was_observed():
+    from siglent_sds2354xhd.scope import Scope as S
+
+    doc = S.set_acquisition.__doc__
+    assert "4.0 was coerced to 3.0" in doc and "1.5 and 3.5 were never tried" in doc and "0.5 to 3.0 observed" not in doc

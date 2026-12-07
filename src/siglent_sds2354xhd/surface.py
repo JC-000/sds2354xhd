@@ -100,6 +100,8 @@ class SurfaceMixin(GroupMixin):
             bus_values["protocol"] = proto
         if format is not None:
             bus_values["format"] = format
+        if protocol is not None and proto not in ("UART", "IIC"):
+            self._require_verified("decode.protocol.other_values")  # UART and IIC (the restore) were exercised, nothing else
         bus_plan = self._plan("decode.bus", bus_values, n)
         proto_plan = self._plan(f"decode.{proto.lower()}", settings, n) if settings else []
         if list_view is not None:

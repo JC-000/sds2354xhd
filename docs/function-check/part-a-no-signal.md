@@ -48,8 +48,11 @@ Weak points, none disqualifying:
 
 - CH2 has a larger repeatable DC offset at 5 and 10 V/div (about +33 mV, and
   +58 to +100 mV), inside the +/-201 and +/-401 mV limits. CH4 shows it less.
-- CH1 and CH2 are 15-20 % noisier than CH3 and CH4 at 2 and 10 V/div. The
-  pairing matches the ADC sharing. There is no spec to judge it against.
+- CH1 and CH2 are noisier than CH3 and CH4 at the top ranges: (CH1+CH2)/(CH3+CH4)
+  is +13 to +19 % at 2 V/div (+16 % mean of the passes), +6 to +15 % at 5 V/div
+  (+10 %) and +19 to +21 % at 10 V/div (+20 %); below 1 V/div it is within
+  +/-7 %. The pairing matches the ADC sharing. There is no spec to judge it
+  against.
 
 **This part cannot show the front end is undamaged where a shipping injury
 matters most: gain, attenuator accuracy, bandwidth, input impedance,
@@ -81,9 +84,10 @@ Noise rms, mean of both passes:
 - Noise is flat from 0.5 to 5 mV/div (analog noise), steps up at 10 mV/div on
   all four channels alike (a range change), and is ADC-dominated (2-4 LSB)
   from 50 mV/div.
-- Channel spread: 2-6 % up to 20 mV/div, 9-16 % at 50 mV to 1 V/div (the same
-  channel differs by up to 14 % between passes), 20-27 % at 2, 5 and 10 V/div.
-- Mean offsets are 0 to +120 uV up to 5 mV/div (limit +/-1 mV) and a few LSB
+- Channel spread (largest over smallest of the four channels, mean of the passes):
+  2-7 % up to 20 mV/div, 9-18 % at 50 mV to 1 V/div (the same channel differs by
+  up to 15.6 % between passes, CH3 at 100 mV/div), 23-30 % at 2, 5 and 10 V/div.
+- Mean offsets are +5 to +121 uV up to 5 mV/div (limit +/-1 mV) and a few LSB
   above that. CH2 at 5 V/div reproduced within 1 mV between passes; at
   10 V/div it varied by 40 mV.
 - Integrity of the 112 records: no samples at either rail, no missing codes
@@ -123,7 +127,7 @@ Noise rms, mean of both passes:
   64 (0.17). ERES falls to 0.39 (2 mV/div) and 0.20 (1 V/div) at 3 bits. Peak
   detect on a decimated record doubles the apparent noise, as it should.
 - Full-record fetches at 20k, 200k, 2M and 20M points returned exactly
-  `:ACQ:POIN?` points. The 20M record took 68 s (about 0.62 MB/s) and arrived
+  `:ACQ:POIN?` points. The 20M record took 68 s (0.59 MB/s: 40 MB of WORD samples) and arrived
   as 20 pages with no dropped or duplicated page.
 
 ### Timebase
@@ -131,7 +135,10 @@ Noise rms, mean of both passes:
 From 1 ns/div (the minimum offered) to 20 ms/div, points equal rate times
 window, the waveform time step equals 1/rate, and the descriptor interval
 agrees to better than 1e-7 relative. Roll-mode timebases (50 ms/div and
-slower) were not tried.
+slower) were not tried. In the timebase table of the appendix the "Fetched"
+column reads 1 000 000 from 100 us/div on: the fetch was deliberately limited
+to the first 1 M points of those longer records (the time step and rate were
+checked on that slice, the point count against `:ACQ:POIN?`).
 
 ### Trigger path with no signal
 
@@ -147,7 +154,7 @@ slower) were not tried.
 
 ### DVM, counter, simple measurements
 
-DC readings are near 0 on every channel (largest 9.8 mV at 1 V/div, limit
+DC readings are near 0 on every channel (largest 10.4 mV, CH3 at 1 V/div, limit
 +/-41 mV). DVM, simple measurements and waveform statistics agree as far as
 different records of a noisy signal can. The counter reads below range.
 
@@ -177,7 +184,7 @@ Classification: (likely hardware), (likely firmware or driver), (expected).
 8. **Different memory-depth sets per channel combination** (expected).
 9. **200 MHz limit does not lower the noise at ADC-limited ranges** (likely
    hardware design; mild).
-10. **Run-to-run scatter of ratios up to 14 %** (expected: low-frequency noise
+10. **Run-to-run scatter of ratios up to 15.6 %** (expected: low-frequency noise
     dominates the variance).
 11. **`*ESR?` read 48 at the end with an empty error queue** (likely
     firmware): the execution-error bit is explained by the `-224` rejections;

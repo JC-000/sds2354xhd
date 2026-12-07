@@ -50,6 +50,7 @@ KNOWN_HANG: dict[tuple[str, str], str] = {
 CMDS: dict[str, tuple[str, str]] = {
     "trigger.type": ("verified", "all 22 types accepted and read back"),
     "decode.enable": ("verified", ":DECode ON|OFF and :DECode:BUS1 ON|OFF (BUS 1 ONLY): accepted, read back; NOTE it rewrote the decode thresholds (see decode.uart)"),
+    "decode.protocol.other_values": ("unverified", ":DECode:BUS<n>:PROTocol with a protocol other than UART or IIC: never sent"),
     "decode.enable.other_bus": ("unverified", ":DECode:BUS2 ON|OFF: never sent"),
     "decode.list_view": ("unverified", ":DECode:LIST OFF|D1|D2"),
     "math.enable": ("verified", ":FUNCtion1 ON|OFF (F1 ONLY): accepted, read back"),
@@ -78,6 +79,7 @@ CMDS: dict[str, tuple[str, str]] = {
     # value / result queries: never sent to this unit yet (the matrix did not send them). Refused like setters.
     "query.advanced_value": ("verified", ":MEASure:ADVanced:P<n>:VALue? answered a number in NR3 form (7.708E-04 on an open input) with measurement on, ADVanced mode, item on, source on"),
     "query.advanced_value.other_items": ("unverified", "items other than P1, or all items: never queried"),
+    "query.advanced_value.other_type": ("unverified", "an item whose measurement type is not PKPK: never queried"),
     "query.advanced_value.with_source2": ("unverified", "an item with a second source: never queried"),
     "query.advanced_statistics.other_types": ("unverified", "CURRent, MAXimum, MINimum, STDev, COUNt: never sent (only MEAN)"),
     "query.search_count.other_modes": ("unverified", ":SEARch:COUNt? in a mode other than EDGE: never sent"),

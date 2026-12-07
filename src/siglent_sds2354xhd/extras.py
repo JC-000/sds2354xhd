@@ -14,7 +14,7 @@ import time
 from datetime import datetime
 from typing import Any
 
-from .errors import NotAllowed, NotConfirmed, ScopeError
+from .errors import InstrumentUnresponsive, NoReply, NotAllowed, NotConfirmed, ScopeError, TransportError, WriteTimeout
 from .groups import coerce_bool, source_name
 from .scpi import MEASURE_ITEMS as MEASURE_ITEMS_ADV
 from .scpi import canon_reply, choose, fmt_num, onoff, parse_float_or_none, quote
@@ -126,6 +126,9 @@ class ExtrasMixin(AreasMixin):
             raise NotAllowed("measurement mode is not ADVanced")
         if not self._b(f":MEAS:ADV:P{n}?"):
             raise NotAllowed(f"measurement item P{n} is off: switch it on first")
+        mtype = self.query(f":MEAS:ADV:P{n}:TYPE?").strip().upper()
+        if mtype != "PKPK":
+            self._require_verified("query.advanced_value.other_type")  # only the pk-pk item was queried
         src = self.query(f":MEAS:ADV:P{n}:SOUR1?").strip()
         m = re.fullmatch(r"C([1-4])", src.upper())
         if not m:
@@ -350,6 +353,7 @@ class ExtrasMixin(AreasMixin):
                 raise ValueError("frame must be a positive integer")
             self._require_verified("history.frame")
         out: dict[str, Any] = {}
+        silent = False
         try:
             if was_running:
                 self.stop()
@@ -364,8 +368,11 @@ class ExtrasMixin(AreasMixin):
                 if not m:
                     raise ScopeError(f"unexpected :HISTory:TIME? reply {raw!r} (expected HH: MM: SS. uuuuuu)")
                 out["time"] = f"{int(m.group(1)):02d}:{m.group(2)}:{m.group(3)}.{m.group(4)}"
+        except (NoReply, WriteTimeout, InstrumentUnresponsive, TransportError):
+            silent = True  # the stop rule: nothing is sent after silence, :TRIG:RUN included
+            raise
         finally:
-            if was_running and not self.dead:
+            if was_running and not silent and not self.dead:
                 self.run()
                 out["acquisition"] = "running again (it was running when found)"
         return out

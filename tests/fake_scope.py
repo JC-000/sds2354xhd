@@ -214,6 +214,11 @@ class FakeScope(Transport):
             self.entries.append((pattern, kind, writable))
         self.state["WAVeform:MAXPoint"] = maxp
         self._points_fixed = points  # None: the point count follows the depth and timebase (as the real unit does)
+        self._vt = 1_000_000.0  # virtual time: Scope(sleep=fake.advance, wallclock=fake.now) runs the lag models without waiting
+        self.measure_lag_s = 0.0  # after a vertical or timebase change `:MEAS:SIMP:VAL?` answers a stale constant for this long (measured: seconds)
+        self.measure_jitter = False  # fresh readings differ slightly from read to read, as a noisy signal's do
+        self._meas_change_vt: float | None = None
+        self._jit = 0
         self.stale_reads = 0  # after a depth change, this many rate/point queries answer the OLD values (measured: ~1-1.5 s)
         self._stale: tuple[float, int, int] | None = None
         self.numacq = 9000
@@ -248,6 +253,12 @@ class FakeScope(Transport):
         self.wave_output = False
         self.generic: dict[tuple, str] = {}  # values written to queries that only the defaults fixture knows
         self.levels: dict[str, float] = {}  # source,level style settings (PATTern/DELay LEVel)
+
+    def now(self) -> float:
+        return self._vt
+
+    def advance(self, seconds: float) -> None:
+        self._vt += seconds
 
     @property
     def points(self) -> int:
@@ -464,6 +475,11 @@ class FakeScope(Transport):
             if item not in self.measure_values:
                 return self._undefined(command, is_query)
             v = self.measure_values[item]
+            if self.measure_lag_s and self._meas_change_vt is not None and self._vt < self._meas_change_vt + self.measure_lag_s:
+                return b"5.208E-02\n"  # measured: the previous range's value, unchanged read after read
+            if self.measure_jitter and v is not None:
+                self._jit += 1
+                v = v * (1 + 0.05 * self._jit)  # visible in the fake's 3-digit formatting
             return b"****\n" if v is None else _f(v).encode() + b"\n"
         if header_matches("DVM:CURRent", mnemonics) and is_query and not self.state["DVM"]:
             self._wedge("DVM reading with the DVM off (assumed)")
@@ -737,6 +753,8 @@ class FakeScope(Transport):
         if pattern == "TIMebase:SCALe" and self.ignore_timebase_writes > 0:
             self.ignore_timebase_writes -= 1  # measured: silently ignored right after autoset
             return None
+        if pattern.endswith((":SCALe", ":OFFSet")) and pattern.startswith(("CHANnel", "TIMebase")):
+            self._meas_change_vt = self._vt
         if pattern == "TIMebase:SCALe":
             value = max(value, 1e-9)  # measured: 1 ns/div is the minimum; a smaller request is clipped
         self.state[pattern] = value
