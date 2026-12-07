@@ -1,0 +1,54 @@
+"""Exception types shared by the transport, the driver and the front ends."""
+
+from __future__ import annotations
+
+
+class SdsError(Exception):
+    """Base class for everything this package raises on purpose."""
+
+
+class TransportError(SdsError):
+    """The scope could not be reached, or the link failed."""
+
+
+class NoReply(TransportError):
+    """A query got no answer. This firmware stays silent on queries it does not
+    recognise (and logs -113 in its error queue), so every misspelt query costs
+    a full timeout. `errors` holds whatever the error queue said afterwards."""
+
+    def __init__(self, message: str, errors: list | None = None):
+        super().__init__(message)
+        self.errors = errors or []
+
+
+class BlockError(SdsError):
+    """A binary block reply was malformed or truncated."""
+
+
+class ScopeError(SdsError):
+    """The scope answered, but not as expected, or a request was invalid."""
+
+
+class CommandRejected(ScopeError):
+    """The scope queued errors after a command. `errors` is a list of ScpiError."""
+
+    def __init__(self, command: str, errors: list):
+        self.command = command
+        self.errors = errors
+        detail = "; ".join(f"{e.code}: {e.message}" for e in errors)
+        super().__init__(f"the scope rejected {command!r}: {detail}")
+
+
+class NotAllowed(ScopeError):
+    """The request is refused by the safety rules (deny-list or 50 ohm guard)."""
+
+
+class NotConfirmed(NotAllowed):
+    """A destructive request was made without the explicit confirmation flag."""
+
+
+class InstrumentUnresponsive(TransportError):
+    """The scope's SCPI processor is not answering anything: not the query, not
+    the error queue, not `*IDN?`. Do not retry or try other spellings: on
+    this unit a query for a disabled feature has hung it (display frozen, front
+    panel dead) until it was forcibly powered off."""

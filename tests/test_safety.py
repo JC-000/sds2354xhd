@@ -1,0 +1,127 @@
+import pytest
+
+from siglent_sds2354xhd.errors import NotAllowed
+from siglent_sds2354xhd.safety import READ_ALLOW, WRITE_ALLOW, check_raw
+
+DENIED = [
+    # resets, recalls, saves
+    "*RST", "*rst", " *RST", "*RST ", "*RST?", "*RCL 1", "*SAV 1", "*TST?", "*CAL?", "*LRN?",
+    ":RECall:FDEFault", ":REC:FDEF", "rec:fdef", "RECALL:FDEFAULT", ":RECA:FDEF", ":REC?", ":RECALL:SERASE",
+    ":REC:SET \"x\"", ":SAVE:SET INT,1", ":SAV:SET", ":SAV:DEF", ":SAVe:IMAGe", ":SAVE?", ":REF:SAV?",
+    ":MEM:DEL \"x\"", ":MEM:CLE", ":MEM:CURR?", ":MEMory:SOMETHING 1",
+    # autoset (guarded method) and 50 ohm (guarded method), any spelling
+    ":AUToset", ":AUT", "AUTOSET", ":AUTOS", ":CHAN1:IMP FIFT", ":CHANnel1:IMPedance FIFTy", ":CHAN2:IMP FIFTY",
+    ":CHAN3:IMP 50", ":chan4:impedance fifty", ":CHAN1:IMP  FIFT",
+    # system: reboot, network, clock, touch, lock
+    ":SYSTem:REBoot", "SYST:REB", ":syst:reboot", ":SYST:REBO", ":SYST:SHUT", ":SYSTem:SHUTdown",
+    ":SYST:SELFC", ":SYSTem:SELFCal", ":SYST:SELFC?", ":SYST:PON LAST", ":SYST:NST:ENAB ON",
+    ":SYST:REM ON", ":SYST:REM?", ":SYST:TOUC OFF", ":SYSTem:TOUCh OFF", ":SYST:CLOC EXT", ":SYSTem:CLOCk:SOURce EXT",
+    ":SYST:EDUM ON", ":SYST:BOARD?", ":SYST:SET?", ":SYST:SET #10", ":SYST:DATE 20200101", ":SYST:TIME 120000",
+    ":SYST:COMM:LAN:IPAD \"1.2.3.4\"", ":SYSTem:COMMunicate:LAN:GATeway \"x\"", ":SYST:COMM:LAN:SMAS \"x\"",
+    ":SYST:LANG GERM", ":SYST:MENU OFF",
+    # firmware, delete, generator
+    ":SYST:UPGRADE", ":SYSTem:UPDate:START", ":FIRMWARE:UPDATE", ":ANYTHING:DELETE \"x\"", ":DISK:ERASE",
+    ":WGEN:OUTP ON", ":WGEN:FREQ 1000", ":WGEN:OUTP?",
+    # waveform settings that corrupt later reads, and binary replies
+    ":WAV:INT 100", ":WAV:INTerval 2", ":WAV:BYT MSB", ":WAV:BYTeorder MSB", ":WAV:DATA?", ":WAV:PRE?",
+    ":PRIN? PNG", ":PRIN? BMP",
+    # the hang class: cursors, measurement values/statistics, results, lists
+    ":CURS:IXD?", ":CURSor:IXDelta?", ":CURS:MIT?", ":CURSor:MITem?", ":CURS:XDEL?", ":CURS:MODE?", ":CURS:SOUR?",
+    ":CURS:MODE OFF", ":MEAS:SIMP:VAL? PKPK", ":MEAS:SIMP:VAL? ALL", ":MEAS:ADV:P1:VAL?", ":MEAS:ADV:STAT:VAL?",
+    ":MEAS:ADV:P1?", ":MTES:COUN?", ":SEAR:COUN?", ":DEC:LIST?", ":DEC:BUS1:RES?", ":HIST:LIST?", ":HIST?",
+    ":FUNC1:FFT:SEAR:RES?", ":MEAS:STAT?",
+    # the legacy LeCroy-style dialect, which this firmware also answers
+    "C1:CPL D50", "C1:CPL?", "C1:VDIV?", "ASET", "AUTO_SETUP", "RCL 1", "PNSU", "RCPN", "STPN", "DELF", "CONET 1,2,3,4",
+    "COMM_NET 1,2,3,4", "ACAL ON", "CAL?", "SCSV", "TDIV?", "SARA?", "CHDR?", "RST", "PANEL_SETUP", "FORMAT_VOLUME",
+    "STORE_PANEL", "SCDP", "WF? DAT2", "BUZZ ON",
+    # other unknowns
+    ":FORMat:DATA SINGle", ":FORM:DATA?", ":FOO:BAR?", ":FOO 1",
+    # raw writes may not touch impedance / interval / byte order in any form
+    ":CHAN1:IMP ONEM", ":CHAN1:IMP ONEMeg", ":CHAN1:IMP 5.0E1", ':CHAN1:IMP "FIFTy"', ":CHAN1:IMP FIF",
+    ":CHAN1:IMP F50", ":CHAN1:IMP 050", ":CHAN1:IMP,FIFT", ":CHAN1:IMP1 FIFT", ":CHAN1:IM FIFT",
+    ":CHAN1:IMPEDANCE FIFTY", ":CHANnel1:IMPedance1 FIFTy", ":CHAN1:IMPED FIFT",
+    ":WAV:INT1 100", ":WAV:BYT1 MSB", ":WAV:INTE 100", ":WAV:BYTE MSB", ":WAVeform:BYTeorder1 MSB",
+    ":DISP:TYPE VECTor", ":TRIG:EDGE:LEV1 0",
+    # indices out of range, missing or wrong where none is taken
+    ":CHAN0:SWIT?", ":CHAN5:SWIT?", ":CHAN:SWIT?", ":CHAN10:SWIT?", ":FUNC9?", ":FUNC?", ":FUNC2?", ":FUNC1:OPER1?",
+    ":TIM1:SCAL?", ":ACQ2:TYPE?", ":CHAN2:LAB:TEXT?", ":CHAN3:LAB:TEXT?", ":COUN:CURR?",
+    # abbreviations that are neither the short nor the long form, odd tokens
+    ":TIMEB:SCAL?", ":TIME:SCAL?", ":CHANN1:SCAL?", ":CHAN1:SC?", ":CHAN1:SCA?", ":T1M:SCAL?", ":CHAN1:SCAL!?",
+    ":CHAN1::SCAL?", "::CHAN1:SCAL?", ":CHAN 1:SCAL?", ":CHAN-1:SCAL?", ":CHAN1.5:SCAL?",
+    ":CHAN01:SWIT?", ":CHAN001:SWIT?", ":FUNC01?", "*IDN? extra", ":FUNC1:SOUR? x", ":CHAN1:LAB:TEXT? junk", ":TIM:SCAL? 1",
+    "*ESE 255", "*SRE 255", "*PSC 0", "*TRG", "*WAI", "*OPC", "*IDN",
+]
+
+
+@pytest.mark.parametrize("cmd", DENIED)
+def test_denied(cmd):
+    with pytest.raises(NotAllowed):
+        check_raw(cmd)
+
+
+ALLOWED = [
+    "*IDN?", "*OPC?", "*OPT?", "*ESR?", "*STB?", "*CLS",
+    ":SYST:ERR?", "SYST:ERR?", ":SYST:VERS?", ":SYST:DATE?", ":SYST:TIME?", ":SYST:LANG?", ":SYST:BUZZ?",
+    ":SYST:COMM:LAN:IPAD?", ":SYST:COMM:LAN:MAC?", ":SYSTem:BUZZer ON",
+    ":ACQ:TYPE?", ":ACQ:SRAT?", ":ACQ:MDEP?", ":ACQ:POIN?", ":ACQ:RES?", ":ACQ:SEQ?", ":ACQ:INT?", ":ACQ:TYPE PEAK",
+    ":TIM:SCAL?", ":TIM:DEL?", ":TIMebase:DELay 1e-6", ":TIM:DEL 0", ":TIM:REF:POS?", ":TIM:WIND?", ":TIM:WIND:SCAL?",
+    ":CHAN1:SCAL 1", ":CHAN2:SCAL?", ":CHAN4:SWIT?", ":CHAN3:PROB?", ":CHAN1:IMP?", ":CHAN1:LAB:TEXT?", ":CHAN1:LAB:TEXT \"CLK\"", ":CHAN1:COUP AC", ":CHAN1:PROB VAL,10",
+    ":TRIG:MODE?", ":TRIG:TYPE?", ":TRIG:STAT?", ":TRIG:EDGE:LEV 0.5", ":TRIG:RUN", ":TRIG:STOP", ":TRIG:MODE SING",
+    ":WAV:SOUR?", ":WAV:SOUR C2", ":WAV:WIDT BYTE", ":WAV:STAR 0", ":WAV:POIN 100", ":WAV:MAXP?", ":WAV:INT?",
+    ":DVM?", ":DVM:SOUR?", ":DVM:MODE?", ":DVM ON", ":COUN?", ":COUN:MODE?", ":COUN ON", ":COUNter:SOURce?", ":CHANnel1:SCALE?", ":CHANnel2:SWITch?",
+    ":MEAS:MODE?", ":MEAS:SIMP:SOUR?", ":MEAS:ADV:STAT?", ":MEAS ON", ":MEAS:SIMP:ITEM PKPK,ON",
+    ":DISP:TYPE?", ":DISP:GRID?", ":DISP:INT?", ":DISP:PERS?", ":DISP:TRAN?", ":DISP:MENU?", ":DISP:COL?",
+    ":DIG?", ":DIG:THR?", ":DEC?", ":SEAR?", ":MTES?", ":FUNC1?", ":FUNC1:OPER?", ":FUNC1:SOUR?",
+]
+
+
+@pytest.mark.parametrize("cmd", ALLOWED)
+def test_allowed(cmd):
+    check_raw(cmd)
+
+
+def test_gates_name_the_precondition():
+    assert check_raw(":TRIG:EDGE:LEV?")[2] == "trig_edge"
+    assert check_raw(":TRIG:EDGE:SOUR?")[2] == "trig_edge"
+    assert check_raw(":DVM:CURR?")[2] == "dvm"
+    assert check_raw(":CHAN1:SCAL?")[2] is None and check_raw(":TRIG:MODE?")[2] is None
+    assert check_raw(":TRIG:EDGE:LEV 0.5")[2] is None  # writes carry no gate
+
+
+def test_one_command_per_call():
+    for bad in (":CHAN1:SCAL 1;*RST", ":TIM:SCAL 1\n*RST", "*IDN?\r*RST", ":A\x00", "é?", "   ", ""):
+        with pytest.raises(NotAllowed):
+            check_raw(bad)
+
+
+def test_returns_header_info():
+    assert check_raw(":CHAN2:SCAL?") == (["CHAN2", "SCAL"], True, None)
+    assert check_raw(":CHAN2:SCAL 1")[1] is False
+
+
+def test_every_allow_list_entry_is_reachable():
+    # an entry that the deny rules shadow would be dead weight and a sign of drift
+    import re
+    for pattern, _ in READ_ALLOW:
+        cmd = ":" + re.sub(r"<(\d)(?:-\d)?>", r"\1", pattern) + "?" if not pattern.startswith("*") else pattern + "?"
+        check_raw(cmd)
+    for pattern in WRITE_ALLOW:
+        if pattern == "*CLS":
+            check_raw("*CLS")
+        else:
+            check_raw(":" + re.sub(r"<(\d)(?:-\d)?>", r"\1", pattern) + " 1")
+
+
+def test_numbered_entries_accept_exactly_their_range():
+    for n in (1, 2, 3, 4):
+        check_raw(f":CHAN{n}:SWIT?")
+        check_raw(f":CHANnel{n}:SWITch ON")
+    check_raw(":FUNC1?")
+    check_raw(":CHAN1:LAB:TEXT?")
+
+
+def test_allow_lists_hold_nothing_that_was_never_answered():
+    """READ_ALLOW only has queries from the probe table (docs/research/probe-findings.md)."""
+    never_probed = ("COUNter:CURRent", "MEASure:SIMPle:VALue", "CURSor", "TRIGger:RUN")
+    for pattern, _ in READ_ALLOW:
+        assert not any(pattern.startswith(n) for n in never_probed), pattern

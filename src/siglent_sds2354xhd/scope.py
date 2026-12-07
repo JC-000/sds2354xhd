@@ -1,0 +1,985 @@
+"""Typed driver for the Siglent SDS2354X HD over a `Transport`.
+
+Command spellings are the short forms the first hardware probe saw answered for
+*queries* (docs/research/probe-findings.md). Setter spellings are the same
+headers with an argument, per the programming guide (EN11D/EN11G); setters and
+any query the probe did not send are marked TODO-VERIFY and listed in
+docs/protocol-notes.md ("Not yet verified on hardware").
+
+Two firmware behaviours shape the design:
+
+* A query the firmware does not know gets no reply (and `-113` in the error
+  queue): `NoReply`, with the error-queue text attached.
+* A value query for a feature that is switched off can hang the whole SCPI
+  processor, display and front panel included, until it is forcibly powered off
+  (seen with cursor queries while cursors were off). So no method here asks
+  for a computed value without first confirming the owning feature is on, and a
+  scope that stops answering is reported as `InstrumentUnresponsive` once, after
+  which this object refuses to send anything more.
+
+Every setter drains the error queue afterwards and raises `CommandRejected`
+if the scope queued anything.
+"""
+
+from __future__ import annotations
+
+import re
+import time
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass, field
+from typing import Callable, Iterator
+
+from .blocks import extract_png, parse_block
+from .errors import (CommandRejected, InstrumentUnresponsive, NoReply, NotAllowed, NotConfirmed,
+                     ScopeError, SdsError)
+from .safety import check_raw
+from .scpi import (ScpiError, canon_reply, choose, fmt_num, onoff, parse_bool, parse_error,
+                   parse_float, parse_float_or_none, parse_int, quote, unquote)
+from .transport import Transport, open_transport
+from .wavedesc import decode_preamble
+from .waveform import Waveform, decode_samples
+
+DEFAULT_TIMEOUT_S = 5.0
+LIVENESS_TIMEOUT_S = 2.0  # first look at "is it answering at all" after a missed reply
+HEALTH_TIMEOUT_S = 20.0  # then how long a busy scope is given before it is called hung
+SCREENSHOT_TIMEOUT_S = 20.0  # observed 1.8 s; the scope renders the image
+PREAMBLE_TIMEOUT_S = 10.0
+WAVEFORM_TIMEOUT_S = 30.0  # per chunk; the guide's own example uses 30 s
+SLOW_TIMEOUT_S = 30.0  # autoset, reset
+GRID_DIVISIONS = 10  # horizontal divisions, guide EN11G p.759 (SDS2000X HD)
+
+CHANNELS = (1, 2, 3, 4)
+COUPLINGS = ("DC", "AC", "GND")
+BANDWIDTHS = ("FULL", "20M", "200M")
+IMPEDANCES = ("ONEMeg", "FIFTy")
+IMPEDANCE_ALIASES = {"1M": "ONEMeg", "1MOHM": "ONEMeg", "1MEG": "ONEMeg", "50": "FIFTy",
+                     "50OHM": "FIFTy"}
+UNITS = ("V", "A", "W", "U")
+ACQ_TYPES = ("NORMal", "PEAK", "AVERage", "ERES")
+TRIGGER_MODES = ("AUTO", "NORMal", "SINGle", "FTRIG")
+SLOPES = ("RISing", "FALLing", "ALTernate")
+TRIGGER_COUPLINGS = ("DC", "AC", "LFReject", "HFReject")
+DVM_MODES = ("DCavg", "DCRMs", "ACRMs", "PKPK", "AMPLitude")
+WIDTHS = ("BYTE", "WORD")
+STOPPED_STATES = ("STOP", "FSTOP")
+
+# Simple-mode measurement items, guide EN11D pp.278-280.
+MEASURE_ITEMS = (
+    "PKPK", "MAX", "MIN", "AMPL", "TOP", "BASE", "MEAN", "CMEAN", "STDEV", "VSTD", "RMS", "CRMS",
+    "MEDIAN", "OVSN", "FPRE", "OVSP", "RPRE", "PER", "FREQ", "TMAX", "TMIN", "PWID", "NWID", "DUTY",
+    "NDUTY", "WID", "NBWID", "DELAY", "TIMEL", "RISE", "FALL", "RISE20T80", "FALL80T20", "CCJ",
+    "PAREA", "NAREA", "AREA", "ABSAREA", "CYCLES", "REDGES", "FEDGES", "EDGES", "PPULSES",
+    "NPULSES", "PACAREA", "NACAREA", "ACAREA", "ABSACAREA",
+)
+
+_MEM_DEPTH = re.compile(r"^\d+(\.\d+)?[kKmM]?$")
+_UNRESPONSIVE = ("the scope's SCPI processor is not answering (no reply to {what}, and then none to "
+                 "*IDN? in {wait:g} s). Treat it as hung: do not retry or try other commands. On this "
+                 "unit a hang freezes the display and front panel, unplugging USB does not help, and "
+                 "only a forced power-off recovers it (settings are kept)")
+_PROBABLE_HANG = ("the scope logged -200 (Execution error) after {what} got no reply. That is how the hang "
+                  "seen on this unit starts: it may stop answering at any moment. Treat it as probably hung: "
+                  "do not send more queries; if it does stop answering, only a forced power-off recovers "
+                  "it (display frozen, front panel dead, USB unplug does not help)")
+
+
+def _chan(n: int) -> int:
+    if n not in CHANNELS:
+        raise ValueError(f"channel must be 1-4, not {n!r}")
+    return n
+
+
+def _source(src: str) -> str:
+    s = str(src).strip().upper()
+    m = re.fullmatch(r"(?:C|CH|CHAN)?([1-4])", s)
+    if not m:
+        raise ValueError(f"source must be C1-C4, not {src!r}")
+    return f"C{m.group(1)}"
+
+
+@dataclass
+class Identity:
+    manufacturer: str
+    model: str
+    serial: str
+    firmware: str
+
+    @property
+    def model_ok(self) -> bool:
+        return self.model.upper().startswith("SDS2") and self.model.upper().endswith("HD")
+
+    def to_dict(self) -> dict:
+        return {**asdict(self), "model_ok": self.model_ok}
+
+
+@dataclass
+class ChannelState:
+    channel: int
+    enabled: bool
+    scale: float
+    offset: float
+    coupling: str
+    bandwidth_limit: str
+    probe: float
+    impedance: str
+    unit: str
+    invert: bool
+    skew: float
+    label_visible: bool
+    label_text: str
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+@dataclass
+class TimebaseState:
+    scale: float
+    delay: float
+    reference_position: float
+    zoom_enabled: bool
+    zoom_scale: float
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+@dataclass
+class AcquisitionState:
+    type: str
+    mode: str
+    sample_rate: float
+    memory_depth: str
+    points: int
+    resolution: str
+    interpolation: bool
+    sequence: bool
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+@dataclass
+class TriggerState:
+    """The edge fields are None unless the trigger type is EDGE: the edge
+    queries were only exercised with an edge trigger selected."""
+
+    mode: str
+    type: str
+    status: str
+    source: str | None = None
+    level: float | None = None
+    slope: str | None = None
+    coupling: str | None = None
+    holdoff: float | None = None
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+@dataclass
+class Scope:
+    """One scope behind one transport. Not thread-safe: one command in flight."""
+
+    transport: Transport
+    timeout: float = DEFAULT_TIMEOUT_S
+    sleep: Callable[[float], None] = field(default=time.sleep, repr=False)
+    liveness_timeout: float = LIVENESS_TIMEOUT_S
+    health_timeout: float = HEALTH_TIMEOUT_S
+    dead: str | None = field(default=None, init=False)
+
+    # ------------------------------------------------------------ low level
+    def _guard(self) -> None:
+        if self.dead:
+            raise InstrumentUnresponsive(self.dead)
+
+    def write(self, command: str, *, timeout: float | None = None, check: bool = True) -> None:
+        """Send a command, then read the error queue; raises CommandRejected if
+        the scope queued errors. If the scope cannot confirm (the error-queue
+        read gets no reply), the setting may or may not have been applied, and
+        the error says so; if it is not answering at all that is
+        InstrumentUnresponsive."""
+        self._guard()
+        self.transport.write(command, timeout or self.timeout)
+        if not check:
+            return
+        self._confirm(command)
+
+    def _confirm(self, command: str) -> None:
+        try:
+            errors = self.drain_errors()
+        except NoReply as e:
+            dead = self._alive(command)
+            if dead:
+                raise dead from None
+            raise ScopeError(f"sent {command!r} but the scope did not answer the error-queue check: the "
+                             "setting may or may not have been applied; read it back") from e
+        if errors:
+            raise CommandRejected(command, errors)
+
+    def slow_write(self, command: str, timeout: float = SLOW_TIMEOUT_S) -> None:
+        """For operations that keep the scope busy (autoset, reset, recall,
+        memory-depth changes): send, wait on `*OPC?` with a generous timeout, and
+        only then read the error queue, so a busy scope is not mistaken for a
+        silent one. TODO-VERIFY that `*OPC?` waits for these."""
+        self._guard()
+        self.transport.write(command, self.timeout)
+        self._await_completion(command, timeout)
+        self._confirm(command)
+
+    def _await_completion(self, command: str, timeout: float) -> None:
+        try:
+            self.query("*OPC?", timeout=timeout)
+        except NoReply as e:  # still answering (else InstrumentUnresponsive), just not done
+            raise ScopeError(f"{command!r} was sent but the scope did not report completion within "
+                             f"{timeout:g} s; it is still answering, so it may only be slow: the setting "
+                             "may or may not have been applied, read it back") from e
+
+    def query(self, command: str, *, timeout: float | None = None) -> str:
+        self._guard()
+        try:
+            return self.transport.query(command, timeout or self.timeout)
+        except NoReply as e:
+            raise self._no_reply(command, e) from None
+
+    def _query_bytes(self, command: str, timeout: float) -> bytes:
+        self._guard()
+        try:
+            return self.transport.query_bytes(command, timeout)
+        except NoReply as e:
+            raise self._no_reply(command, e) from None
+
+    @staticmethod
+    def _is_idn(text: str) -> bool:
+        """An `*IDN?` reply: four comma-separated fields, the first not a number.
+        Nothing else on this instrument looks like it (error entries start with
+        an integer, values are single tokens)."""
+        return text.count(",") >= 3 and not re.match(r"\s*[+-]?\d", text)
+
+    def _read_text(self, timeout: float) -> str:
+        return self.transport.read_message(timeout).decode("ascii", errors="replace").strip()
+
+    def _alive(self, what: str) -> InstrumentUnresponsive | None:
+        """After a missed reply, find out whether the scope is answering, and
+        leave the reply stream in step. Sends one `*IDN?` as a sentinel, waits
+        briefly, then patiently (`health_timeout`, on the same sentinel: more
+        commands would only queue more replies) in case the scope is merely busy.
+        Replies that are not the sentinel's (late answers to the missed query,
+        whatever they look like) are discarded. Returns None if answering;
+        otherwise latches this object and returns the error."""
+        try:
+            try:
+                text = self.transport.query("*IDN?", self.liveness_timeout)
+            except NoReply:
+                text = self._read_text(self.health_timeout)
+            for _ in range(8):
+                if self._is_idn(text):
+                    return None
+                text = self._read_text(self.liveness_timeout)
+        except NoReply:
+            self.dead = _UNRESPONSIVE.format(what=repr(what), wait=self.liveness_timeout + self.health_timeout)
+            return InstrumentUnresponsive(self.dead)
+        raise ScopeError("replies are out of step with the commands (no *IDN? reply among the strays); "
+                         "reopen the scope")
+
+    def _no_reply(self, command: str, e: NoReply) -> NoReply:
+        """Explain a missed reply. If the scope is not answering at all that is
+        InstrumentUnresponsive. If it answers, read the error queue: a `-200`
+        after a missed reply is the start of the observed hang, so it is
+        reported (and latched) as a probable hang straight away."""
+        dead = self._alive(command)
+        if dead:
+            return dead  # type: ignore[return-value]
+        errors: list[ScpiError] = []
+        try:
+            self._drain(self.liveness_timeout, into=errors)
+        except NoReply:
+            # it answered *IDN? but then went quiet in the middle of the error queue: look again
+            if not any(x.code == -200 for x in errors):
+                dead = self._alive("the error queue")
+                if dead:
+                    return dead  # type: ignore[return-value]
+        except (SdsError, ValueError):
+            pass
+        if any(x.code == -200 for x in errors):
+            self.dead = _PROBABLE_HANG.format(what=repr(command))
+            return InstrumentUnresponsive(self.dead)  # type: ignore[return-value]
+        detail = "; ".join(f"{x.code}: {x.message}" for x in errors)
+        msg = f"no reply to {command!r} (the scope ignores queries it does not know)"
+        return NoReply(msg + (f"; error queue: {detail}" if detail else ""), errors)
+
+    def _read_error(self, timeout: float) -> ScpiError:
+        """One error-queue entry, strictly `<integer>,"<text>"`. Any other reply
+        is a stray answer to an earlier query: discarded, and the next one read."""
+        text = self.transport.query(":SYST:ERR?", timeout)
+        for _ in range(6):
+            try:
+                return parse_error(text)
+            except ValueError:
+                text = self._read_text(timeout)
+        try:
+            return parse_error(text)
+        except ValueError:
+            raise ScopeError("replies are out of step with the commands (an error-queue read returned "
+                             f"{text[:40]!r}); reopen the scope") from None
+
+    def _drain(self, timeout: float, limit: int = 32, into: list[ScpiError] | None = None) -> list[ScpiError]:
+        """Pop entries until `0,"No error"`. With `into`, entries read so far survive
+        a reply that never comes (so a -200 read just before the scope went silent
+        is not lost)."""
+        out: list[ScpiError] = [] if into is None else into
+        for _ in range(limit):
+            err = self._read_error(timeout)
+            if err.code == 0:
+                break
+            out.append(err)
+        return out
+
+    def drain_errors(self, limit: int = 32) -> list[ScpiError]:
+        """Pop the error queue until it reports 0 (`0,"No error"`)."""
+        self._guard()
+        return self._drain(self.timeout, limit)
+
+    def _f(self, cmd: str) -> float:
+        return parse_float(self.query(cmd))
+
+    def _b(self, cmd: str) -> bool:
+        return parse_bool(self.query(cmd))
+
+    def _k(self, cmd: str, options: tuple[str, ...]) -> str:
+        return canon_reply(self.query(cmd), options)
+
+    # -------------------------------------------------------------- identity
+    def identify(self) -> Identity:
+        parts = [p.strip() for p in self.query("*IDN?").split(",", 3)]
+        if len(parts) != 4:
+            raise ScopeError(f"unexpected *IDN? reply: {parts!r}")
+        return Identity(*parts)
+
+    def verify_identity(self) -> Identity:
+        """Refuse to talk to anything that is not a Siglent in its own SCPI
+        mode (Tektronix emulation, for one, changes the dialect)."""
+        ident = self.identify()
+        if "siglent" not in ident.manufacturer.lower():
+            raise ScopeError(f"not a Siglent in native mode: *IDN? says {ident.manufacturer!r}")
+        return ident
+
+    def options(self) -> dict:
+        """`*OPT?`: eleven slots (all zeros on the unit that was probed)."""
+        raw = [p.strip() for p in self.query("*OPT?").split(",")]
+        return {"raw": raw, "installed": [p for p in raw if p not in ("", "0")]}
+
+    # ---------------------------------------------------------- error queue
+    def errors(self) -> list[ScpiError]:
+        """Read (and so clear) the error queue."""
+        return self.drain_errors()
+
+    def clear_status(self) -> None:
+        self._guard()
+        self.transport.write("*CLS", self.timeout)
+
+    def event_status(self) -> int:
+        return parse_int(self.query("*ESR?"))
+
+    def status_byte(self) -> int:
+        return parse_int(self.query("*STB?"))
+
+    # --------------------------------------------------- acquisition control
+    def run(self) -> None:
+        self.write(":TRIG:RUN")  # TODO-VERIFY (setter per guide; the query form is undefined)
+
+    def stop(self) -> None:
+        self.write(":TRIG:STOP")  # TODO-VERIFY
+
+    def single(self) -> None:
+        """Arm a single acquisition: stop, then trigger mode SINGle (the
+        sequence ngscopeclient uses on this family). TODO-VERIFY."""
+        self.write(":TRIG:STOP")
+        self.write(":TRIG:MODE SING")
+
+    def force_trigger(self) -> dict:
+        """Force a trigger with `:TRIG:MODE FTRIG` (a documented mode value),
+        then put AUTO or NORMal back if that was the mode before. A prior SINGle
+        is not re-armed (that would discard the forced capture), so the result
+        says the mode was left for the caller to set. TODO-VERIFY whether the
+        scope reverts the mode by itself."""
+        before = self._k(":TRIG:MODE?", TRIGGER_MODES)
+        self.write(":TRIG:MODE FTRIG")
+        after = self._k(":TRIG:MODE?", TRIGGER_MODES)
+        restored = False
+        if before in ("AUTO", "NORMal") and after != before:
+            self.write(f":TRIG:MODE {before}")
+            after = self._k(":TRIG:MODE?", TRIGGER_MODES)
+            restored = after == before
+        return {"mode_before": before, "mode_after": after, "restored": restored}
+
+    def trigger_status(self) -> str:
+        """`Arm`, `Ready`, `Auto`, `Trig'd`, `Stop`, `Roll` (or `FStop`)."""
+        return self.query(":TRIG:STAT?")
+
+    def wait_for_trigger(self, timeout: float = 10.0, poll: float = 0.1,
+                         states: tuple[str, ...] = STOPPED_STATES) -> tuple[bool, str]:
+        """Poll the trigger status until it is one of `states` (default: the
+        acquisition has stopped, as after a single). Returns (reached, last status)."""
+        wanted = {s.upper() for s in states}
+        deadline = time.monotonic() + timeout
+        status = self.trigger_status()
+        while status.upper() not in wanted:
+            if time.monotonic() >= deadline:
+                return False, status
+            self.sleep(poll)
+            status = self.trigger_status()
+        return True, status
+
+    def autoset(self, confirm: bool = False) -> None:
+        """Run autoset. It rewrites the scale, timebase and trigger the user
+        is looking at, so it needs `confirm=True`."""
+        if not confirm:
+            raise NotConfirmed("autoset rewrites the vertical, horizontal and trigger setup: pass confirm=True")
+        self.slow_write(":AUToset")  # TODO-VERIFY the setter spelling, and that *OPC? waits for it
+
+    # -------------------------------------------------------------- channels
+    def channel(self, n: int) -> ChannelState:
+        n = _chan(n)
+        p = f":CHAN{n}"
+        return ChannelState(
+            channel=n,
+            enabled=self._b(f"{p}:SWIT?"),
+            scale=self._f(f"{p}:SCAL?"),
+            offset=self._f(f"{p}:OFFS?"),
+            coupling=self._k(f"{p}:COUP?", COUPLINGS),
+            bandwidth_limit=self._k(f"{p}:BWL?", BANDWIDTHS),
+            probe=self._f(f"{p}:PROB?"),
+            impedance=self._k(f"{p}:IMP?", IMPEDANCES),
+            unit=self._k(f"{p}:UNIT?", UNITS),
+            invert=self._b(f"{p}:INV?"),
+            skew=self._f(f"{p}:SKEW?"),
+            label_visible=self._b(f"{p}:LAB?"),
+            label_text=unquote(self.query(f"{p}:LAB:TEXT?")),
+        )
+
+    def _channel_on(self, n: int) -> bool:
+        return self._b(f":CHAN{_chan(n)}:SWIT?")
+
+    def set_channel(self, n: int, *, enabled: bool | None = None, scale: float | None = None,
+                    offset: float | None = None, coupling: str | None = None,
+                    bandwidth_limit: str | None = None, probe: float | str | None = None,
+                    impedance: str | None = None, invert: bool | None = None,
+                    unit: str | None = None, label: str | None = None,
+                    label_visible: bool | None = None, skew: float | None = None,
+                    allow_50_ohm: bool = False) -> ChannelState:
+        """Change any of the channel settings (validated first, then sent in a
+        fixed order: impedance, probe, coupling, bandwidth, unit, scale, offset,
+        invert, skew, label, enable) and return the channel read back.
+
+        50 ohm input is limited to about 5 Vrms: it is refused unless
+        `allow_50_ohm=True`, which the caller must only pass once the user has
+        confirmed the signal source. All setter spellings: TODO-VERIFY. The
+        probe ratio is sent as `:CHANn:PROB VALue,<ratio>` (or `DEFault`), the
+        form in the guide (EN11D p.57); `probe="default"` selects the default."""
+        n = _chan(n)
+        p = f":CHAN{n}"
+        cmds: list[str] = []
+        if impedance is not None:
+            imp = choose(impedance, IMPEDANCES, "impedance", IMPEDANCE_ALIASES)
+            if imp == "FIFTy" and not allow_50_ohm:
+                raise NotAllowed("50 ohm input is limited to about 5 Vrms: refused unless the user has "
+                                 "confirmed the source (allow_50_ohm=True)")
+            cmds.append(f"{p}:IMP {imp}")
+        if probe is not None:
+            if isinstance(probe, str) and probe.strip().upper() in ("DEF", "DEFAULT"):
+                cmds.append(f"{p}:PROB DEFault")
+            else:
+                ratio = float(probe)
+                if not ratio > 0:
+                    raise ValueError("probe ratio must be positive")
+                cmds.append(f"{p}:PROB VALue,{fmt_num(ratio)}")
+        if coupling is not None:
+            cmds.append(f"{p}:COUP {choose(coupling, COUPLINGS, 'coupling')}")
+        if bandwidth_limit is not None:
+            cmds.append(f"{p}:BWL {choose(bandwidth_limit, BANDWIDTHS, 'bandwidth limit')}")
+        if unit is not None:
+            cmds.append(f"{p}:UNIT {choose(unit, UNITS, 'unit')}")
+        if scale is not None:
+            if not scale > 0:
+                raise ValueError("scale must be positive")
+            cmds.append(f"{p}:SCAL {fmt_num(scale)}")
+        if offset is not None:
+            cmds.append(f"{p}:OFFS {fmt_num(offset)}")
+        if invert is not None:
+            cmds.append(f"{p}:INV {onoff(invert)}")
+        if skew is not None:
+            cmds.append(f"{p}:SKEW {fmt_num(skew)}")
+        if label is not None:
+            cmds.append(f"{p}:LAB:TEXT {quote(label)}")
+        if label_visible is not None:
+            cmds.append(f"{p}:LAB {onoff(label_visible)}")
+        if enabled is not None:
+            cmds.append(f"{p}:SWIT {onoff(enabled)}")
+        for c in cmds:
+            self.write(c)
+        return self.channel(n)
+
+    # -------------------------------------------------------------- timebase
+    def timebase(self) -> TimebaseState:
+        zoom = self._b(":TIM:WIND?")
+        return TimebaseState(
+            scale=self._f(":TIM:SCAL?"),
+            delay=self._f(":TIM:DEL?"),
+            reference_position=self._f(":TIM:REF:POS?"),
+            zoom_enabled=zoom,
+            zoom_scale=self._f(":TIM:WIND:SCAL?"),
+        )
+
+    def set_timebase(self, *, scale: float | None = None, delay: float | None = None,
+                     reference_position: float | None = None, zoom_enabled: bool | None = None,
+                     zoom_scale: float | None = None, zoom_delay: float | None = None) -> TimebaseState:
+        """Setters: TODO-VERIFY. `reference_position` is a percentage (the query
+        answered 50 for the centre). `zoom_delay` uses `:TIM:WIND:DEL`
+        (TODO-VERIFY: that query was not probed)."""
+        cmds: list[str] = []
+        if scale is not None:
+            if not scale > 0:
+                raise ValueError("timebase scale must be positive")
+            cmds.append(f":TIM:SCAL {fmt_num(scale)}")
+        if delay is not None:
+            cmds.append(f":TIM:DEL {fmt_num(delay)}")
+        if reference_position is not None:
+            if not 0 <= reference_position <= 100:
+                raise ValueError("reference position is a percentage, 0-100")
+            cmds.append(f":TIM:REF:POS {fmt_num(reference_position)}")
+        if zoom_scale is not None:
+            if not zoom_scale > 0:
+                raise ValueError("zoom scale must be positive")
+            cmds.append(f":TIM:WIND:SCAL {fmt_num(zoom_scale)}")
+        if zoom_delay is not None:
+            cmds.append(f":TIM:WIND:DEL {fmt_num(zoom_delay)}")
+        if zoom_enabled is not None:
+            cmds.append(f":TIM:WIND {onoff(zoom_enabled)}")
+        for c in cmds:
+            self.write(c)
+        return self.timebase()
+
+    # ----------------------------------------------------------- acquisition
+    def acquisition(self) -> AcquisitionState:
+        return AcquisitionState(
+            type=self._k(":ACQ:TYPE?", ACQ_TYPES),
+            mode=self.query(":ACQ:MODE?"),
+            sample_rate=self._f(":ACQ:SRAT?"),
+            memory_depth=self.query(":ACQ:MDEP?"),
+            points=parse_int(self.query(":ACQ:POIN?")),
+            resolution=self.query(":ACQ:RES?"),
+            interpolation=self._b(":ACQ:INT?"),
+            sequence=self._b(":ACQ:SEQ?"),
+        )
+
+    def set_acquisition(self, *, type: str | None = None, memory_depth: str | None = None,
+                        interpolation: bool | None = None, sequence: bool | None = None,
+                        sequence_count: int | None = None) -> AcquisitionState:
+        """Setters: TODO-VERIFY. Memory depth is text like `1M` or `20M`; the
+        scope may only accept it in certain run states (TODO-VERIFY). The
+        sequence count command `:ACQ:SEQ:COUN` was not probed; the average count
+        (`:ACQ:AVER`) is not recognised on this unit, so it is not offered."""
+        cmds: list[str] = []
+        slow: set[str] = set()
+        if type is not None:
+            cmds.append(f":ACQ:TYPE {choose(type, ACQ_TYPES, 'acquisition type')}")
+        if memory_depth is not None:
+            md = str(memory_depth).strip()
+            if not _MEM_DEPTH.match(md):
+                raise ValueError(f"memory depth looks like '1M' or '20M', not {memory_depth!r}")
+            cmds.append(f":ACQ:MDEP {md.upper()}")
+            slow.add(cmds[-1])  # a memory-depth change can keep the scope busy for a while
+        if interpolation is not None:
+            cmds.append(f":ACQ:INT {onoff(interpolation)}")
+        if sequence_count is not None:
+            if sequence_count < 1:
+                raise ValueError("sequence count must be at least 1")
+            cmds.append(f":ACQ:SEQ:COUN {int(sequence_count)}")
+        if sequence is not None:
+            cmds.append(f":ACQ:SEQ {onoff(sequence)}")
+        for c in cmds:
+            self.slow_write(c) if c in slow else self.write(c)
+        return self.acquisition()
+
+    # --------------------------------------------------------------- trigger
+    def trigger(self) -> TriggerState:
+        """Mode, type and status always; the edge fields only while the type is
+        EDGE (the only type whose queries have been exercised)."""
+        st = TriggerState(mode=self._k(":TRIG:MODE?", TRIGGER_MODES), type=self.query(":TRIG:TYPE?"),
+                          status=self.trigger_status())
+        if st.type.strip().upper() == "EDGE":
+            st.source = self.query(":TRIG:EDGE:SOUR?")
+            st.level = self._f(":TRIG:EDGE:LEV?")
+            st.slope = self._k(":TRIG:EDGE:SLOP?", SLOPES)
+            st.coupling = self._k(":TRIG:EDGE:COUP?", TRIGGER_COUPLINGS)
+            st.holdoff = self._f(":TRIG:EDGE:HLDT?")
+        return st
+
+    def set_trigger(self, *, mode: str | None = None, source: str | None = None,
+                    level: float | None = None, slope: str | None = None,
+                    coupling: str | None = None, holdoff: float | None = None) -> TriggerState:
+        """Edge-trigger setup. Setting any edge parameter first selects the edge
+        trigger type if another type is active. Setters: TODO-VERIFY (the
+        hold-off enable, if there is one, is not handled)."""
+        cmds: list[str] = []
+        edge_args = any(v is not None for v in (source, level, slope, coupling, holdoff))
+        if edge_args and self.query(":TRIG:TYPE?").strip().upper() != "EDGE":
+            cmds.append(":TRIG:TYPE EDGE")
+        if source is not None:
+            cmds.append(f":TRIG:EDGE:SOUR {_source(source)}")
+        if level is not None:
+            cmds.append(f":TRIG:EDGE:LEV {fmt_num(level)}")
+        if slope is not None:
+            cmds.append(f":TRIG:EDGE:SLOP {choose(slope, SLOPES, 'slope', {'RISE': 'RISing', 'FALL': 'FALLing'})}")
+        if coupling is not None:
+            cmds.append(f":TRIG:EDGE:COUP {choose(coupling, TRIGGER_COUPLINGS, 'trigger coupling')}")
+        if holdoff is not None:
+            if holdoff < 0:
+                raise ValueError("hold-off must not be negative")
+            cmds.append(f":TRIG:EDGE:HLDT {fmt_num(holdoff)}")
+        if mode is not None:
+            cmds.append(f":TRIG:MODE {choose(mode, TRIGGER_MODES, 'trigger mode')}")
+        for c in cmds:
+            self.write(c)
+        return self.trigger()
+
+    # ---------------------------------------------------------- measurements
+    def measure(self, source: str, items: list[str] | tuple[str, ...], enable: bool = False,
+                leave_on: bool = False) -> dict:
+        """Simple-mode measurements of `items` on `source`.
+
+        A value query for a measurement that is switched off may hang the scope,
+        so before any value is asked for this confirms that the channel is on,
+        that the simple measurement mode is selected and that measurement is
+        enabled (`:MEAS?`; with `enable=True` it is switched on for the read
+        and off again), and it switches each item on (`:MEAS:SIMP:ITEM
+        <item>,ON`). Items cannot be queried, so what was on before is unknown:
+        afterwards the items are switched off again unless `leave_on` (an item the
+        user already had on the screen is therefore switched off too). The
+        simple-measurement source is pointed at `source` and put back.
+        A value the scope cannot compute comes back as None.
+        TODO-VERIFY: `:MEAS?` and `:MEAS ON|OFF` (guide p.336), the
+        `:MEAS:SIMP:ITEM` and `:MEAS:SIMP:SOUR` setters and `:MEAS:SIMP:VAL?
+        <item>` were not probed."""
+        src = _source(source)
+        names = []
+        for it in items:
+            name = str(it).strip().upper()
+            if name not in MEASURE_ITEMS:
+                raise ValueError(f"unknown measurement item {it!r}")
+            names.append(name)
+        if not names:
+            raise ValueError("no measurement items given")
+        if not self._channel_on(int(src[1])):
+            raise ScopeError(f"channel {src} is off: switch it on before measuring it")
+        mode = self.query(":MEAS:MODE?")
+        if not mode.strip().upper().startswith("SIMP"):
+            raise ScopeError(f"measurement mode is {mode!r}, not SIMPle; the driver does not change it")
+        turned_on = False
+        if not self._b(":MEAS?"):
+            if not enable:
+                raise ScopeError("measurement is switched off: asking an off measurement for values can hang "
+                                 "the scope. Pass enable=True to switch it on for the read (and off again)")
+            self.write(":MEAS ON")
+            turned_on = True
+        original = self.query(":MEAS:SIMP:SOUR?").strip()
+        values: dict[str, float | None] = {}
+        raw: dict[str, str] = {}
+        switched: list[str] = []
+        try:
+            if original.upper() != src:
+                self.write(f":MEAS:SIMP:SOUR {src}")
+            for name in names:
+                self.write(f":MEAS:SIMP:ITEM {name},ON")
+                switched.append(name)
+            for name in names:
+                text = self.query(f":MEAS:SIMP:VAL? {name}")
+                raw[name] = text
+                values[name] = parse_float_or_none(text)
+        finally:
+            self._restore_measure(original, src, turned_on, [] if leave_on else switched)
+        return {"source": src, "values": values, "raw": raw, "items_left_on": names if leave_on else []}
+
+    def _restore_measure(self, original: str, src: str, turned_on: bool, items_off: list[str]) -> None:
+        """Put the measurement items, source and enable back. Never masks an
+        error that is already in flight, and does nothing once the scope has
+        stopped answering."""
+        if self.dead:
+            return
+        try:
+            for name in items_off:
+                self.write(f":MEAS:SIMP:ITEM {name},OFF")
+            if original.upper() != src:
+                self.write(f":MEAS:SIMP:SOUR {original}")
+            if turned_on:
+                self.write(":MEAS OFF")
+        except SdsError:
+            pass
+
+    # ------------------------------------------------------------ DVM, counter
+    def dvm(self) -> dict:
+        """The value is only asked for while the DVM is on."""
+        enabled = self._b(":DVM?")
+        out = {"enabled": enabled, "source": self.query(":DVM:SOUR?"),
+               "mode": self._k(":DVM:MODE?", DVM_MODES), "value": None}
+        if enabled:
+            out["value"] = parse_float_or_none(self.query(":DVM:CURR?"))
+        return out
+
+    def set_dvm(self, *, enabled: bool | None = None, source: str | None = None,
+                mode: str | None = None) -> dict:
+        """Setters: TODO-VERIFY (`:DVM ON|OFF`, `:DVM:SOUR`, `:DVM:MODE`)."""
+        cmds = []
+        if source is not None:
+            cmds.append(f":DVM:SOUR {_source(source)}")
+        if mode is not None:
+            cmds.append(f":DVM:MODE {choose(mode, DVM_MODES, 'DVM mode')}")
+        if enabled is not None:
+            cmds.append(f":DVM {onoff(enabled)}")
+        for c in cmds:
+            self.write(c)
+        return self.dvm()
+
+    def counter(self) -> dict:
+        """The value is only asked for while the counter is on.
+        TODO-VERIFY: `:COUN:CURR?` (the reading) was not probed."""
+        enabled = self._b(":COUN?")
+        out = {"enabled": enabled, "source": self.query(":COUN:SOUR?"),
+               "mode": self.query(":COUN:MODE?"), "value": None}
+        if enabled:
+            out["value"] = parse_float_or_none(self.query(":COUN:CURR?"))
+        return out
+
+    def set_counter(self, *, enabled: bool | None = None, source: str | None = None,
+                    mode: str | None = None) -> dict:
+        """Setters: TODO-VERIFY. `mode` is passed through as a keyword
+        (`FREQuency` is the only value seen)."""
+        cmds = []
+        if source is not None:
+            cmds.append(f":COUN:SOUR {_source(source)}")
+        if mode is not None:
+            if not re.fullmatch(r"[A-Za-z]{3,12}", mode):
+                raise ValueError(f"invalid counter mode {mode!r}")
+            cmds.append(f":COUN:MODE {mode}")
+        if enabled is not None:
+            cmds.append(f":COUN {onoff(enabled)}")
+        for c in cmds:
+            self.write(c)
+        return self.counter()
+
+    # ------------------------------------------------------------ screenshot
+    def screenshot(self, timeout: float = SCREENSHOT_TIMEOUT_S) -> bytes:
+        """The screen as PNG bytes (`:PRIN? PNG`: a raw PNG plus one LF)."""
+        return extract_png(self._query_bytes(":PRIN? PNG", timeout))
+
+    # -------------------------------------------------------------- waveform
+    def fetch_waveform(self, source: str = "C1", *, width: str = "BYTE", start: int = 0,
+                       points: int | None = None, max_chunk: int = 1_000_000,
+                       max_points: int | None = None, alignment: str = "descriptor",
+                       adc_bits: int | None = None, stop_first: bool = False,
+                       restore: bool = True) -> Waveform:
+        """Read a channel's waveform memory in chunks.
+
+        The channel must be on (reading an off channel is not attempted: value
+        queries for disabled features can hang the scope). Sequence: remember
+        `:WAV:SOUR/WIDT/STAR/POIN/INT`, set source, width, interval 1 (and, for
+        WORD, byte order LSB if the scope accepts it), `:WAV:STAR`/`:WAV:POIN`,
+        then `:WAV:PRE?` (346-byte WAVEDESC) and `:WAV:DATA?` pieces of at most
+        min(`:WAV:MAXP?`, max_chunk) points, advancing `:WAV:STAR` by the points
+        actually received (firmware 1.2.x has been seen to ignore the page size,
+        so the announced size is never trusted). The pointers are restored
+        afterwards unless `restore=False`. `max_points` refuses before reading
+        anything if the record is longer. With `stop_first` the acquisition is
+        stopped first (left stopped): the guide advises reading a frozen frame.
+
+        Time: t0 = delay - timebase * 10 / 2 + start * dt, dt = interval /
+        `:ACQ:SRAT?` (guide EN11G p.759; TODO-VERIFY the sign of the delay with a
+        non-zero horizontal position). Volts: see wavedesc.py (BYTE divisor is
+        codes-per-div / 2**(adc_bits - 8), taken from a real descriptor); `adc_bits`
+        and `alignment` override the descriptor for WORD (measured: the descriptor
+        gives 7680 codes/div and 16 bits in both widths, WORD is little endian
+        and 12-bit left-aligned)."""
+        src = _source(source)
+        width = choose(width, WIDTHS, "width")
+        bps = 1 if width == "BYTE" else 2
+        if start < 0 or (points is not None and points < 1) or max_chunk < 1:
+            raise ValueError("start must be >= 0, points and max_chunk at least 1")
+        if not self._channel_on(int(src[1])):
+            raise ScopeError(f"channel {src} is off: switch it on before reading its waveform")
+        if stop_first:
+            self.stop()
+        saved: dict[str, str] = {}
+        warnings: list[str] = []
+        if restore:
+            # `:WAV:BYT?` answers (measured on hardware), so byte order is restored too
+            saved = {k: self.query(f":WAV:{k}?").strip() for k in ("SOUR", "WIDT", "STAR", "POIN", "INT", "BYT")}
+            prev = re.fullmatch(r"C([1-4])", saved["SOUR"].upper())
+            if prev and not self._channel_on(int(prev.group(1))):
+                # selecting a channel that is off as the source can switch it on (measured on hardware)
+                del saved["SOUR"]
+                warnings.append(f"the previous waveform source {prev.group(0)} is off, so it was not "
+                                f"selected again: the source is left at {src}")
+        try:
+            total = parse_int(self.query(":ACQ:POIN?"))
+            maxp = parse_int(self.query(":WAV:MAXP?"))
+            srate = self._f(":ACQ:SRAT?")
+            if not srate > 0:
+                raise ScopeError(f"the scope reports a sample rate of {srate}")
+            avail = total - start
+            if avail <= 0:
+                raise ScopeError(f"nothing to read: {total} points available, start is {start}")
+            want = avail if points is None else min(points, avail)
+            if max_points is not None and want > max_points:
+                raise ScopeError(f"{want} points requested, more than the limit of {max_points}: "
+                                 "ask for fewer points or another format")
+            chunk = max(1, min(maxp, max_chunk, want))
+            self.write(f":WAV:SOUR {src}")
+            self.write(f":WAV:WIDT {width}")
+            self.write(":WAV:INT 1")
+            if width == "WORD":
+                try:
+                    self.write(":WAV:BYT LSB")  # LSB is what `:WAV:BYT?` answered (measured); setter TODO-VERIFY
+                except CommandRejected:
+                    warnings.append("the scope does not accept :WAV:BYT; WORD byte order assumed LSB")
+            self.write(f":WAV:STAR {start}")
+            self.write(f":WAV:POIN {chunk}")
+            pre = decode_preamble(parse_block(self._query_bytes(":WAV:PRE?", PREAMBLE_TIMEOUT_S)).payload)
+            if pre.comm_type != (0 if width == "BYTE" else 1):
+                warnings.append(f"preamble comm_type {pre.comm_type} does not match width {width}")
+            interval = max(pre.data_interval, 1)
+            if interval != 1:
+                warnings.append(f"the scope reports data interval {interval} although 1 was set")
+            data = bytearray()
+            got = 0
+            set_poin = chunk
+            for _ in range(want + 2):  # each pass reads at least one point or raises
+                if got >= want:
+                    break
+                n = min(chunk, want - got)
+                if got:
+                    self.write(f":WAV:STAR {start + got}")
+                if n != set_poin:
+                    self.write(f":WAV:POIN {n}")
+                    set_poin = n
+                payload = parse_block(self._query_bytes(":WAV:DATA?", WAVEFORM_TIMEOUT_S)).payload
+                if len(payload) % bps:
+                    raise ScopeError(f"chunk of {len(payload)} bytes is not a whole number of {width} samples")
+                received = len(payload) // bps
+                if received == 0:
+                    raise ScopeError(f"the scope returned no data at point {start + got}")
+                if received < n:
+                    note = "the scope returned fewer points than requested; re-paginated by what arrived"
+                    if note not in warnings:
+                        warnings.append(note)
+                take = min(received, n)
+                data += payload[:take * bps]
+                got += take
+            bits = pre.adc_bits if adc_bits is None else adc_bits
+            codes, used = decode_samples(bytes(data), width, bits, alignment)
+            gain, offset = pre.volts_scaling(width, adc_bits)
+            dt = interval / srate
+            if abs(pre.horizontal_interval - dt) > 1e-3 * dt:
+                warnings.append(f"preamble interval {pre.horizontal_interval:.6g} s disagrees with "
+                                f"1 / :ACQ:SRAT? = {dt:.6g} s; used the latter")
+            delay = self._f(":TIM:DEL?")
+            tscale = self._f(":TIM:SCAL?")
+            t0 = delay - tscale * GRID_DIVISIONS / 2 + start * dt
+            return Waveform(source=src, width=width, codes=codes, gain=gain, offset=offset, t0=t0,
+                            dt=dt, start=start, preamble=pre, alignment=used, warnings=warnings,
+                            sample_rate_hz=srate / interval)
+        except InstrumentUnresponsive as e:
+            raise InstrumentUnresponsive(f"{e}. The scope's :WAV: pointers may have been left changed.") from None
+        finally:
+            self._restore_waveform(saved)
+
+    def _restore_waveform(self, saved: dict[str, str]) -> None:
+        """Put the waveform pointers back. Skipped once the scope has stopped
+        answering (they are then left changed, and the error says so)."""
+        if not saved or self.dead:
+            return
+        try:
+            for key, value in saved.items():
+                self.write(f":WAV:{key} {value}", check=False)
+            self._drain(self.liveness_timeout)
+        except (SdsError, ValueError):
+            pass
+
+    # ------------------------------------------------------------ raw access
+    def _gate(self, gate: str | None) -> None:
+        if gate == "trig_edge" and self.query(":TRIG:TYPE?").strip().upper() != "EDGE":
+            raise NotAllowed("edge-trigger settings are only queried while the trigger type is EDGE")
+        if gate == "dvm" and not self._b(":DVM?"):
+            raise NotAllowed("the DVM reading is only queried while the DVM is on")
+        if gate == "counter" and not self._b(":COUN?"):
+            raise NotAllowed("the counter reading is only queried while the counter is on")
+
+    def raw_query(self, command: str, timeout: float | None = None) -> str:
+        """A query that passed the raw allow-list (safety.py), after any
+        precondition (gate) has been confirmed on the scope."""
+        _, is_query, gate = check_raw(command)
+        if not is_query:
+            raise ScopeError("raw_query needs a query (ending in '?'); use raw_write for commands")
+        self._gate(gate)
+        return self.query(command.strip(), timeout=timeout)
+
+    def raw_write(self, command: str) -> None:
+        """A command that passed the raw allow-list; the error queue is checked afterwards."""
+        _, is_query, _ = check_raw(command)
+        if is_query:
+            raise ScopeError("raw_write needs a command, not a query; use raw_query")
+        self.write(command.strip())
+
+    # --------------------------------------------- dedicated destructive ops
+    def reset(self, confirm: bool = False) -> None:
+        """`*RST`: factory defaults. Discards the user's setup."""
+        if not confirm:
+            raise NotConfirmed("*RST restores factory defaults and discards the current setup: pass confirm=True")
+        self._guard()
+        self.transport.write("*RST", self.timeout)
+        self._await_completion("*RST", SLOW_TIMEOUT_S)  # TODO-VERIFY the duration and that *OPC? answers
+        self._confirm("*RST")
+
+    def recall_factory_default(self, confirm: bool = False) -> None:
+        """`:RECall:FDEFault` (guide EN11D). TODO-VERIFY it behaves as `*RST` does."""
+        if not confirm:
+            raise NotConfirmed("recalling the factory default discards the current setup: pass confirm=True")
+        self.slow_write(":RECall:FDEFault")
+
+    # --------------------------------------------------------------- summary
+    def snapshot(self) -> dict:
+        """Everything worth knowing at a glance (queries the probe saw answered)."""
+        return {
+            "acquisition": self.acquisition().to_dict(),
+            "timebase": self.timebase().to_dict(),
+            "channels": [self.channel(n).to_dict() for n in CHANNELS],
+            "trigger": self.trigger().to_dict(),
+            "measure_mode": self.query(":MEAS:MODE?"),
+            "dvm_enabled": self._b(":DVM?"),
+            "counter_enabled": self._b(":COUN?"),
+        }
+
+    def health(self) -> dict:
+        """Is the SCPI processor answering? A patient `*IDN?` sentinel (a busy
+        scope gets `health_timeout` seconds), which also puts the reply stream
+        back in step, then a normal `*IDN?` and the error queue."""
+        self.dead = None  # a fresh look: the caller decides whether to trust the old latch
+        dead = self._alive("the health check")
+        if dead:
+            raise dead
+        ident = self.identify()
+        return {"alive": True, "model": ident.model, "errors": [e.to_dict() for e in self.drain_errors()]}
+
+
+@contextmanager
+def connect(serial: str | None = None, lock_timeout: float = 10.0,
+            timeout: float = DEFAULT_TIMEOUT_S) -> Iterator[Scope]:
+    """Open the scope (USB), check it is a Siglent in native SCPI mode, and
+    close it again, releasing the cross-process lock."""
+    transport = open_transport(serial, lock_timeout=lock_timeout, timeout=timeout)
+    try:
+        scope = Scope(transport, timeout=timeout)
+        scope.verify_identity()
+        yield scope
+    finally:
+        transport.close()

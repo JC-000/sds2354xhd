@@ -1,0 +1,464 @@
+"""A fake SDS2354X HD that models the behaviour documented in
+docs/research/probe-findings.md: silent unknown queries with a -113 queue entry,
+`*ESR?` bit 5, reply shapes, the `#9`/`#5` blocks with the double LF, and the raw
+PNG with one LF. The `:WAV:PRE?` reply is the descriptor captured from the real
+instrument (tests/fixtures/wavedesc_c1_byte.bin) patched for the current state.
+
+It is a `Transport`, so the driver runs on it unchanged, and `respond()` can
+stand behind a fake USB device (fake_usb.py).
+
+The wedge. On the real scope, cursor value queries sent while cursors were off
+logged `-200,"Execution error"` and then the whole SCPI processor stopped
+answering (display frozen, front panel dead) until forcibly powered off. The fake
+reproduces that for the cursor queries (observed; `delay` makes the -200 readable
+for a few more commands first), and *assumes* the same for other value queries of
+a disabled feature (measurement values with measurement or the item off, DVM/counter
+readings with the function off, edge-trigger queries while another trigger type is
+selected): guesses that make the tests strict, not observed behaviour. Once wedged it
+answers nothing until `reset_wedge()`.
+
+Measured on the real scope and modelled: reading a waveform whose channel is off
+switches that channel on (and halves the sample rate), and the reply is the short
+non-block text `C2:WF DAT2,#90000000` plus LF (24 bytes on the real unit; the fake
+uses the text as quoted). WORD samples are 12-bit values
+left-aligned in 16-bit little-endian words (low nibble zero); BYTE is word >> 8.
+
+Busy. `busy_for(n)` makes the next n reads time out while replies stay queued, as a
+scope does while it is busy: the replies arrive later, in order.
+"""
+
+from __future__ import annotations
+
+import re
+import struct
+import zlib
+from pathlib import Path
+
+from siglent_sds2354xhd.errors import NoReply
+from siglent_sds2354xhd.scpi import choose, header_matches, header_parts, parse_float
+from siglent_sds2354xhd.transport import Transport
+
+FAKE_IDN = "Siglent Technologies,SDS2354X HD,FAKE0000000001,2.5.0.1.2.3.4"
+FIXTURES = Path(__file__).parent / "fixtures"
+REAL_DESCRIPTOR = (FIXTURES / "wavedesc_c1_byte.bin").read_bytes()
+
+
+def make_png(width: int = 8, height: int = 4) -> bytes:
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        body = kind + data
+        return struct.pack(">I", len(data)) + body + struct.pack(">I", zlib.crc32(body) & 0xFFFFFFFF)
+
+    raw = b"".join(b"\x00" + bytes((x * 7 + y) % 256 for x in range(width)) for y in range(height))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 0, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+
+
+def patch_descriptor(base: bytes = REAL_DESCRIPTOR, **f) -> bytes:
+    """The real descriptor with some fields changed (offsets as in wavedesc.py)."""
+    buf = bytearray(base)
+    fmt = {"comm_type": ("<h", 32), "wave_array_bytes": ("<i", 60), "wave_array_count": ("<i", 116),
+           "first_point": ("<i", 132), "data_interval": ("<i", 136), "vertical_gain": ("<f", 156),
+           "vertical_offset": ("<f", 160), "code_per_div": ("<f", 164), "adc_bits": ("<h", 172),
+           "horizontal_interval": ("<f", 176), "probe_attenuation": ("<f", 328),
+           "wave_source": ("<h", 344)}
+    for k, v in f.items():
+        code, off = fmt[k]
+        struct.pack_into(code, buf, off, v)
+    return bytes(buf)
+
+
+def _f(v: float) -> str:
+    return f"{v:.2E}"
+
+
+_OFF_ON_CH = ("C1", "C2", "C3", "C4")
+
+# pattern, default, kind ("float", "bool", "str", "quoted", "int", "probe") or tuple of enum options, writable
+_ENTRIES: list[tuple[str, object, object, bool]] = []
+for _n in (1, 2, 3, 4):
+    _ENTRIES += [
+        (f"CHANnel{_n}:SWITch", _n == 1, "bool", True),
+        (f"CHANnel{_n}:SCALe", 1.0, "float", True),
+        (f"CHANnel{_n}:OFFSet", 0.0, "float", True),
+        (f"CHANnel{_n}:COUPling", "DC", ("DC", "AC", "GND"), True),
+        (f"CHANnel{_n}:BWLimit", "FULL", ("FULL", "20M", "200M"), True),
+        (f"CHANnel{_n}:PROBe", 1.0, "probe", True),
+        (f"CHANnel{_n}:IMPedance", "ONEMeg", ("ONEMeg", "FIFTy"), True),
+        (f"CHANnel{_n}:UNIT", "V", ("V", "A", "W", "U"), True),
+        (f"CHANnel{_n}:INVert", False, "bool", True),
+        (f"CHANnel{_n}:SKEW", 0.0, "float", True),
+        (f"CHANnel{_n}:VISible", True, "bool", True),
+        (f"CHANnel{_n}:LABel", False, "bool", True),
+        (f"CHANnel{_n}:LABel:TEXT", str(_n), "quoted", True),
+    ]
+_ENTRIES += [
+    ("ACQuire:TYPE", "NORMal", ("NORMal", "PEAK", "AVERage", "ERES"), True),
+    ("ACQuire:MODE", "YT", "str", False),
+    ("ACQuire:SRATe", 2e9, "float", False),
+    ("ACQuire:MDEPth", "20M", "str", True),
+    ("ACQuire:RESolution", "16Bits", "str", False),
+    ("ACQuire:INTerpolation", True, "bool", True),
+    ("ACQuire:SEQuence", False, "bool", True),
+    ("TIMebase:SCALe", 1e-6, "float", True),
+    ("TIMebase:DELay", 0.0, "float", True),
+    ("TIMebase:REFerence:POSition", 50.0, "float", True),
+    ("TIMebase:WINDow", False, "bool", True),
+    ("TIMebase:WINDow:SCALe", 5e-7, "float", True),
+    ("TRIGger:MODE", "AUTO", ("AUTO", "NORMal", "SINGle", "FTRIG"), True),
+    ("TRIGger:TYPE", "EDGE", ("EDGE", "PULSe"), True),
+    ("TRIGger:EDGE:SOURce", "C1", _OFF_ON_CH, True),
+    ("TRIGger:EDGE:LEVel", 0.0, "float", True),
+    ("TRIGger:EDGE:SLOPe", "RISing", ("RISing", "FALLing", "ALTernate"), True),
+    ("TRIGger:EDGE:COUPling", "DC", ("DC", "AC", "LFReject", "HFReject"), True),
+    ("TRIGger:EDGE:HLDTime", 8e-9, "float", True),
+    ("DVM", False, "bool", True),
+    ("DVM:SOURce", "C1", _OFF_ON_CH, True),
+    ("DVM:MODE", "DCavg", ("DCavg", "DCRMs", "ACRMs", "PKPK", "AMPLitude"), True),
+    ("DVM:CURRent", 1.234, "float", False),
+    ("COUNter", False, "bool", True),
+    ("COUNter:SOURce", "C1", _OFF_ON_CH, True),
+    ("COUNter:MODE", "FREQuency", "str", True),
+    ("COUNter:CURRent", 1000.0, "float", False),
+    ("MEASure", False, "bool", True),
+    ("MEASure:MODE", "SIMPle", ("SIMPle", "ADVanced"), True),
+    ("MEASure:SIMPle:SOURce", "C1", _OFF_ON_CH, True),
+    ("MEASure:ADVanced:STATus", False, "bool", True),
+    ("CURSor:MODE", "MANual,X", "str", False),
+    ("CURSor:SOURce", "C1", _OFF_ON_CH, True),
+    ("DISPlay:TYPE", "VECTor", "str", True),
+    ("DISPlay:GRID", "FULL", "str", True),
+    ("DISPlay:INTensity", 50, "int", True),
+    ("DISPlay:PERSistence", "OFF", "str", True),
+    ("DISPlay:TRANsparency", 80, "int", True),
+    ("DISPlay:MENU", "EMBedded", "str", True),
+    ("DISPlay:COLor", False, "bool", True),
+    ("DIGital", False, "bool", True),
+    ("DIGital:THReshold", "TTL", "str", True),
+    ("DECode", False, "bool", True),
+    ("SEARch", False, "bool", True),
+    ("MTESt", False, "bool", True),
+    ("FUNCtion1", False, "bool", True),
+    ("FUNCtion1:OPERation", "ADD", "str", True),
+    ("FUNCtion1:SOURce", "C1", _OFF_ON_CH, True),
+    ("SYSTem:VERSion", "1999.0", "str", False),
+    ("SYSTem:DATE", "20000101", "str", False),
+    ("SYSTem:TIME", "000000", "str", False),
+    ("SYSTem:LANGuage", "ENGLish", "str", True),
+    ("SYSTem:BUZZer", True, "bool", True),
+    ("WAVeform:SOURce", "C1", _OFF_ON_CH, True),
+    ("WAVeform:WIDTh", "BYTE", ("BYTE", "WORD"), True),
+    ("WAVeform:BYTeorder", "LSB", ("LSB", "MSB"), True),
+    ("WAVeform:STARt", 0, "int", True),
+    ("WAVeform:POINt", 0, "int", True),
+    ("WAVeform:INTerval", 1, "int", True),
+    ("WAVeform:MAXPoint", 5000000, "int", False),
+]
+
+
+class FakeScope(Transport):
+    name = "fake"
+
+    def __init__(self, *, points: int = 20000, idn: str = FAKE_IDN, page_cap: int | None = None,
+                 maxp: int = 5000000, byte_order_command: bool = True):
+        self.state: dict[str, object] = {}
+        self.entries: list[tuple[str, object, bool]] = []
+        for pattern, default, kind, writable in _ENTRIES:
+            self.state[pattern] = default
+            self.entries.append((pattern, kind, writable))
+        self.state["WAVeform:MAXPoint"] = maxp
+        self.points = points
+        self.idn = idn
+        self.page_cap = page_cap  # quirk: never return more than this per DATA?
+        self.byte_order_command = byte_order_command  # :WAV:BYT is EN11G only
+        self.errors: list[str] = []
+        self.esr = 0
+        self.png = make_png()
+        self.log: list[tuple[str, float | None]] = []
+        self.replies: list[bytes] = []
+        self.busy_reads = 0
+        self.countdown: int | None = None
+        self._dead = False
+        self.off_channel_reads = 0
+        self.closed = False
+        self.trigger_status = "Auto"
+        self.stop_after_polls = 2
+        self._armed_polls = 0
+        self.measure_items: set[str] = set()
+        self.measure_values = {"PKPK": 2.0, "MEAN": 0.5, "FREQ": 1000.0, "RMS": None}
+        self.wedge_cause: str | None = None
+        self.wedge_delay = 0  # commands still answered after the -200 of a cursor wedge
+
+    @property
+    def wedged(self) -> bool:
+        """Hung, or about to hang (a delayed wedge whose -200 is still readable)."""
+        return self._dead or self.countdown is not None
+
+    @wedged.setter
+    def wedged(self, value: bool) -> None:
+        self._dead = bool(value)
+
+    # ---- Transport
+    def write(self, command, timeout=None):
+        text = command.decode("ascii") if isinstance(command, bytes) else command
+        self.log.append((text.strip(), timeout))
+        reply = self.respond(text.strip())
+        if reply is not None:
+            self.replies.append(reply)
+
+    def read_message(self, timeout=None):
+        if self.busy_reads > 0:
+            self.busy_reads -= 1  # busy: nothing now, the queued replies come later
+            raise NoReply("no reply from the scope (timed out)")
+        if not self.replies:
+            raise NoReply("no reply from the scope (timed out)")
+        return self.replies.pop(0)
+
+    def busy_for(self, reads: int) -> None:
+        self.busy_reads = reads
+
+    def close(self):
+        self.closed = True
+
+    # ---- helpers for tests
+    def commands(self) -> list[str]:
+        return [c for c, _ in self.log]
+
+    def writes(self) -> list[str]:
+        return [c for c in self.commands() if "?" not in c.split(" ")[0]]
+
+    def push_error(self, code: int, text: str) -> None:
+        self.errors.append(f'{code},"{text}"')
+        self.esr |= 32 if -200 < code <= -100 else 0
+
+    def reset_wedge(self) -> None:
+        self._dead = False
+        self.countdown = None
+        self.wedge_cause = None
+        self.replies.clear()
+
+    def _wedge(self, cause: str, delay: int = 0) -> None:
+        """Log -200 and hang: at once, or after answering `delay` more commands."""
+        self.push_error(-200, "Execution error")
+        self.wedge_cause = cause
+        if delay:
+            self.countdown = delay
+        else:
+            self._dead = True
+
+    # ---- the instrument
+    def respond(self, command: str) -> bytes | None:
+        if self._dead:
+            return None  # the SCPI processor is gone: nothing is ever answered
+        if self.countdown is not None:
+            if self.countdown <= 0:
+                self._dead, self.countdown = True, None
+                return None
+            self.countdown -= 1
+        return self._respond(command)
+
+    def _respond(self, command: str) -> bytes | None:
+        mnemonics, is_query, args = header_parts(command)
+        if not mnemonics:
+            return None
+        head = mnemonics[0]
+        if head == "*IDN":
+            return self.idn.encode() + b"\n"
+        if head == "*OPT":
+            return b"0,0,0,0,0,0,0,0,0,0,0\n"
+        if head == "*OPC":
+            return b"1\n"
+        if head == "*STB":
+            return b"0\n"
+        if head == "*ESR":
+            value, self.esr = self.esr, 0
+            return f"{value}\n".encode()
+        if head == "*CLS":
+            self.errors.clear()
+            self.esr = 0
+            return None
+        if head == "*RST":
+            log = self.log
+            self.__init__(points=self.points, idn=self.idn, page_cap=self.page_cap,
+                          byte_order_command=self.byte_order_command)
+            self.log = log
+            return None
+        if header_matches("SYSTem:ERRor", mnemonics) and is_query:
+            return (self.errors.pop(0) if self.errors else '0,"No error"').encode() + b"\n"
+        if header_matches("CURSor", mnemonics, prefix=True) and is_query and not header_matches(
+                "CURSor:MODE", mnemonics) and not header_matches("CURSor:SOURce", mnemonics):
+            # observed on the real scope: IXDelta?/MITem? with cursors off
+            self._wedge("cursor value query while cursors are off", delay=self.wedge_delay)
+            return None
+        if header_matches("AUToset", mnemonics) and not is_query:
+            return None
+        if header_matches("RECall:FDEFault", mnemonics) and not is_query:
+            return None
+        if header_matches("TRIGger:RUN", mnemonics) and not is_query:
+            self.trigger_status = "Auto"
+            return None
+        if header_matches("TRIGger:STOP", mnemonics) and not is_query:
+            self.trigger_status = "Stop"
+            return None
+        if header_matches("TRIGger:STATus", mnemonics) and is_query:
+            if self.trigger_status == "Ready":
+                self._armed_polls += 1
+                if self._armed_polls >= self.stop_after_polls:
+                    self.trigger_status = "Stop"
+            return self.trigger_status.encode() + b"\n"
+        if header_matches("TRIGger:EDGE", mnemonics, prefix=True) and is_query \
+                and self.state["TRIGger:TYPE"] != "EDGE":
+            self._wedge("edge-trigger query while another trigger type is selected (assumed)")
+            return None
+        if header_matches("ACQuire:POINts", mnemonics) and is_query:
+            return (_f(float(self.points)) + "\n").encode()
+        if header_matches("PRINt", mnemonics) and is_query:
+            return self.png + b"\n" if args.upper() == "PNG" else self._undefined(command, is_query)
+        if header_matches("WAVeform:PREamble", mnemonics) and is_query:
+            return self._preamble()
+        if header_matches("WAVeform:DATA", mnemonics) and is_query:
+            return self._data()
+        if header_matches("WAVeform:BYTeorder", mnemonics) and not is_query and not self.byte_order_command:
+            return self._undefined(command, is_query)
+        if header_matches("MEASure:SIMPle:ITEM", mnemonics) and not is_query:
+            name, _, flag = args.partition(",")
+            (self.measure_items.add if flag.strip().upper() == "ON" else self.measure_items.discard)(
+                name.strip().upper())
+            return None
+        if header_matches("MEASure:SIMPle:VALue", mnemonics) and is_query:
+            item = args.upper()
+            if not self.state["MEASure"] or item not in self.measure_items:
+                self._wedge("measurement value query with measurement or the item off (assumed)")
+                return None
+            if item not in self.measure_values:
+                return self._undefined(command, is_query)
+            v = self.measure_values[item]
+            return b"****\n" if v is None else _f(v).encode() + b"\n"
+        if header_matches("DVM:CURRent", mnemonics) and is_query and not self.state["DVM"]:
+            self._wedge("DVM reading with the DVM off (assumed)")
+            return None
+        if header_matches("COUNter:CURRent", mnemonics) and is_query and not self.state["COUNter"]:
+            self._wedge("counter reading with the counter off (assumed)")
+            return None
+        for pattern, kind, writable in self.entries:
+            if self._matches(pattern, mnemonics):
+                return self._entry(pattern, kind, writable, command, is_query, args)
+        return self._undefined(command, is_query)
+
+    @staticmethod
+    def _matches(pattern: str, mnemonics: list[str]) -> bool:
+        """Entries for channels are stored as CHANnel1:..; match them as CHANnel<n>
+        and require the digit to agree (likewise FUNCtion1)."""
+        m = re.match(r"(CHANnel|FUNCtion)(\d)(.*)", pattern)
+        if m:
+            if not mnemonics or not mnemonics[0][-1:] == m.group(2):
+                return False
+            return header_matches(m.group(1) + "<n>" + m.group(3), mnemonics)
+        return header_matches(pattern, mnemonics)
+
+    def _undefined(self, command: str, is_query: bool) -> None:
+        self.push_error(-113, f"Undefined header;{command}")
+        return None
+
+    def _entry(self, pattern, kind, writable, command, is_query, args):
+        if is_query:
+            v = self.state[pattern]
+            if kind in ("float", "probe"):
+                return _f(v).encode() + b"\n"
+            if kind == "bool":
+                return b"ON\n" if v else b"OFF\n"
+            if kind == "quoted":
+                return f'"{v}"\n'.encode()
+            return f"{v}\n".encode()
+        if not writable:
+            self.push_error(-203, "Command protected")
+            return None
+        try:
+            if kind == "float":
+                value = parse_float(args)
+            elif kind == "probe":
+                # guide EN11D p.57: {DEFault|VALue}[,<value>]; a bare number is a syntax error
+                word, _, num = args.partition(",")
+                if word.strip().upper() in ("DEF", "DEFAULT") and not num:
+                    value = 1.0
+                elif word.strip().upper() in ("VAL", "VALUE") and num:
+                    value = parse_float(num)
+                else:
+                    raise ValueError
+            elif kind == "int":
+                value = int(parse_float(args))
+            elif kind == "bool":
+                a = args.strip().upper()
+                if a not in ("ON", "OFF", "1", "0"):
+                    raise ValueError
+                value = a in ("ON", "1")
+            elif kind == "quoted":
+                value = args.strip().strip('"')
+            elif kind == "str":
+                value = args.strip()
+            else:
+                value = choose(args, kind, "value")
+        except ValueError:
+            self.push_error(-224, "Illegal parameter value")
+            return None
+        self.state[pattern] = value
+        if pattern == "TRIGger:MODE" and value == "SINGle":
+            self.trigger_status = "Ready"
+            self._armed_polls = 0
+        return None
+
+    # ---- waveform
+    def source_index(self) -> int:
+        return int(str(self.state["WAVeform:SOURce"])[1])
+
+    def codes(self, source: int, start: int, count: int) -> list[int]:
+        """Deterministic 8-bit samples: a sawtooth whose phase depends on the channel."""
+        return [((i + 17 * source) % 200) - 100 for i in range(start, start + count)]
+
+    def _off_channel_reply(self) -> bytes | None:
+        """Measured: reading a channel that is off switches it on (halving the sample
+        rate) and answers with a short non-block text."""
+        n = self.source_index()
+        if self.state[f"CHANnel{n}:SWITch"]:
+            return None
+        self.off_channel_reads += 1
+        self.state[f"CHANnel{n}:SWITch"] = True
+        self.state["ACQuire:SRATe"] = float(self.state["ACQuire:SRATe"]) / 2
+        return f"C{n}:WF DAT2,#90000000\n".encode()
+
+    def _preamble(self) -> bytes | None:
+        off = self._off_channel_reply()
+        if off is not None:
+            return off
+        n = self.source_index()
+        word = self.state["WAVeform:WIDTh"] == "WORD"
+        desc = patch_descriptor(
+            comm_type=1 if word else 0,
+            wave_array_bytes=self.points * (2 if word else 1),
+            wave_array_count=self.points,
+            first_point=int(self.state["WAVeform:STARt"]),
+            data_interval=int(self.state["WAVeform:INTerval"]),
+            vertical_gain=float(self.state[f"CHANnel{n}:SCALe"]),
+            vertical_offset=float(self.state[f"CHANnel{n}:OFFSet"]),
+            probe_attenuation=float(self.state[f"CHANnel{n}:PROBe"]),
+            horizontal_interval=1.0 / float(self.state["ACQuire:SRATe"]),
+            wave_source=n - 1,
+        )
+        return b"#9000000346" + desc + b"\n"
+
+    def _data(self) -> bytes | None:
+        off = self._off_channel_reply()
+        if off is not None:
+            return off
+        n = self.source_index()
+        word = self.state["WAVeform:WIDTh"] == "WORD"
+        start = int(self.state["WAVeform:STARt"])
+        count = int(self.state["WAVeform:POINt"]) or (self.points - start)
+        count = max(0, min(count, self.points - start))
+        if self.page_cap is not None:
+            count = min(count, self.page_cap)
+        codes = self.codes(n, start, count)
+        if word:  # 12-bit values left-aligned in 16 bits: the 8-bit code is the top byte, low nibble 0
+            data = struct.pack(f"<{len(codes)}h", *[(c << 8) | (((start + i) % 16) << 4) for i, c in enumerate(codes)])
+        else:
+            data = struct.pack(f"<{len(codes)}b", *codes)
+        return b"#" + str(len(str(len(data)))).encode() + str(len(data)).encode() + data + b"\n\n"
