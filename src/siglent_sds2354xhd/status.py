@@ -66,7 +66,7 @@ CMDS: dict[str, tuple[str, str]] = {
     "storage.save_setup": ("unverified", ":SAVE:SETup INTernal,<n>"),
     "storage.recall_setup": ("unverified", ":RECall:SETup INTernal,<n>"),
     "storage.save_waveform": ("unverified", ":SAVE:BINary/CSV/REFerence to the internal local path"),
-    "system.set_clock": ("unverified", ":SYSTem:DATE <YYYYMMDD> and :SYSTem:TIME <HHMMSS>"),
+    "system.set_clock": ("verified", ":SYSTem:DATE <YYYYMMDD> then :SYSTem:TIME <HHMMSS>: accepted, read back, health ok"),
     "system.self_calibrate": ("withheld", ":SYSTem:SELFCal: refused by every tool until approved; never run, never queried"),
     "display.clear_sweeps": ("unverified", ":DISPlay:CLEar and :ACQuire:CSWeep"),
     "counter.config": ("unverified", ":COUNter extras: totalizer, statistics, level"),

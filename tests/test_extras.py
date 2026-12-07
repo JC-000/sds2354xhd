@@ -175,10 +175,7 @@ def test_storage_needs_confirm_then_is_unverified_then_stays_internal():
 def test_set_clock_writes_host_time_and_reports_before_after():
     from datetime import datetime
 
-    fake, s = mk()
-    with pytest.raises(NotAllowed):
-        s.set_clock()
-    s.allow_unverified = True
+    fake, s = mk()  # verified on the unit: no live-test switch needed
     now = datetime(2030, 5, 6, 7, 8, 9)
     out = s.set_clock(now)
     assert out["before"] == {"date": "20000101", "time": "000000"}
