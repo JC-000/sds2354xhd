@@ -65,7 +65,7 @@ recovery (abort, device clear, reopen) reported success and did not help. So:
    confirmed what is connected. Raw writes of `IMPedance FIFTy`/`50` are
    refused in every spelling. Going back to 1 Mohm needs no flag.
 3. **Confirmation flags** for operations that replace the user's setup:
-   `autoset`, `reset` (`*RST`) and `recall_factory_default` raise
+   `autoset` (3.5 s), `reset` (`*RST`, 8.3 s) and `recall_factory_default` (9.0 s) raise
    `NotConfirmed` without `confirm=True`. Raw `:AUToset` is refused.
 4. **Raw policy** (`safety.py`), parsed structurally and default-deny. A raw
    command is split into header mnemonics (letters with an optional numeric

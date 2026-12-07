@@ -372,3 +372,20 @@ def test_reading_an_armed_acquisition_explains_itself(scope, fake):
     with pytest.raises(ScopeError, match="armed and waiting for a trigger"):
         scope.fetch_waveform("C1")
     assert fake.state["WAVeform:SOURce"] == "C1"  # pointers restored all the same
+
+
+@pytest.mark.parametrize("op,buzzer", [("reset", True), ("recall_factory_default", False)])
+def test_reset_and_recall_default_change_what_they_changed_on_the_unit(scope, fake, op, buzzer):
+    """Measured: both restore channels, timebase, acquisition, trigger, DVM and counter; neither
+    touches *ESE or the :WAV: pointers; recall default also switches the buzzer off."""
+    scope.set_channel(2, enabled=True, scale=0.5, coupling="AC")
+    scope.set_timebase(scale=5e-6)
+    scope.set_trigger(level=0.2, mode="NORMal")
+    scope.set_dvm(enabled=True)
+    fake.write(":WAV:WIDT WORD"); fake.write(":WAV:STAR 10"); fake.write("*ESE 5")
+    getattr(scope, op)(confirm=True)
+    assert scope.channel(2).enabled is False and scope.channel(2).scale == 1.0
+    assert scope.timebase().scale == 1e-6 and scope.trigger().mode == "AUTO" and scope.dvm()["enabled"] is False
+    assert fake.state["WAVeform:WIDTh"] == "WORD" and fake.state["WAVeform:STARt"] == 10 and fake.ese == 5
+    assert fake.state["SYSTem:BUZZer"] is buzzer
+    assert any(t == 30.0 for c, t in fake.log if c == "*OPC?")  # the long wait that covers the 8-9 s it takes

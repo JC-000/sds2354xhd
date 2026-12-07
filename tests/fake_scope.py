@@ -238,6 +238,20 @@ class FakeScope(Transport):
         self.errors.append(f'{code},"{text}"')
         self.esr |= 32 if -200 < code <= -100 else 0
 
+    def _factory_reset(self, buzzer: bool | None) -> None:
+        """Measured on the unit: `*RST` and `:RECall:FDEFault` restore the channel, timebase,
+        acquisition, trigger, DVM and counter settings (each takes 8-9 s and `*OPC?` waits), but
+        leave `*ESE`, the `:WAV:*` readout pointers, the display and the language alone; recall
+        default also switches the buzzer off."""
+        keep = {k: v for k, v in self.state.items() if k.startswith("WAVeform:")}
+        ese, log, replies = self.ese, self.log, self.replies
+        self.__init__(points=self.points, idn=self.idn, page_cap=self.page_cap,
+                      byte_order_command=self.byte_order_command, ese_supported=self.ese_supported)
+        self.state.update(keep)
+        self.ese, self.log, self.replies = ese, log, replies
+        if buzzer is not None:
+            self.state["SYSTem:BUZZer"] = buzzer
+
     def reset_wedge(self) -> None:
         self._dead = False
         self.countdown = None
@@ -299,10 +313,7 @@ class FakeScope(Transport):
             self.esr = 0
             return None
         if head == "*RST":
-            log = self.log
-            self.__init__(points=self.points, idn=self.idn, page_cap=self.page_cap,
-                          byte_order_command=self.byte_order_command, ese_supported=self.ese_supported)
-            self.log = log
+            self._factory_reset(buzzer=None)
             return None
         if header_matches("SYSTem:ERRor", mnemonics) and is_query:
             return (self.errors.pop(0) if self.errors else '0,"No error"').encode() + b"\n"
@@ -314,6 +325,7 @@ class FakeScope(Transport):
         if header_matches("AUToset", mnemonics) and not is_query:
             return None
         if header_matches("RECall:FDEFault", mnemonics) and not is_query:
+            self._factory_reset(buzzer=False)
             return None
         if header_matches("TRIGger:RUN", mnemonics) and not is_query:
             self.trigger_status = "Auto"

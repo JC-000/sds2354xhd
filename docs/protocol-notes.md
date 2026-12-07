@@ -259,12 +259,24 @@ on C1. Every setter was read back and restored; the final state matched the foun
   (a code is 33 mV and BYTE truncates, a bias of about half a code), consistent. A request for
   C2 while it was off was refused with **no `:WAV:SOUR` and no `:CHAN2:SWIT` change sent**
   (only the sync and `:CHAN2:SWIT?`), and CH2 stayed off.
+- **`*RST` and `:RECall:FDEFault` (owner-approved, last step):** each takes **8.3 s and 9.0 s**;
+  `*OPC?` waits for them (it answered `1` only after that time), so the 30 s timeout is right;
+  the error queue stays empty; the USB session survives and a new session works at once.
+  Both restore channel (enable, scale, offset, coupling, bandwidth, label), timebase (scale, delay),
+  acquisition (type, memory depth, interpolation, so also sample rate and points), edge trigger
+  (mode, level, slope, coupling) and switch DVM and counter off. **Neither touches `*ESE`, the
+  `:WAV:SOUR/WIDT/STAR/POIN/INT/BYT` readout pointers, the display queries, the language or the LAN
+  address queries.** `:RECall:FDEFault` additionally switched the buzzer from ON to OFF; `*RST` left it
+  ON. (In the recall run the CH2 scale and offset were not in the diff although the readback before
+  it said 0.5 and 0.25; the scope showed 1 and 0 afterwards, so the diff most likely missed them:
+  not established.) With CH2 on, `:ACQ:MDEP 2M` is rejected (`-224`): with two channels the depths
+  are 10k/100k/1M/10M. The unit was left at factory defaults, the `:WAV:` pointers back at
+  BYTE / start 0, `*ESE` 0, and that is the baseline.
 - **Screenshot:** `:PRIN? PNG` 1024 x 600 RGB PNG, about 20 kB, 1.8 s.
 
 ## Not yet verified on hardware
 
-- `*RST` and `:RECall:FDEFault` (deliberately not sent in the first live session);
-  `*TST?`, `*CAL?`, self-calibration (never).
+- `*TST?`, `*CAL?` and self-calibration (never sent, by decision).
 - The sign of the trigger delay in the waveform time axis (needs a signal).
 - WAVEDESC offsets that read 0 on the open input (vertical and horizontal offset) and the
   sequence-mode fields; sequence-mode frames; `:WAV:BYT MSB`; `:WAV:INT` other than 1.
