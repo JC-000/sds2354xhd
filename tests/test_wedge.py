@@ -220,6 +220,11 @@ TOOL_CALLS = [
     ("sds_measure", {"enable": True}), ("sds_dvm", {}), ("sds_counter", {}),
     ("sds_dvm", {"enable": True}), ("sds_counter", {"enable": True}),
     ("sds_screenshot", {}), ("sds_waveform", {"points": 100}), ("sds_waveform", {"points": 50, "width": "WORD"}),
+    ("sds_trigger_config", {}), ("sds_trigger_config", {"type": "UART"}), ("sds_trigger_config", {"type": "PATTern"}),
+    ("sds_trigger_config", {"type": "PULSe", "settings": {"polarity": "NEGative"}, "frequency": True}),
+    ("sds_trigger_config", {"type": "DELay", "settings": {"source": "XX"}}),
+    ("sds_decode_state", {}), ("sds_decode", {"bus": 1, "enabled": True}), ("sds_decode", {"bus": 2, "protocol": "SPI"}),
+    ("sds_decode_result", {"bus": 1}), ("sds_decode_result", {"bus": 2, "max_chars": 200}),
     ("sds_raw_query", {"command": ":ACQ:SRAT?"}), ("sds_raw_write", {"command": ":TIM:DEL 0"}),
 ]
 
@@ -241,9 +246,19 @@ def run_tool(name, args):
     return asyncio.run(srv.mcp.call_tool(name, args))
 
 
+# calls a tool must refuse from the default state: unverified setters, hang-class setters, results of
+# a decoder that is off. Anything else has to succeed.
+REFUSED = [("sds_trigger_config", {"type": "DELay", "settings": {"source": "XX"}}),
+           ("sds_decode", {"bus": 1, "enabled": True}), ("sds_decode", {"bus": 2, "protocol": "SPI"}),
+           ("sds_decode_result", {"bus": 1}), ("sds_decode_result", {"bus": 2, "max_chars": 200})]
+
+
 @pytest.mark.parametrize("name,args", TOOL_CALLS)
 def test_no_tool_wedges_the_fake_from_the_default_state(tools, name, args):
-    run_tool(name, args)
+    try:
+        run_tool(name, args)
+    except ToolError:
+        assert (name, args) in REFUSED, f"{name} {args} was refused"
     assert not tools.wedged, tools.wedge_cause
     assert srv._unresponsive is None
 

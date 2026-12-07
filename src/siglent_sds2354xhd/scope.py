@@ -40,6 +40,7 @@ from .safety import check_raw
 from .scpi import (ScpiError, canon_reply, choose, fmt_num, onoff, parse_bool, parse_error,
                    parse_float, parse_float_or_none, parse_int, quote, unquote)
 
+from .surface import SurfaceMixin
 from .transport import Transport, open_transport
 from .wavedesc import decode_preamble
 from .waveform import Waveform, decode_samples
@@ -191,7 +192,7 @@ class TriggerState:
 
 
 @dataclass
-class Scope:
+class Scope(SurfaceMixin):
     """One scope behind one transport. Not thread-safe: one command in flight."""
 
     transport: Transport
@@ -208,6 +209,9 @@ class Scope:
     _last_token: int = field(default=0, init=False, repr=False)
     sync_mode: str = field(default_factory=lambda: os.environ.get("SDS2354XHD_SYNC", "auto").strip().lower())
     sync_info: dict = field(default_factory=dict, init=False)
+    # Live-test switch (status.py): lets the spec-driven setters that are not yet verified be sent. No tool
+    # sets it; known-hang setters stay refused regardless.
+    allow_unverified: bool = field(default=False, init=False)
     # Per process: once the `*ESE` sentinel has failed to read back (or the scope rejected it),
     # it is not tried again by any Scope in this process. The reason is in `sync_info`.
     _ese_disabled: ClassVar[str | None] = None

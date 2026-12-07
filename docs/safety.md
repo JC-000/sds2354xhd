@@ -142,3 +142,23 @@ disconnected), `*RST` and the factory default. Self-calibration and
   (Tektronix emulation, for one, changes the SCPI dialect).
 - The server's instructions do not assume this unit's options; they tell the
   model to read them from `sds_identify`.
+
+## Setter exposure policy and the second hang class
+
+- **A tool may only send a set command that was verified live on this unit** (accepted, read back, health check
+  passed afterwards). Settings implemented from the guide but never sent are refused with "unverified on this
+  firmware"; settings that hung the instrument are refused with the hang described. The status of every
+  spec-driven setter is one table in `src/siglent_sds2354xhd/status.py`; `docs/surface-status.md` is generated
+  from it and a test keeps them equal. `Scope.allow_unverified` exists for live verification only; no tool sets
+  it, and known-hang setters stay refused even then.
+- **Second hang class (measured):** setting a 20-value X/L/H list, `:TRIGger:PATTern:INPut`, on a unit with four
+  channels and no logic probe was followed by USB bulk-OUT write timeouts on every later command (see
+  docs/protocol-notes.md). `:TRIGger:PATTern:INPut` and `:TRIGger:DELay:SOURce` setters are denied in the raw path
+  in every spelling and refused by the driver. Reading them is allowed.
+- **A query that logs `-200` and gets no reply is not always a hang** (`:FUNCtion1:FILTer:HFRequency?`,
+  `:TRIGger:PATTern:LEVel?` without its source argument): treat it as gated, find the argument or mode it
+  needs, never retry blind.
+- Live-test discipline: check a new setter's syntax against the guide and the shape of its query reply on this
+  unit (how many elements it holds); never send list-valued or multi-argument setters whose element count was not
+  confirmed; one new setter at a time with an `*IDN?` health check after each first-time command; features in
+  their default or off state first.

@@ -1,0 +1,88 @@
+"""Which setters of the spec-driven tools have been verified on the real unit.
+
+Policy: an MCP tool (or raw write) may send a set command only if it was verified live on this
+firmware: accepted, read back, and the health check passed afterwards. Setters implemented from
+the guide but not yet verified are refused with "unverified on this firmware"; setters that hung
+the instrument are refused with the hang described. Reads are not affected (the matrix shows
+them answered, and callers gate them on the owning feature).
+
+One table, here, drives the refusal and the generated docs table (`python -m siglent_sds2354xhd.status`
+prints it; tests keep docs/surface-status.md equal to it). To verify a setter: send it live (with
+`Scope.allow_unverified = True`, which no tool sets), read it back, check the instrument still
+answers, then add it to `VERIFIED` with the date-free note of what was observed.
+"""
+
+from __future__ import annotations
+
+from .groups import group
+from .specs import SPECS
+
+# group name -> keys verified live (accepted, read back, health check passed)
+VERIFIED: dict[str, set[str]] = {
+    "trigger.pulse": {"polarity", "limit", "tupper", "level", "coupling", "nreject"},
+    "trigger.slope": {"slope", "limit", "tupper", "tlower", "hlevel", "llevel"},
+}
+
+# (group, key) -> what happened
+KNOWN_HANG: dict[tuple[str, str], str] = {
+    ("trigger.pattern", "input"): (
+        "this setter hung the instrument: sent as 20 comma-separated L/X/H values on a 4-channel unit with no "
+        "logic probe, after which the scope stopped accepting USB bulk-OUT writes at all (write timeout, not "
+        "just no reply); the owner had to power-cycle it"),
+    ("trigger.delay", "source"): (
+        "this is the same list-valued X/L/H setter as :TRIGger:PATTern:INPut, which hung the instrument; "
+        "it is never sent"),
+}
+
+NOTES: dict[tuple[str, str], str] = {
+    ("trigger.pulse", "tupper"): "accepted; the scope ignores it unless the limit mode uses it (read-back shows 2e-09)",
+    ("trigger.slope", "tlower"): "accepted; clipped or ignored depending on limit mode and tupper",
+}
+
+
+def setter_status(gname: str, key: str) -> str:
+    if (gname, key) in KNOWN_HANG:
+        return "known-hang"
+    return "verified" if key in VERIFIED.get(gname, ()) else "unverified"
+
+
+def refusal(gname: str, key: str) -> str | None:
+    """None if the setter may be sent, else why not."""
+    st = setter_status(gname, key)
+    if st == "verified":
+        return None
+    if st == "known-hang":
+        return f"{gname} {key}: {KNOWN_HANG[(gname, key)]}"
+    return (f"{gname} {key}: unverified on this firmware (implemented from the programming guide, never sent "
+            "to the instrument): refused until it has been verified live")
+
+
+def table() -> str:
+    """Markdown table of every writable field and its status."""
+    rows = ["| Group | Setting | Status | Note |", "|---|---|---|---|"]
+    for name in SPECS:
+        g = group(name)
+        for f in g.fields:
+            if not f.writable:
+                continue
+            st = setter_status(name, f.key)
+            rows.append(f"| {name} | {f.key} | {st} | {NOTES.get((name, f.key), '')} |")
+    return "\n".join(rows) + "\n"
+
+
+DOC_HEADER = """# Setter status (generated)
+
+Generated from `src/siglent_sds2354xhd/status.py` (`python -m siglent_sds2354xhd.status > docs/surface-status.md`);
+a test keeps it in step. **verified**: sent live on this unit, read back, health check passed. **unverified**:
+implemented from the programming guide, refused by every tool and raw path until verified. **known-hang**:
+hung the instrument, never sent.
+
+"""
+
+
+def doc() -> str:
+    return DOC_HEADER + table()
+
+
+if __name__ == "__main__":
+    print(doc(), end="")

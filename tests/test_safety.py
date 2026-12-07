@@ -131,3 +131,17 @@ def test_allow_lists_hold_nothing_that_was_never_answered():
     never_probed = ("COUNter:CURRent", "MEASure:SIMPle:VALue", "CURSor", "TRIGger:RUN")
     for pattern, _ in READ_ALLOW:
         assert not any(pattern.startswith(n) for n in never_probed), pattern
+
+
+@pytest.mark.parametrize("cmd", [
+    ":TRIGger:PATTern:INPut L,X,X,X,X,X,X,X,X,X,X,X,X,X,X,X,X,X,X,H", ":TRIG:PATT:INP X", ":trig:patt:inp 1",
+    "TRIGger:DELay:SOURce X,X", ":TRIG:DEL:SOUR L", ":TRIGger:DELay:SOURce2 C1", "TRIG:PATT:INPUT H",
+])
+def test_the_list_setters_that_hung_the_scope_are_refused_in_every_spelling(cmd):
+    with pytest.raises(NotAllowed, match="hung the instrument|never sent"):
+        check_raw(cmd)
+
+
+def test_the_hang_class_setters_can_still_be_read_raw():
+    assert check_raw(":TRIGger:PATTern:INPut?")[1] is True
+    assert check_raw(":TRIG:DEL:SOUR?")[1] is True

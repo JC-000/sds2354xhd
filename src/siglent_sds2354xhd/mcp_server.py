@@ -22,7 +22,9 @@ from pydantic import Field
 
 from .errors import InstrumentUnresponsive, NoReply, SdsError, TransportError
 from .files import CSV_MAX_POINTS, resolve_output, save_png, save_waveform
+from .groups import describe
 from .scope import Scope, connect
+from .surface import DECODE_FORMATS, DECODE_PROTOCOLS, TRIGGER_TYPES
 
 RAW_REPLY_LIMIT = 8000
 
@@ -55,7 +57,8 @@ mcp = MCPServer(
         "does not recognise and each one costs a multi-second timeout. sds_autoset, sds_reset and "
         "sds_recall_default replace the user's setup and need confirm=true: ask first. Tool results "
         "include read-back values; if they differ from what you asked for, the scope clipped or "
-        "ignored the request."
+        "ignored the request. Tools only send settings that were verified on this unit; others answer "
+        "\"unverified on this firmware\" and send nothing."
     ),
 )
 
@@ -349,6 +352,65 @@ async def sds_counter(
     it. The value is only read while it is enabled."""
     return await _run(lambda s: s.set_counter(enabled=enable, source=source, mode=mode)
                       if any(v is not None for v in (enable, source, mode)) else s.counter())
+
+
+# ------------------------------------------------- trigger types and serial decode
+def _doc(text: str, groups: list[str]) -> str:
+    return text + "\n\nSettings (key=allowed values; setters not yet verified on this unit are refused, see docs/surface-status.md):\n" + \
+        "\n".join(f"- {g}: {describe(g)}" for g in groups)
+
+
+async def sds_trigger_config(
+    type: Literal[tuple(TRIGGER_TYPES)] | None = Field(default=None, description="Trigger type to select (default: the current one)"),  # type: ignore[valid-type]
+    settings: dict[str, Any] | None = Field(default=None, description="Setting keys and values for that type, see the tool description"),
+    frequency: bool = Field(default=False, description="Also read the trigger frequency counter (needs a channel source that is on)"),
+) -> dict[str, Any]:
+    """Read or change the settings of a trigger type (pulse width, slope, video, window, interval,
+    dropout, runt, pattern, qualified, Nth edge, delay, setup/hold, and the serial triggers IIC, SPI, UART,
+    LIN, CAN, FlexRay, CAN FD, I2S, SENT). With no arguments it reads the current type's settings (only the
+    fields of the type in force are queried). Giving `type` selects it first. Sources must be channels that
+    are on. Returns the settings read back, with notes where the scope clipped or ignored a value (for
+    example pulse times depend on the limit mode). Only settings verified on this unit can be changed; the
+    list-valued pattern input and delay source setters hung the instrument and are never sent."""
+    return await _run(lambda s: s.trigger_config(type=type, settings=settings, frequency=frequency))
+
+
+sds_trigger_config.__doc__ = _doc(sds_trigger_config.__doc__ or "", [f"trigger.{x.lower()}" for x in TRIGGER_TYPES])
+mcp.tool(annotations=SAFE_CHANGE)(sds_trigger_config)
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def sds_decode_state() -> dict[str, Any]:
+    """Serial decode state: decode on/off, event list view and, for each of the two buses, on/off, protocol,
+    number format and (only while the bus is on) the protocol settings read back."""
+    return await _run(lambda s: s.decode_state())
+
+
+async def sds_decode(
+    bus: Literal[1, 2],
+    enabled: bool | None = None,
+    protocol: Literal[tuple(DECODE_PROTOCOLS)] | None = None,  # type: ignore[valid-type]
+    format: Literal[tuple(DECODE_FORMATS)] | None = None,  # type: ignore[valid-type]
+    settings: dict[str, Any] | None = Field(default=None, description="Protocol settings (sources must be channels that are on)"),
+    list_view: Literal["OFF", "D1", "D2"] | None = None,
+) -> dict[str, Any]:
+    """Configure one serial decode bus: on/off, protocol, number format, per-protocol settings (sources,
+    thresholds, baud rate, ...), and the event list view. Returns the decode state read back. Changes are
+    only possible for settings verified on this unit (docs/surface-status.md); until then this tool reports
+    them as unverified and sends nothing."""
+    return await _run(lambda s: s.decode_config(bus, enabled=enabled, protocol=protocol, format=format,
+                                                settings=settings, list_view=list_view))
+
+
+sds_decode.__doc__ = _doc(sds_decode.__doc__ or "", [f"decode.{x.lower()}" for x in DECODE_PROTOCOLS])
+mcp.tool(annotations=SAFE_CHANGE)(sds_decode)
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def sds_decode_result(bus: Literal[1, 2], max_chars: int = Field(default=4000, ge=100, le=20000)) -> dict[str, Any]:
+    """The decoded frames of a bus, as text (cut at max_chars). Refused unless decode is on, the bus is on and
+    every channel the protocol reads is on: a result query for a disabled decoder can hang the scope."""
+    return await _run(lambda s: s.decode_result(bus, max_chars=max_chars))
 
 
 # ------------------------------------------------------------------ captures

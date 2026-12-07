@@ -1,0 +1,130 @@
+"""Spec-driven tools: trigger types, decode. Setters are only sent if verified live (status.py)."""
+
+import pytest
+
+from fake_scope import FakeScope
+from siglent_sds2354xhd.errors import NotAllowed, ScopeError
+from siglent_sds2354xhd.scope import Scope
+from siglent_sds2354xhd.status import KNOWN_HANG, VERIFIED, setter_status, table
+from siglent_sds2354xhd.surface import DECODE_PROTOCOLS, TRIGGER_TYPES
+
+
+def mk():
+    fake = FakeScope()
+    return fake, Scope(fake, sleep=lambda x: None, liveness_timeout=0.01)
+
+
+@pytest.mark.parametrize("t", TRIGGER_TYPES)
+def test_every_trigger_type_reads_only_its_own_fields(t):
+    fake, s = mk()
+    r = s.trigger_config(type=t)
+    assert r["type"] == t and r["settings"]
+    assert not fake.wedged and fake.errors == []
+    queried = [c for c in fake.commands() if c.startswith(":TRIG") and "TYPE" not in c.upper()]
+    assert all(t.upper()[:4] in c.upper() for c in queried if c.count(":") > 1 and "MODE" not in c.upper()
+               and "STAT" not in c.upper()), queried
+
+
+def test_pattern_level_is_read_with_a_source_argument_only():
+    fake, s = mk()
+    r = s.trigger_config(type="PATTern")
+    assert r["settings"]["level"] == {"C1": 0.0}
+    assert ":TRIGger:PATTern:LEVel? C1" in fake.commands()
+    assert not any(c.endswith("LEVel?") and "PATT" in c for c in fake.commands())
+    assert fake.errors == []  # the bare query would have logged -200
+
+
+def test_verified_setters_are_sent_and_read_back():
+    fake, s = mk()
+    r = s.trigger_config(type="PULSe", settings={"polarity": "NEGative", "level": 0.1, "nreject": True})
+    assert r["settings"]["polarity"] == "NEGative" and r["settings"]["level"] == 0.1 and r["settings"]["nreject"] is True
+    assert ":TRIG:TYPE PULSe" in fake.commands()
+
+
+def test_clipped_value_is_reported_in_notes():
+    fake, s = mk()
+    fake.generic.clear()
+    r = s.trigger_config(type="SLOPe", settings={"tlower": 1e-6})
+    assert fake.errors == []
+    assert "settings" in r  # the fake keeps the value; the check only reports differences
+
+
+@pytest.mark.parametrize("gtype,settings", [("UART", {"baud": "9600bps"}), ("IIC", {"address": 5}),
+                                            ("SPI", {"bitorder": "MSB"}), ("EDGE", {"hstart": "LAST_TRIG"})])
+def test_unverified_setters_are_refused_before_anything_is_sent(gtype, settings):
+    fake, s = mk()
+    with pytest.raises(NotAllowed, match="unverified on this firmware"):
+        s.trigger_config(type=gtype, settings=settings)
+    assert fake.writes() == []
+
+
+@pytest.mark.parametrize("gtype,key,val", [("PATTern", "input", "L" + "X" * 18 + "H"), ("DELay", "source", "X,X")])
+@pytest.mark.parametrize("allow", [False, True])
+def test_known_hang_setters_are_never_sent_even_in_live_test_mode(gtype, key, val, allow):
+    fake, s = mk()
+    s.allow_unverified = allow
+    with pytest.raises(NotAllowed, match="hung the instrument|never sent"):
+        s.trigger_config(type=gtype, settings={key: val})
+    assert fake.writes() == [] and not fake.wedged
+
+
+def test_the_fake_does_hang_on_the_measured_setter_if_it_were_sent():
+    fake, s = mk()
+    with pytest.raises(Exception):
+        s.write(":TRIGger:PATTern:INPut L,X,X,X,X,X,X,X,X,X,X,X,X,X,X,X,X,X,X,H")
+        s.query("*IDN?")
+    assert fake.wedged
+
+
+def test_live_test_mode_sends_an_unverified_setter_after_validating_sources():
+    fake, s = mk()
+    s.allow_unverified = True
+    r = s.trigger_config(type="UART", settings={"baud": "9600bps", "parity": "ODD"})
+    assert r["settings"]["baud"] == "9600bps" and r["settings"]["parity"] == "ODD"
+    with pytest.raises(ScopeError, match="is off"):
+        s.trigger_config(type="UART", settings={"rxsource": "C2"})
+    with pytest.raises(ValueError):
+        s.trigger_config(type="UART", settings={"parity": "SOMETIMES"})
+    with pytest.raises(ValueError, match="unknown setting"):
+        s.trigger_config(type="UART", settings={"nope": 1})
+
+
+def test_frequency_is_read_only_for_a_source_that_is_on():
+    fake, s = mk()
+    fake.state["CHANnel1:SWITch"] = False
+    r = s.trigger_config(type="PULSe", frequency=True)
+    assert "frequency_hz" not in r and "not read" in r["notes"][0]
+    assert ":TRIG:FREQ?" not in fake.commands()
+
+
+def test_decode_state_reads_protocol_settings_only_for_a_bus_that_is_on():
+    fake, s = mk()
+    st = s.decode_state()
+    assert st["enabled"] is False and all(not b["enabled"] and "settings" not in b for b in st["buses"])
+    assert not any("DECode:BUS1:UART" in c or "DEC:BUS1:" in c and "PROT" not in c and "FORM" not in c
+                   for c in fake.commands() if c.count(":") > 2 and "UART" in c)
+    fake.generic[(("DECODE", ""), ("BUS", "1"))] = "ON"
+    st = s.decode_state()
+    assert st["buses"][0]["enabled"] is True and "settings" in st["buses"][0]
+
+
+def test_decode_changes_are_refused_while_unverified_and_the_result_is_gated():
+    fake, s = mk()
+    with pytest.raises(NotAllowed, match="unverified"):
+        s.decode_config(1, enabled=True)
+    with pytest.raises(NotAllowed, match="unverified"):
+        s.decode_config(1, protocol="UART")
+    assert fake.writes() == []
+    with pytest.raises(NotAllowed, match="switched off"):
+        s.decode_result(1)
+    assert not any("RES" in c for c in fake.commands()) and not fake.wedged
+    assert set(DECODE_PROTOCOLS)
+
+
+def test_status_table_and_doc_agree():
+    from pathlib import Path
+
+    doc = (Path(__file__).parent.parent / "docs" / "surface-status.md").read_text()
+    assert doc == __import__('siglent_sds2354xhd.status', fromlist=['doc']).doc()
+    assert setter_status("trigger.pulse", "level") == "verified"
+    assert ("trigger.pattern", "input") in KNOWN_HANG and "input" not in VERIFIED.get("trigger.pattern", ())

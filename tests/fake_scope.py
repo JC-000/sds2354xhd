@@ -39,6 +39,10 @@ from siglent_sds2354xhd.errors import NoReply
 from siglent_sds2354xhd.scpi import choose, header_matches, header_parts, parse_float
 from siglent_sds2354xhd.transport import Transport
 
+import json
+
+from siglent_sds2354xhd.specs import SPECS
+
 FAKE_IDN = "Siglent Technologies,SDS2354X HD,FAKE0000000001,2.5.0.1.2.3.4"
 FIXTURES = Path(__file__).parent / "fixtures"
 REAL_DESCRIPTOR = (FIXTURES / "wavedesc_c1_byte.bin").read_bytes()
@@ -66,6 +70,34 @@ def patch_descriptor(base: bytes = REAL_DESCRIPTOR, **f) -> bytes:
         code, off = fmt[k]
         struct.pack_into(code, buf, off, v)
     return bytes(buf)
+
+
+def _norm(mnemonics: list[str]) -> tuple[tuple[str, str], ...]:
+    out = []
+    for m in mnemonics:
+        k = re.fullmatch(r"([A-Za-z_]+)(\d*)", m)
+        out.append((k.group(1).upper(), k.group(2)) if k else (m.upper(), ""))
+    return tuple(out)
+
+
+def _load_generic() -> tuple[dict, dict]:
+    """Defaults for every query the real unit answered (docs/research matrix, redacted) and the enum options
+    of the spec tables, so that the spec-driven tools run against a fake that has the instrument's shapes."""
+    raw = json.loads((FIXTURES / "defaults.json").read_text())
+    entries = {}
+    for q, reply in raw.items():
+        mn, _, _ = header_parts(q)
+        entries[_norm(mn)] = (mn, reply)
+    options = {}
+    for gname, (prefix, fields) in SPECS.items():
+        for key, tail, kind, opts, flags in fields:
+            if opts:
+                mn, _, _ = header_parts(":" + prefix.format(n=1) + ":" + tail)
+                options[tuple(a for a, _ in _norm(mn))] = tuple(opts.split("|"))
+    return entries, options
+
+
+_GENERIC, _OPTIONS = _load_generic()
 
 
 def _f(v: float) -> str:
@@ -107,7 +139,9 @@ _ENTRIES += [
     ("TIMebase:WINDow", False, "bool", True),
     ("TIMebase:WINDow:SCALe", 5e-7, "float", True),
     ("TRIGger:MODE", "AUTO", ("AUTO", "NORMal", "SINGle", "FTRIG"), True),
-    ("TRIGger:TYPE", "EDGE", ("EDGE", "PULSe"), True),
+    ("TRIGger:TYPE", "EDGE", ("EDGE", "PULSe", "SLOPe", "INTerval", "PATTern", "RUNT", "WINDow", "DROPout", "VIDeo",
+                     "QUALified", "NEDGe", "DELay", "SHOLd", "IIC", "SPI", "UART", "LIN", "CAN", "FLEXray", "CANFd",
+                     "IIS", "SENT"), True),
     ("TRIGger:EDGE:SOURce", "C1", _OFF_ON_CH, True),
     ("TRIGger:EDGE:LEVel", 0.0, "float", True),
     ("TRIGger:EDGE:SLOPe", "RISing", ("RISing", "FALLing", "ALTernate"), True),
@@ -194,6 +228,8 @@ class FakeScope(Transport):
         self.wedge_cause: str | None = None
         self.ignore_timebase_writes = 0  # timebase scale writes silently ignored (settling)
         self.wedge_delay = 0  # commands still answered after the -200 of a cursor wedge
+        self.generic: dict[tuple, str] = {}  # values written to queries that only the defaults fixture knows
+        self.levels: dict[str, float] = {}  # source,level style settings (PATTern/DELay LEVel)
 
     @property
     def wedged(self) -> bool:
@@ -376,7 +412,73 @@ class FakeScope(Transport):
         for pattern, kind, writable in self.entries:
             if self._matches(pattern, mnemonics):
                 return self._entry(pattern, kind, writable, command, is_query, args)
+        if self._is_hang_setter(mnemonics, is_query):
+            # measured: the 20-value list setter was followed by USB bulk-OUT write timeouts
+            self._dead = True
+            self.wedge_cause = "list-valued X/L/H trigger setter (measured hang)"
+            return None
+        g = self._generic(mnemonics, is_query, args, command)
+        if g is not NotImplemented:
+            return g
         return self._undefined(command, is_query)
+
+    @staticmethod
+    def _is_hang_setter(mnemonics, is_query) -> bool:
+        if is_query:
+            return False
+        n = tuple(a for a, _ in _norm(mnemonics))
+        return any(len(n) == 3 and n[0].startswith("TRIG") and n[1].startswith(a) and n[2].startswith(b)
+                   for a, b in (("PATT", "INP"), ("DEL", "SOUR")))
+
+    def _generic(self, mnemonics, is_query, args, command):
+        norm = _norm(mnemonics)
+        hit = None
+        for key, (mn, default) in _GENERIC.items():
+            if len(key) != len(norm):
+                continue
+            ok = True
+            for (kn, kd), (cn, cd) in zip(key, norm):
+                if kd != cd or not (kn == cn or (len(cn) >= 3 and kn.startswith(cn))):
+                    ok = False
+                    break
+            if ok:
+                hit = key, default
+                break
+        if hit is None:
+            return NotImplemented
+        key, default = hit
+        names = tuple(a for a, _ in key)
+        if names[-1] == "LEVEL" and names[0] == "TRIGGER" and names[1] in ("PATTERN", "DELAY") and default.startswith("C1,"):
+            if is_query:
+                if not args:
+                    if self.state["TRIGger:TYPE"].upper().startswith(names[1][:4]):
+                        self.push_error(-200, "Execution error")  # measured: bare query refused while the type is active
+                        return None
+                    return default.encode() + b"\n"
+                src = args.strip().upper()
+                return f"{src},{_f(self.levels.get(src, 0.0))}".encode() + b"\n"
+            src, _, val = args.partition(",")
+            self.levels[src.strip().upper()] = parse_float(val)
+            return None
+        if is_query:
+            return self.generic.get(key, default).encode() + b"\n"
+        a = args.strip()
+        try:
+            if re.fullmatch(r"[-+]?\d\.\d+E[-+]\d+", default):
+                a = _f(parse_float(a))
+            elif default in ("ON", "OFF"):
+                if a.upper() not in ("ON", "OFF", "1", "0"):
+                    raise ValueError
+                a = "ON" if a.upper() in ("ON", "1") else "OFF"
+            elif re.fullmatch(r"[-+]?\d+", default):
+                a = str(int(parse_float(a)))
+            elif names in _OPTIONS:
+                a = choose(a, _OPTIONS[names], "value")
+        except ValueError:
+            self.push_error(-224, "Illegal parameter value")
+            return None
+        self.generic[key] = a
+        return None
 
     @staticmethod
     def _matches(pattern: str, mnemonics: list[str]) -> bool:

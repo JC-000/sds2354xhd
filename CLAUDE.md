@@ -28,6 +28,11 @@ belong in `CLAUDE.local.md`, which is not committed.
   source. Never send firmware, storage, network, reboot or reset commands
   casually; the raw allow-list and the confirm flags exist for that. Every session syncs the
   reply stream first (`Scope.sync`); do not bypass `connect()`.
+- A tool or raw path may only send a set command that was verified live on this unit
+  (`src/siglent_sds2354xhd/status.py`, generated docs/surface-status.md). `:TRIGger:PATTern:INPut` and
+  `:TRIGger:DELay:SOURce` hung the instrument (a SET: USB writes then timed out): never send them. Live
+  checks of a new setter: syntax against the guide and the shape of its query reply first, one at a time,
+  `*IDN?` after each.
 - Changing settings alters what the user sees: read state first, leave the
   instrument as found unless asked.
 - No serial numbers, IP or MAC addresses, usernames or machine paths in

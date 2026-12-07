@@ -64,6 +64,10 @@ DENY_RULES: tuple[tuple[str, str, str], ...] = (
     ("WAVeform:PREamble", "any", "binary reply: use the waveform tools"),
     ("WAVeform:DATA", "any", "binary reply: use the waveform tools"),
     ("PRINt", "any", "binary reply: use the screenshot tool"),
+    ("TRIGger:PATTern:INPut", "set", "this list setter hung the instrument (20 X/L/H values on a unit with no logic "
+     "probe; the scope then refused all USB writes until power-cycled): never sent"),
+    ("TRIGger:DELay:SOURce", "set", "the same X/L/H list setter as TRIGger:PATTern:INPut, which hung the instrument: "
+     "never sent"),
     ("CURSor", "any", "cursor queries hung this firmware's SCPI processor while cursors were off"),
 )
 
@@ -105,6 +109,8 @@ READ_ALLOW: tuple[tuple[str, str | None], ...] = (
     ("DISPlay:COLor", None),
     ("DIGital", None), ("DIGital:THReshold", None), ("DECode", None), ("SEARch", None), ("MTESt", None),
     ("FUNCtion<1>", None), ("FUNCtion<1>:OPERation", None), ("FUNCtion<1>:SOURce", None),
+    # read-only: these answered (20 X/L/H entries on this unit); the setters hung it and are denied above
+    ("TRIGger:PATTern:INPut", None), ("TRIGger:DELay:SOURce", None),
 )
 
 # Writes: the configuration setters the driver uses (measured on hardware, except where noted in docs/protocol-notes.md).

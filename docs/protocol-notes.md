@@ -305,3 +305,35 @@ did no harm).
   before the write (silently ignored). A different value is the scope snapping or clipping the request:
   it is reported with `coerced: true` and a note, not retried. Whether the real unit snaps off-grid
   scale or delay values is TODO-VERIFY (not measured yet).
+
+## Second hang class: a list-valued trigger setter (measured on hardware)
+
+- **What was sent:** `:TRIGger:PATTern:INPut L,X,X,X,X,X,X,X,X,X,X,X,X,X,X,X,X,X,X,H`, 20 comma-separated values,
+  while the trigger type was PATTern (selected a moment earlier, read back as PATTern, no error queued).
+  The unit has four analog channels and no logic probe. `:TRIGger:PATTern:INPut?` reads back 20 `X` entries.
+- **What happened:** the next command, `:SYST:ERR?`, failed with a USB bulk-OUT write timeout (`Errno 60`; not
+  just "no reply"), and so did a fresh `*IDN?` from a new session 30 s later. The instrument stopped accepting
+  writes at the USB level. No recovery was attempted; the owner was asked to look at the screen and power-cycle.
+- **Hypothesis, unproven:** the list addresses C1-C4 plus D0-D15; setting a digital input state without MSO
+  hardware (or setting the whole list at once) is what hung it. It is not known whether a shorter list, a single
+  channel, or any of these settings with the type not selected would also hang.
+- **Policy:** `:TRIGger:PATTern:INPut` and `:TRIGger:DELay:SOURce` (the same X/L/H list) are never sent: the typed
+  tools and the raw-write deny list refuse them in every spelling, with this reason. Reading them stays allowed.
+  General rule since then (docs/safety.md): a setter reaches the instrument from a tool only after it was verified
+  live on this unit; the per-setter status is in `src/siglent_sds2354xhd/status.py` and `docs/surface-status.md`.
+
+## Trigger types (measured on hardware)
+
+- All 22 types' settings (EDGE, PULSe, SLOPe, INTerval, PATTern, RUNT, WINDow, DROPout, VIDeo, QUALified, NEDGe,
+  DELay, SHOLd, IIC, SPI, UART, LIN, CAN, FLEXray, CANFd, IIS, SENT) read back with the type selected; `:TRIG:TYPE`
+  accepted every one of them; a health check passed after each type.
+- **`-200` and no reply on a bare query, not a hang:** `:TRIGger:PATTern:LEVel?` with the PATTern type active
+  logged `-200` and gave no reply, and the scope kept answering (patient `*IDN?`). With a source argument,
+  `:TRIGger:PATTern:LEVel? C1` answers `C1,0.00E+00`. With another type active the bare query answers
+  `C1,0.00E+00`. `:TRIGger:DELay:LEVel? C1` also answers with the argument. So level queries of these two
+  types are sent with the source of every channel that is on.
+- **Time limits are clipped depending on the limit mode:** on PULSe with limit GREATerthan, `tupper` 1e-6 read
+  back 2e-09; on SLOPe with INNer, `tlower` 1e-6 read back 2e-09 while `tupper` 2e-6 took. The tools report the
+  read-back and a note when it differs from the request.
+- Setters verified live (before the hang): PULSe polarity, limit, tupper, level, coupling, nreject; SLOPe slope,
+  limit, tupper, tlower, hlevel, llevel. Everything else is listed as unverified in docs/surface-status.md.

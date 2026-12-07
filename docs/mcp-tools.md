@@ -25,6 +25,10 @@ setup or can do anything.
 | `sds_set_timebase` | change | Scale, delay, reference, zoom window |
 | `sds_set_acquisition` | change | Type, memory depth, interpolation, sequence |
 | `sds_set_trigger` | change | Edge trigger: mode, source, level, slope, coupling, hold-off |
+| `sds_trigger_config` | change | Read or change the settings of any trigger type (22 types incl. serial triggers); only the active type's fields are read; only verified setters can be sent |
+| `sds_decode_state` | RO | Serial decode state per bus (settings only while a bus is on) |
+| `sds_decode` | change | Configure a decode bus (on/off, protocol, format, settings, list view); unverified setters are refused |
+| `sds_decode_result` | RO | Decoded frames of a bus; refused unless decode, the bus and its source channels are on |
 | `sds_measure` | change | Simple-mode measurements of a channel that is on; needs measurement on or `enable=true`; items are switched off again unless `leave_on` |
 | `sds_dvm` | change | Read or change the digital voltmeter (the reading needs the source channel on; a note says so otherwise) |
 | `sds_counter` | change | Read or change the frequency counter (same rule) |
@@ -86,3 +90,9 @@ done that and `sds_health_check` passes.
 `sds_measure` results carry `restore_problems` (what could not be put back),
 `partial_restore` and `items_left_on`; check them. `sds_dvm`/`sds_counter` refuse a
 source channel that is off.
+
+## Setter status
+
+Tools built on the spec tables (`sds_trigger_config`, `sds_decode`, ...) read freely but send only setters that
+were verified live on this unit. The per-setter table is [surface-status.md](surface-status.md), generated from
+`src/siglent_sds2354xhd/status.py`. The two list-valued trigger setters that hung the instrument are never sent.
