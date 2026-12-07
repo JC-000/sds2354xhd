@@ -80,6 +80,7 @@ ACQ_SETTLE_S = 3.0  # :ACQ:SRAT? / :ACQ:POIN? lag a depth change by 1-1.5 s even
 RECENT_CHANGE_S = 5.0  # a setting changed by this driver less than this long ago may not have reached the readings yet
 MEASURE_LAG_WINDOW_S = 10.0  # after a change the readout can lag for several seconds (stale for 8 s in one experiment)
 MEASURE_REREAD_S = 0.4  # a second read this long after the first: values that do not change between reads are not evidence of freshness
+VOLT_LEVEL_ITEMS = ("MAX", "MIN", "TOP", "BASE", "MEAN", "CMEAN", "RMS", "CRMS", "MEDIAN")
 MEASURE_SETTLE_S = 1.5  # live check: a measurement 0.3 s after a range change still showed the previous range's values
 DVM_SETTLE_S = 1.5  # the DVM reading lags a mode change by about 1 s
 TIMEBASE_MIN = 1e-9  # 1 ns/div, the smallest the unit offers
@@ -231,6 +232,7 @@ class Scope(ExtrasMixin):
     sync_info: dict = field(default_factory=dict, init=False)
     wallclock: Callable[[], float] = field(default=time.time, repr=False)  # wall clock for the shared settle state (tests inject one)
     _shared: SharedState | None = field(default=None, init=False, repr=False)
+    _local_changed_at: float | None = field(default=None, init=False, repr=False)
     # Live-test switch (status.py): lets the spec-driven setters that are not yet verified be sent. No tool
     # sets it; known-hang setters stay refused regardless.
     allow_unverified: bool = field(default=False, init=False)
@@ -243,20 +245,32 @@ class Scope(ExtrasMixin):
         if self.dead:
             raise InstrumentUnresponsive(self.dead)
 
-    def write(self, command: str, *, timeout: float | None = None, check: bool = True) -> None:
+    def write(self, command: str, *, timeout: float | None = None, check: bool = True, mark: bool = True) -> None:
         """Send a command, then read the error queue; raises CommandRejected if
         the scope queued errors. If the scope cannot confirm (the error-queue
         read gets no reply), the setting may or may not have been applied, and
         the error says so; if it is not answering at all that is
         InstrumentUnresponsive."""
         self._guard()
-        self._send(command, timeout or self.timeout)
+        self._send(command, timeout or self.timeout, mark)
         if not check:
             return
         self._confirm(command)
 
-    def _send(self, command: str, timeout: float) -> None:
-        """transport.write, with a USB write timeout latched as a hang (the second observed hang class)."""
+    @staticmethod
+    def _affects_readings(command: str) -> bool:
+        """Does this write change something the readings depend on? Everything does except `*CLS` and the waveform readout
+        pointers (`:WAVeform:...`)."""
+        head = command.strip().split(" ")[0].lstrip(":").upper()
+        return not (head.startswith("*CLS") or head.startswith("WAV"))
+
+    def _send(self, command: str, timeout: float, mark: bool = True) -> None:
+        """transport.write, with a USB write timeout latched as a hang (the second observed hang class). THE choke point for
+        every write the driver makes (typed setters, the settings engine and area tools, trigger/decode/math, raw writes,
+        autoset, recall default, run/stop/single/force): the change is recorded BEFORE the command is sent, so a write that
+        fails half way still counts as a change. `mark=False` is for the driver's own plumbing (measurement items)."""
+        if mark and self._affects_readings(command):
+            self._mark_changed()
         try:
             self.transport.write(command, timeout)
         except WriteTimeout:
@@ -660,7 +674,7 @@ class Scope(ExtrasMixin):
     # --------------------------------------------------- acquisition control
     def run(self) -> None:
         self.write(":TRIG:RUN")  # measured: status goes to Auto
-        self._state().update(run_at=self.wallclock())
+        self._state().update(run_at=self.wallclock())  # (the change itself is marked by write())
 
     def stop(self) -> None:
         self.write(":TRIG:STOP")  # measured: status goes to Stop
@@ -720,15 +734,37 @@ class Scope(ExtrasMixin):
         return self._shared
 
     def _mark_changed(self) -> None:
-        """Remember, for every later session and process, that a setting that affects the acquisition or the measurements was just changed."""
-        self._state().update(changed_at=self.wallclock(), meas_pending=True)
+        """Record, for this object and (best effort) for every later session and process, that a setting was just changed.
+        If the file cannot be written the in-memory mark still makes this driver treat the change as recent."""
+        now = self.wallclock()
+        self._local_changed_at = now
+        self._state().update(changed_at=now)
+
+    def _change_age(self) -> float | None:
+        """Seconds since the last change known to the driver. None: none on record (the state file is absent and this object made
+        no change). 0.0: the state cannot be trusted (unreadable, wrong owner, not a regular file, corrupt, NaN, future-dated):
+        a change may have just happened. Front-panel changes are invisible to the driver."""
+        now = self.wallclock()
+        ages: list[float] = []
+        if self._local_changed_at is not None:
+            ages.append(abs(now - self._local_changed_at))
+        status, data = self._state().read()
+        if status == "bad":
+            ages.append(0.0)
+        elif status == "ok" and "changed_at" in data:
+            ca = data["changed_at"]
+            ages.append(0.0 if ca > now + 5.0 else abs(now - ca))  # future-dated: not trusted
+        return min(ages) if ages else None
 
     def _recently_changed(self, within: float = RECENT_CHANGE_S) -> bool:
-        ca = self._state().read().get("changed_at")
-        return isinstance(ca, (int, float)) and abs(self.wallclock() - ca) < within  # a clock step either way counts as recent
+        age = self._change_age()
+        return age is not None and age < within
 
     def _run_recent(self, within: float = 30.0) -> bool:
-        ra = self._state().read().get("run_at")
+        status, data = self._state().read()
+        if status == "bad":
+            return True  # unknown: say the helpful thing
+        ra = data.get("run_at")
         return isinstance(ra, (int, float)) and 0 <= self.wallclock() - ra < within
 
     def _on_channels(self) -> list[int]:
@@ -844,8 +880,6 @@ class Scope(ExtrasMixin):
             cmds.append(f"{p}:SWIT {onoff(enabled)}")
         for c in cmds:
             self.write(c)
-        if cmds:
-            self._mark_changed()
         return self.channel(n)
 
     # -------------------------------------------------------------- timebase
@@ -892,8 +926,6 @@ class Scope(ExtrasMixin):
             cmds.append(f":TIM:WIND {onoff(zoom_enabled)}")
         for c in cmds:
             self.write(c)
-        if cmds:
-            self._mark_changed()
         notes: list[str] = []
         if checks:
             self.query("*OPC?")
@@ -947,7 +979,7 @@ class Scope(ExtrasMixin):
         """Acquisition type, memory depth, interpolation, sequence mode. Measured on the
         instrument: `AVERage` and `ERES` are rejected (-200) without their argument and read back
         as `AVERage,16` / `ERES,1.0`, so the driver always sends one: `average_count` (default 16,
-        one of 4 16 32 ... 8192) and `eres_bits` (default 1.0; 0.5, 1.0, 2.0, 2.5 and 3.0 were accepted as asked, 4.0 was coerced to 3.0 at 2 GSa/s, 1.5 and 3.5 were never tried: the result says `coerced`). Memory depth (checked against the channels that are on; text like
+        one of 4 16 32 ... 8192) and `eres_bits` (default 1.0; 0.5, 1.0, 2.0 and 3.0 were accepted as asked (2.5 was also tried in the first live session), 4.0 was coerced to 3.0 at 2 GSa/s, 1.5 and 3.5 were never tried: the result says `coerced`). Memory depth (checked against the channels that are on; text like
         `2M` or `20M`; `2M`, `20M` accepted, `20M` and `10M` seen) is waited on with `*OPC?` (about
         0.9 s); `:ACQ:SEQ` and `:ACQ:SEQ:COUN` are accepted."""
         cmds: list[str] = []
@@ -992,8 +1024,6 @@ class Scope(ExtrasMixin):
             cmds.append(f":ACQ:SEQ {onoff(sequence)}")
         for c in cmds:
             self.slow_write(c) if c in slow else self.write(c)
-        if cmds:
-            self._mark_changed()
         depth_changed = any(c.startswith(":ACQ:MDEP") for c in cmds)
         settled = self._settle_acquisition() if depth_changed else True
         state = self.acquisition()
@@ -1098,35 +1128,35 @@ class Scope(ExtrasMixin):
             if not enable:
                 raise ScopeError("measurement is switched off: asking an off measurement for values can hang "
                                  "the scope. Pass enable=True to switch it on for the read (and off again)")
-            self.write(":MEAS ON")
+            self.write(":MEAS ON", mark=False)
             turned_on = True
         original = self.query(":MEAS:SIMP:SOUR?").strip()
         values: dict[str, float | None] = {}
         raw: dict[str, str] = {}
         invalid: dict[str, str] = {}
-        settled, mnotes, evidence = True, [], ""
+        settled, mnotes, evidence, implausible = True, [], "", {}
         switched: list[str] = []
         try:
             if original.upper() != src:
-                self.write(f":MEAS:SIMP:SOUR {src}")
+                self.write(f":MEAS:SIMP:SOUR {src}", mark=False)
             for name in names:
-                self.write(f":MEAS:SIMP:ITEM {name},ON")
+                self.write(f":MEAS:SIMP:ITEM {name},ON", mark=False)
                 switched.append(name)
-            st_ = self._state().read()
-            recent = bool(st_.get("meas_pending")) and self._recently_changed(MEASURE_LAG_WINDOW_S)
-            if recent:
-                wait = MEASURE_SETTLE_S - (self.wallclock() - st_["changed_at"])
+            age = self._change_age()
+            if age is None or age >= MEASURE_LAG_WINDOW_S:
+                values, raw, invalid = self._read_items(names)
+                evidence = ("no setting change by this driver is on record" if age is None else
+                            f"{age:.0f} s since the last setting change known to the driver") + \
+                           " (a single read; changes made at the front panel are not visible to the driver)"
+                if invalid:
+                    mnotes.append("this read returned error text: the scope recomputes for a while after the items are switched on "
+                                  "(measured); read again in a few seconds")
+            else:
+                wait = MEASURE_SETTLE_S - age
                 if wait > 0:
                     self.sleep(wait)  # measured: values read 0.3 s after a range change were still the previous range's
-            values, raw, invalid = self._read_items(names)
-            if not recent and invalid:
-                mnotes.append("this read returned error text: the scope recomputes for a while after the items are switched on (measured); "
-                              "read again in a few seconds")
-            if not recent:
-                changed = self._recently_changed(MEASURE_LAG_WINDOW_S)
-                evidence = ("the readout was confirmed updating after the last setting change (a single read)" if changed else
-                            f"no setting change by this driver in the last {MEASURE_LAG_WINDOW_S:g} s (a single read)")
-            else:
+                waited = max(age, 0.0) + max(wait, 0.0)
+                values, raw, invalid = self._read_items(names)
                 stopped = self.trigger_status().strip().lower() in ("stop", "fstop")
                 self.sleep(MEASURE_REREAD_S)
                 v2, r2, inv2 = self._read_items(names)
@@ -1135,10 +1165,8 @@ class Scope(ExtrasMixin):
                 if stopped:
                     settled = False
                     evidence = "the acquisition is stopped after a setting change: the readout may describe the record from before it"
-                elif differs and not invalid:
-                    settled = True
-                    self._state().update(meas_pending=False)
-                    evidence = (f"waited out the {MEASURE_SETTLE_S:g} s settle time and the values changed between two reads "
+                elif differs and not invalid and waited >= MEASURE_SETTLE_S:
+                    evidence = (f"{waited:.1f} s since the last known change and the values changed between two reads "
                                 f"{MEASURE_REREAD_S:g} s apart (the readout was updating)")
                 else:
                     settled = False
@@ -1147,6 +1175,11 @@ class Scope(ExtrasMixin):
                 if not settled:
                     mnotes.append("this firmware's measurement readout can lag for several seconds after a range change: read again "
                                   "in a few seconds before trusting these values")
+            implausible = self._implausible(src, values)
+            if implausible:
+                settled = False
+                for item, why in implausible.items():
+                    mnotes.append(f"{item}: possibly stale: {why}")
         except BaseException as e:
             problems = self._restore_measure(original, src, turned_on, [] if leave_on else switched)
             if problems:
@@ -1157,8 +1190,28 @@ class Scope(ExtrasMixin):
         if invalid:
             mnotes.append("some items returned error text instead of a measurement: they are in `invalid` and their value is null "
                           "(measured: the scope answers this for a while after a range change)")
-        return {"source": src, "values": values, "raw": raw, "invalid": invalid, "settled": settled and not invalid,
-                "evidence": evidence, "notes": mnotes, "items_left_on": left_on, "restore_problems": problems, "partial_restore": bool(problems)}
+        return {"source": src, "values": values, "raw": raw, "invalid": invalid, "implausible": implausible,
+                "settled": settled and not invalid, "evidence": evidence, "notes": mnotes, "items_left_on": left_on, "restore_problems": problems, "partial_restore": bool(problems)}
+
+    def _implausible(self, src: str, values: dict) -> dict[str, str]:
+        """Voltage-type values must fit the current screen range: a stale 17 mV reading at 2 mV/div does not (the screen is 8 divisions)."""
+        n = int(src[1])
+        scale, offset = self._f(f":CHAN{n}:SCAL?"), self._f(f":CHAN{n}:OFFS?")
+        out: dict[str, str] = {}
+        for item, v in values.items():
+            if v is None:
+                continue
+            if item in ("PKPK", "AMPL"):
+                limit, what = 8.4 * scale, f"more than the screen height (8 divisions of {scale:g} V)"
+            elif item in VOLT_LEVEL_ITEMS:
+                limit, what = 4.2 * scale + abs(offset), f"outside +/-4 divisions of {scale:g} V around the offset {offset:g} V"
+            elif item in ("STDEV", "VSTD"):
+                limit, what = 4.2 * scale, f"more than half the screen height (4 divisions of {scale:g} V)"
+            else:
+                continue
+            if abs(v) > limit:
+                out[item] = f"{v:g} V is {what}"
+        return out
 
     def _read_items(self, names: list[str]) -> tuple[dict, dict, dict]:
         values: dict[str, float | None] = {}
@@ -1186,7 +1239,7 @@ class Scope(ExtrasMixin):
                 problems.append(f"{what} (the scope stopped answering)")
                 return
             try:
-                self.write(cmd)
+                self.write(cmd, mark=False)
             except SdsError as e:
                 problems.append(f"{what} ({e})")
 
@@ -1476,6 +1529,7 @@ class Scope(ExtrasMixin):
         if not confirm:
             raise NotConfirmed("*RST restores factory defaults and discards the current setup: pass confirm=True")
         self._guard()
+        self._mark_changed()
         self.transport.write("*RST", self.timeout)
         self._await_completion("*RST", SLOW_TIMEOUT_S)  # measured: 8.3 s, *OPC? waits, no error; ESE and the :WAV: pointers are not reset
         self._confirm("*RST")

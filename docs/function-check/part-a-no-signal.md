@@ -50,8 +50,9 @@ Weak points, none disqualifying:
   +58 to +100 mV), inside the +/-201 and +/-401 mV limits. CH4 shows it less.
 - CH1 and CH2 are noisier than CH3 and CH4 at the top ranges: (CH1+CH2)/(CH3+CH4)
   is +13 to +19 % at 2 V/div (+16 % mean of the passes), +6 to +15 % at 5 V/div
-  (+10 %) and +19 to +21 % at 10 V/div (+20 %); below 1 V/div it is within
-  +/-7 %. The pairing matches the ADC sharing. There is no spec to judge it
+  (+10 %) and +19 to +21 % at 10 V/div (+20 %); at 1 V/div and below the
+  per-pass figure runs from -12.2 % (100 mV/div, pass B) to +3.5 %, and the means of the
+  passes are within +/-7 %. The pairing matches the ADC sharing. There is no spec to judge it
   against.
 
 **This part cannot show the front end is undamaged where a shipping injury
@@ -87,7 +88,7 @@ Noise rms, mean of both passes:
 - Channel spread (largest over smallest of the four channels, mean of the passes):
   2-7 % up to 20 mV/div, 9-18 % at 50 mV to 1 V/div (the same channel differs by
   up to 15.6 % between passes, CH3 at 100 mV/div), 23-30 % at 2, 5 and 10 V/div.
-- Mean offsets are +5 to +121 uV up to 5 mV/div (limit +/-1 mV) and a few LSB
+- Mean offsets are 0.00 to +0.12 mV (the appendix table, rounded to 0.01 mV) up to 5 mV/div (limit +/-1 mV) and a few LSB
   above that. CH2 at 5 V/div reproduced within 1 mV between passes; at
   10 V/div it varied by 40 mV.
 - Integrity of the 112 records: no samples at either rail, no missing codes

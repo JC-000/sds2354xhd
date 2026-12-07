@@ -146,14 +146,19 @@ ignored while decode is off and were not verified with decode on). Decode and ma
 
 ## Measurements after a change, acquisition settling, and other fixes from the function check
 
-- **Settle state is shared.** Every tool call and CLI run opens its own session, so "a setting was changed moments ago" is kept in a small state file next to the lock
-  (`<lock path>.state`, written only while a session holds the lock; atomic; advisory). Every session and process sees it.
-- `sds_measure` returns `invalid` (items that answered error text, value null), `settled`, `evidence` and `notes`. Within 10 s of a change it waits out a 1.5 s settle time, reads
-  twice 0.4 s apart and reports `settled: true` only if the values changed between the two reads (the readout was updating); identical values, error text, or a stopped
-  acquisition give `settled: false` with a note: **this firmware's measurement readout can lag for several seconds after a range change; read again in a few seconds**. The
-  acquisition counter is not used (it is not proof of freshness).
+- **Settle state is shared and fail-safe.** Every tool call and CLI run opens its own session, so "a setting was changed moments ago" is kept in a small state file next to the
+  lock (`<lock path>.state`; an empty or relative `SDS2354XHD_LOCK` falls back to the default path). It is written (mkstemp, fsync, atomic rename) and read (non-blocking, no
+  symlinks, regular files owned by the user, size-capped) only while a session holds the lock. A MISSING file means "no known change"; anything else wrong with it (unreadable,
+  not a regular file, wrong owner, corrupt, NaN, future-dated, oversized) counts as "a change may have just happened", and a change that could not be written is still
+  remembered by the process that made it. **Changes made at the front panel are invisible to the driver:** `settled` reflects only changes made through this driver.
+  Every driver write marks a change (one choke point), except `*CLS`, the waveform readout pointers and the driver's own measurement plumbing.
+- `sds_measure` returns `invalid`, `implausible`, `settled`, `evidence` and `notes`. Within 10 s of the last known change it waits out a 1.5 s settle time, reads twice 0.4 s apart and
+  reports `settled: true` only if the values changed between the reads and at least 1.5 s have passed since the change; 10 s or more after the last known change, or with no change on
+  record, a single read is `settled: true`. In every case voltage-type values must fit the current screen range (a stale 17 mV reading at 2 mV/div does not): otherwise they are listed in
+  `implausible` as possibly stale and `settled` is false. Identical values, error text or a stopped acquisition give `settled: false` with the note that **this firmware's
+  measurement readout can lag for several seconds after a range change; read again in a few seconds**. The acquisition counter is not used (it never advances here).
 - `sds_set_acquisition`: the memory depth is checked against the channels that are on (the error names the allowed set); the result carries `settled` (rate and points agree
-  with depth and timebase) and `coerced` (ERES: 0.5, 1.0, 2.0, 2.5 and 3.0 were accepted as asked, 4.0 was coerced to 3.0 at 2 GSa/s; 1.5 and 3.5 were never tried).
+  with depth and timebase) and `coerced` (ERES: 0.5, 1.0, 2.0 and 3.0 were accepted as asked (2.5 was also tried in the first live session), 4.0 was coerced to 3.0 at 2 GSa/s; 1.5 and 3.5 were never tried).
   `sds_waveform` refuses to size pages from unsettled values within 5 s of a change (also across sessions) and has `notes` (informational) apart from `warnings`.
 - `sds_set_timebase` reports `coerced` when a request is beyond the limit the scale already sits at. `sds_dvm` waits 1.5 s after a change (`settled_after_s`). `sds_counter`
   returns `below_range: true` (value null) when the counter reads 1.0. `sds_waveform` right after run then stop says the record was cleared.

@@ -41,8 +41,8 @@ def test_measure_after_a_change_waits_the_settle_time_and_reports_its_evidence()
     out = s.measure("C1", ["PKPK"], enable=True)
     assert fake.now() - t0 >= 1.5  # it waited out the settle time
     assert out["settled"] is True and "readout was updating" in out["evidence"] and out["notes"] == []
-    again = s.measure("C1", ["PKPK"], enable=True)  # confirmed once: a single read afterwards
-    assert again["settled"] is True and "confirmed updating" in again["evidence"]
+    again = s.measure("C1", ["PKPK"], enable=True)  # still within 10 s of the change: it reads twice again
+    assert again["settled"] is True and "changed between two reads" in again["evidence"]
 
 
 def test_a_readout_that_is_still_stale_is_reported_unsettled_and_later_calls_can_settle_it():

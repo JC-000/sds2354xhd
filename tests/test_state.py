@@ -1,0 +1,229 @@
+"""The shared settle state is fail-safe: whatever is wrong with it counts as "a change may have just happened"."""
+
+import json
+import os
+import signal
+import stat
+
+import pytest
+
+import siglent_sds2354xhd.state as state_mod
+from fake_scope import FakeScope
+from siglent_sds2354xhd.scope import Scope
+from siglent_sds2354xhd.state import SharedState, default_path
+
+
+def vmk(lag=0.0, jitter=True, state_path=None):
+    fake = FakeScope()
+    fake.measure_lag_s, fake.measure_jitter = lag, jitter
+    s = Scope(fake, sleep=fake.advance, wallclock=fake.now, liveness_timeout=0.01)
+    if state_path:
+        s._shared = SharedState(state_path)
+    return fake, s
+
+
+def state_path():
+    return SharedState().path
+
+
+# ------------------------------------------------------------------------------------- reading
+def test_absent_means_no_known_change():
+    fake, s = vmk()
+    assert s._change_age() is None
+    out = s.measure("C1", ["PKPK"], enable=True)
+    assert out["settled"] is True and "no setting change by this driver is on record" in out["evidence"]
+    assert "front panel" in out["evidence"]
+
+
+@pytest.mark.parametrize("content", [b"{not json", b"[1, 2]", b'{"changed_at": NaN}', b'{"changed_at": Infinity}',
+                                     b'{"changed_at": true}', b'{"changed_at": "yesterday"}', b"x" * 5000, b"", b"\xff\xfe"])
+def test_a_bad_file_counts_as_recently_changed(content):
+    fake, s = vmk()
+    open(state_path(), "wb").write(content)
+    assert SharedState().read()[0] == "bad"
+    assert s._change_age() == 0.0 and s._recently_changed()
+    t0 = fake.now()
+    out = s.measure("C1", ["PKPK"], enable=True)
+    assert fake.now() - t0 >= 1.5  # it waited out the settle time
+    assert "no setting change" not in out["evidence"]
+
+
+def test_a_future_dated_file_is_not_trusted():
+    fake, s = vmk()
+    json.dump({"changed_at": fake.now() + 3600}, open(state_path(), "w"))
+    assert s._change_age() == 0.0
+
+
+def test_an_old_change_is_old():
+    fake, s = vmk()
+    json.dump({"changed_at": fake.now() - 100}, open(state_path(), "w"))
+    assert round(s._change_age()) == 100 and not s._recently_changed()
+
+
+def test_a_fifo_at_the_path_does_not_block_and_counts_as_recent():
+    os.mkfifo(state_path())
+    fake, s = vmk()
+    signal.alarm(5)  # the old code blocked forever here
+    try:
+        assert SharedState().read()[0] == "bad" and s._recently_changed()
+    finally:
+        signal.alarm(0)
+    assert SharedState().update(changed_at=1.0) is True  # replacing it is allowed (it is not followed or opened for writing)
+    assert stat.S_ISREG(os.stat(state_path()).st_mode)
+
+
+def test_a_symlink_at_the_path_is_not_followed(tmp_path):
+    victim = tmp_path / "victim"
+    victim.write_text('{"changed_at": 1}')
+    os.symlink(victim, state_path())
+    assert SharedState().read()[0] == "bad"
+    SharedState().update(changed_at=2.0)
+    assert victim.read_text() == '{"changed_at": 1}'  # the target was not written through the link
+
+
+def test_another_users_file_is_not_trusted(monkeypatch):
+    SharedState().update(changed_at=1.0)
+    assert SharedState().read()[0] == "ok"
+    monkeypatch.setattr(os, "getuid", lambda: os.stat(state_path()).st_uid + 1)
+    assert SharedState().read()[0] == "bad"
+
+
+# ------------------------------------------------------------------------------------- writing
+def test_writes_use_an_unpredictable_temporary_name_and_leave_nothing_behind(tmp_path):
+    path = state_path()
+    decoy = tmp_path / "victim"
+    decoy.write_text("keep")
+    os.symlink(decoy, f"{path}.{os.getpid()}.tmp")  # the name the old code used
+    SharedState().update(changed_at=5.0)
+    assert decoy.read_text() == "keep"
+    leftovers = [n for n in os.listdir(tmp_path) if n.startswith(".sds2354xhd-state-")]
+    assert leftovers == [] and SharedState().read() == ("ok", {"changed_at": 5.0})
+    assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
+
+
+def test_a_change_that_cannot_be_recorded_is_still_recent_in_this_process(tmp_path):
+    fake, s = vmk(state_path=str(tmp_path / "no" / "such" / "dir" / "x.state"))
+    s.set_channel(1, scale=0.5)
+    assert SharedState(str(tmp_path / "no" / "such" / "dir" / "x.state")).read()[0] == "absent"
+    assert s._local_changed_at is not None and s._recently_changed()
+    t0 = fake.now()
+    out = s.measure("C1", ["PKPK"], enable=True)
+    assert fake.now() - t0 >= 1.5 and "no setting change" not in out["evidence"]
+
+
+def test_an_empty_or_relative_lock_path_never_puts_the_state_in_the_current_directory(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    for value in ("", "lock", "./x.lock", "../x"):
+        monkeypatch.setenv("SDS2354XHD_LOCK", value)
+        assert default_path() == state_mod.DEFAULT_LOCK + ".state"
+    monkeypatch.setenv("SDS2354XHD_LOCK", "/var/tmp/custom.lock")
+    assert default_path() == "/var/tmp/custom.lock.state"
+    assert os.listdir(tmp_path) == []
+
+
+# ----------------------------------------------------------------- every write path marks a change
+@pytest.mark.parametrize("name,call", [
+    ("set_channel", lambda s: s.set_channel(1, scale=0.5)),
+    ("set_timebase", lambda s: s.set_timebase(scale=2e-6)),
+    ("set_acquisition", lambda s: s.set_acquisition(type="PEAK")),
+    ("set_trigger", lambda s: s.set_trigger(level=0.1)),
+    ("raw_write", lambda s: s.raw_write(":TIM:DEL 0")),
+    ("run", lambda s: s.run()), ("stop", lambda s: s.stop()), ("single", lambda s: s.single()),
+    ("force", lambda s: s.force_trigger()),
+    ("autoset", lambda s: s.autoset(confirm=True)),
+    ("recall_default", lambda s: s.recall_factory_default(confirm=True)),
+    ("reset", lambda s: s.reset(confirm=True)),
+    ("dvm", lambda s: s.set_dvm(enabled=True)), ("counter", lambda s: s.set_counter(enabled=True)),
+    ("trigger_config", lambda s: s.trigger_config(type="PULSe", settings={"polarity": "NEGative"})),
+    ("area_config", lambda s: s.area_config("display", settings={"axis": True})),
+    ("math_config", lambda s: s.math_config(1, enabled=True)),
+    ("decode_config", lambda s: s.decode_config(1, decode_enabled=True)),
+])
+def test_every_kind_of_write_marks_a_change(name, call):
+    fake, s = vmk()
+    s.allow_unverified = True
+    assert s._change_age() is None
+    call(s)
+    assert s._change_age() is not None, name
+    assert SharedState().read()[0] == "ok"
+
+
+def test_waveform_pointers_and_measurement_plumbing_do_not_mark_a_change():
+    fake, s = vmk()
+    s.fetch_waveform("C1", points=10)
+    s.measure("C1", ["PKPK"], enable=True)
+    assert s._change_age() is None
+
+
+@pytest.fixture
+def tools_all(monkeypatch):
+    from contextlib import contextmanager
+
+    import siglent_sds2354xhd.mcp_server as srv
+
+    fake = FakeScope()
+
+    @contextmanager
+    def connect(**kw):
+        s = Scope(fake, sleep=lambda x: None, liveness_timeout=0.01)  # a NEW Scope per call
+        s.allow_unverified = True
+        yield s
+
+    monkeypatch.setattr(srv, "connect", connect)
+    monkeypatch.setattr(srv, "_unresponsive", None)
+    return fake
+
+
+def test_every_tool_that_writes_leaves_the_mark(tools_all):
+    import asyncio
+
+    import siglent_sds2354xhd.mcp_server as srv
+    from test_wedge import TOOL_CALLS
+
+    fake = tools_all
+    missed = []
+    for name, args in TOOL_CALLS:
+        for p in (state_path(),):
+            if os.path.exists(p):
+                os.unlink(p)
+        n = len(fake.log)
+        try:
+            asyncio.run(srv.mcp.call_tool(name, args))
+        except Exception:  # refusals are fine: only what was SENT matters
+            pass
+        if fake.wedged:
+            fake.reset_wedge()
+        writes = [c for c, _ in fake.log[n:] if "?" not in c.split(" ")[0] and Scope._affects_readings(c)
+                  and not c.startswith((":MEAS:SIMP", ":MEAS ", "*ESE"))]
+        if writes and SharedState().read()[0] != "ok":
+            missed.append((name, args, writes[:2]))
+    assert not missed, missed
+
+
+# ------------------------------------------------------------------------------- the settled rule
+def test_ten_seconds_after_the_last_known_change_a_single_read_is_settled():
+    fake, s = vmk(lag=1.0)
+    s.set_channel(1, scale=0.5)
+    fake.advance(11)
+    t0 = fake.now()
+    out = s.measure("C1", ["PKPK"], enable=True)
+    assert fake.now() == t0 and out["settled"] is True and "11 s since the last setting change" in out["evidence"]
+
+
+def test_a_bad_state_never_yields_settled_on_the_ten_second_rule():
+    fake, s = vmk(lag=0.0, jitter=False)  # identical reads
+    open(state_path(), "wb").write(b"junk")
+    fake.advance(100)
+    out = s.measure("C1", ["PKPK"], enable=True)
+    assert out["settled"] is False and "not evidence of freshness" in out["evidence"]
+
+
+def test_a_stale_reading_that_does_not_fit_the_screen_range_is_flagged():
+    fake, s = vmk(jitter=True)
+    fake.state["CHANnel1:SCALe"] = 0.002
+    fake.measure_values["PKPK"] = 0.017  # the stale 17 mV reading at 2 mV/div from the live check
+    out = s.measure("C1", ["PKPK"], enable=True)
+    assert out["settled"] is False and "PKPK" in out["implausible"] and "screen height" in out["implausible"]["PKPK"]
+    assert any("possibly stale" in n for n in out["notes"])
+    fake.measure_values["PKPK"] = 0.0005
+    assert s.measure("C1", ["PKPK"], enable=True)["implausible"] == {}
