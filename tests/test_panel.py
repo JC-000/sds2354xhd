@@ -16,7 +16,7 @@ from siglent_sds2354xhd.scope import Scope
 def mk(locked=False):
     fake = FakeScope()
     fake.state["SYSTem:REMote"] = locked
-    return fake, Scope(fake, sleep=fake.advance, wallclock=fake.now, liveness_timeout=0.01)
+    return fake, Scope(fake, sleep=fake.advance, wallclock=fake.now, monoclock=fake.now, liveness_timeout=0.01)
 
 
 def test_remote_state_reports_the_lock_with_a_plain_note():
@@ -155,6 +155,10 @@ def test_the_bracket_is_skipped_while_a_calibration_is_recorded_and_in_the_finis
     with scope_mod.connect() as s:
         s.self_cal_start(**GO)  # the session that starts it ends with the unit busy
     assert "close=skipped (calibration recorded)" in log.read_text()
+    from siglent_sds2354xhd import selfcal
+
+    status, rec = selfcal.read_record()
+    selfcal.write_record({**rec, "started_at": rec["started_at"] - 1000, "started_mono": rec["started_mono"] - 1000})  # quiet period over
     n = len(fake.commands()) + len(fake.selfcal_log)
     with scope_mod.connect(selfcal="finish") as s:  # no bracket, no sync: nothing is sent by the session itself
         assert len(fake.commands()) + len(fake.selfcal_log) == n

@@ -51,8 +51,8 @@ setup or can do anything.
 | `sds_save_waveform` | destructive | Save a channel to `local/<name>.<bin|csv|ref>` in internal storage only; `confirm=true` |
 | `sds_clock` / `sds_set_clock` | RO / change | Read the scope clock; set it to this computer's local time |
 | `sds_release_panel` | change | If the remote lock reads ON (front panel and touch screen dead, red "Remote" label), send `:SYSTem:REMote OFF`, read it back, report. Never sends REMote ON or a touch setting. `sds_identify` and `sds_status` show the state under `panel` |
-| `sds_self_cal_start` | destructive | START self-calibration and return at once; `confirm=true` and `inputs_disconnected=true`; every channel must read 1 MOhm and the error queue be empty; records "in progress" so every other tool refuses until it is closed out |
-| `sds_self_cal_finish` | action | After the quiet period (default 900 s): one `*IDN?`, one patient read, the error queue, then removes the record; `clear=true` removes the record with no USB traffic after the owner has checked the screen. Completion is inferred, the status query is never used |
+| `sds_self_cal_start` | destructive | START self-calibration and return at once; `confirm=true` and `inputs_disconnected=true`; every channel must read 1 MOhm and the error queue be empty; writes the calibration record (its own file next to the lock) first, so every other tool refuses until it is closed out (for processes using the same `SDS2354XHD_LOCK`) |
+| `sds_self_cal_finish` | action | After the quiet period (default 900 s; refused earlier without opening USB): one `*IDN?`, one patient read (the reply must be this unit's identity), the error queue, then removes the record. Completion is inferred, the status query is never used. `clear=true` with `owner_checked_screen=true` is ONLY for the person at the instrument after looking at the screen: it sends nothing, works while the server is latched, and is refused before the deadline |
 | `sds_clear_sweeps` | action | Clear persistence and averaging |
 | `sds_wavegen` | destructive | SDG-style generator: state, basic wave (limited to 5 Vpp), output on needs `confirm_output_load` |
 | `sds_measure` | change | Simple-mode measurements of a channel that is on; needs measurement on or `enable=true`; items are switched off again unless `leave_on` |
@@ -175,3 +175,11 @@ call) an unwritable location means every measurement is unsettled for that reaso
 updated while the scope lock is held (the driver asserts it): that is why updates need no further locking, and a lost update between two processes cannot happen while one holds the
 lock. `sds_measure` also returns `off_screen_or_stale`: voltage values that do not fit the current screen range, which may be legitimately off screen or stale after a range change;
 the number is always returned as read.
+
+## Self-calibration: the record and its recovery
+
+The calibration record is `<lock path>.selfcal` (not the settle state): present = a calibration may be running and every other tool and
+CLI run that uses the same lock path refuses; absent = no calibration. A file that is there but unreadable also refuses (fail closed).
+Recovery: the person at the instrument looks at the screen, then `sds_self_cal_finish(clear=true, owner_checked_screen=true)` (CLI
+`self-cal-finish --clear --owner-checked-screen`), which is refused before the deadline and works even while the server is latched; then
+`sds_health_check`. Deleting the settle state file (see the settle-state recovery above) does not touch the record.

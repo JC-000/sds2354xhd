@@ -1,11 +1,14 @@
 """Self-calibration: start returns at once and makes every other session refuse; finish writes ONE `*IDN?` and does ONE patient read.
 
 The model (fake_scope): the command is accepted with no reply, the unit is then silent for `selfcal_s`, then answers again with an empty
-error queue (measured on the real unit: it answered while its 'Self Cal finished' dialog was still up). Virtual time throughout."""
+error queue (measured on the real unit: it answered while its 'Self Cal finished' dialog was still up). Virtual time throughout.
+
+The record is its own file (`<lock>.selfcal`), judged only by its own content, and the gate FAILS CLOSED: only its absence opens it."""
 
 import asyncio
 import json
 import math
+import os
 
 import pytest
 
@@ -25,12 +28,30 @@ def mk(**attrs):
     fake = FakeScope()
     for k, v in attrs.items():
         setattr(fake, k, v)
-    s = Scope(fake, sleep=fake.advance, wallclock=fake.now, liveness_timeout=0.01)
+    s = Scope(fake, sleep=fake.advance, wallclock=fake.now, monoclock=fake.now, liveness_timeout=0.01)
     return fake, s
 
 
 def no_status_query(fake):
     assert not any(c.upper().replace(" ", "").endswith(("SELFC?", "SELFCAL?")) for c in fake.commands() + [c for _, c, _ in fake.selfcal_log])
+
+
+def record():
+    return selfcal.read_record()
+
+
+def age_record(seconds, **change):
+    """Move the start of the recorded calibration back in BOTH clocks (the real ones: MCP-level tests cannot wait 15 minutes)."""
+    status, rec = record()
+    assert status == selfcal.OK
+    rec = {**rec, "started_at": rec["started_at"] - seconds, "started_mono": rec["started_mono"] - seconds, **change}
+    assert selfcal.write_record(rec)
+
+
+def _patch_open(monkeypatch, fake):
+    calls = []
+    monkeypatch.setattr(scope_mod, "open_transport", lambda *a, **k: calls.append(1) or fake)
+    return calls
 
 
 # ------------------------------------------------------------------------------------------------ start: preconditions
@@ -39,7 +60,7 @@ def test_start_needs_confirm_and_the_inputs_statement_and_sends_nothing(flags):
     fake, s = mk()
     with pytest.raises(NotAllowed):
         s.self_cal_start(**flags)
-    assert fake.writes() == [] and not fake.selfcal_started and SharedState().read()[0] == "absent"
+    assert fake.writes() == [] and not fake.selfcal_started and record()[0] == selfcal.ABSENT
 
 
 @pytest.mark.parametrize("kw", [{"quiet_s": 299}, {"quiet_s": 10_000}, {"quiet_s": 900, "deadline_s": 1000}, {"deadline_s": 99_999}])
@@ -55,7 +76,7 @@ def test_start_refuses_unless_every_channel_reads_one_megohm():
     fake.state["CHANnel3:IMPedance"] = "FIFTy"
     with pytest.raises(ScopeError, match="channel 3"):
         s.self_cal_start(**GO)
-    assert not fake.selfcal_started and SharedState().read()[0] == "absent"
+    assert not fake.selfcal_started and record()[0] == selfcal.ABSENT
 
 
 def test_start_refuses_with_a_non_empty_error_queue():
@@ -66,59 +87,80 @@ def test_start_refuses_with_a_non_empty_error_queue():
     assert not fake.selfcal_started
 
 
-def test_start_refuses_if_the_record_cannot_be_written(tmp_path, monkeypatch):
+def test_start_refuses_if_the_record_cannot_be_written_and_read_back(tmp_path, monkeypatch):
     d = tmp_path / "ro"
     d.mkdir()
     monkeypatch.setenv("SDS2354XHD_LOCK", str(d / "x.lock"))
     d.chmod(0o500)
     try:
         fake, s = mk()
-        with pytest.raises(ScopeError, match="could not be recorded|not writable"):
+        with pytest.raises(ScopeError, match="could not be written and read back"):
             s.self_cal_start(**GO)
         assert not fake.selfcal_started  # nothing is sent that the other tools could not be told about
     finally:
         d.chmod(0o700)
 
 
-def test_start_refuses_while_another_calibration_is_recorded():
+def test_start_refuses_if_the_read_back_differs(monkeypatch):
+    fake, s = mk()
+    real = selfcal.read_record
+    monkeypatch.setattr(selfcal, "read_record", lambda path=None: (selfcal.OK, {**(real(path)[1] or {"phase": "sending", "started_at": 0, "quiet_s": 1, "deadline_s": 2}), "started_at": -5.0}) if path else real())
+    with pytest.raises(ScopeError, match="could not be written and read back"):
+        s.self_cal_start(**GO)
+    assert not fake.selfcal_started
+
+
+def test_start_refuses_while_any_record_exists_even_an_unreadable_one():
     fake, s = mk()
     s.self_cal_start(**GO)
-    with pytest.raises(ScopeError, match="already recorded"):
+    with pytest.raises(ScopeError, match="already exists"):
         s.self_cal_start(**GO)
     assert [c for c in fake.commands() if "SELFC" in c.upper()] == [START]
 
 
 # ------------------------------------------------------------------------------------------------ start: what it does
-def test_start_sends_the_command_once_records_it_and_returns_at_once():
+def test_start_records_sending_then_sent_sends_once_and_returns_at_once(monkeypatch):
     fake, s = mk()
+    seen = []
+    real = Scope._send
+
+    def spy(self, command, timeout, mark=True):
+        if command == START:
+            seen.append(record()[1]["phase"])  # what the record says at the moment the command goes out
+        return real(self, command, timeout, mark)
+
+    monkeypatch.setattr(Scope, "_send", spy)
     t0 = fake.now()
     out = s.self_cal_start(**GO)
-    assert out["started"] and out["quiet_s"] == 900 and out["deadline_s"] == 1800
-    assert fake.now() == t0  # returns at once
+    assert seen == ["sending"] and record()[1]["phase"] == "sent"
+    assert out["started"] and out["quiet_s"] == 900 and out["deadline_s"] == 1800 and fake.now() == t0
     assert [c for c in fake.commands() if "SELFC" in c.upper()] == [START] and fake.selfcal_started
     assert fake.selfcal_log == []  # not even an error-queue check after it: the unit may be busy
-    rec = selfcal.record(SharedState().read()[1])
-    assert rec["phase"] == "running" and rec["quiet_until"] - rec["started_at"] == 900 and rec["deadline"] - rec["started_at"] == 1800
+    rec = record()[1]
+    assert rec["quiet_s"] == 900 and rec["deadline_s"] == 1800
     assert "INFERRED" in out["note"] and "Self Cal finished" in out["note"] and "never sent" in out["note"]
+    assert "same lock path" in out["note"]
 
 
 # ------------------------------------------------------------------------------------------------ the other sessions refuse
-def _patch_open(monkeypatch, fake):
-    calls = []
-    monkeypatch.setattr(scope_mod, "open_transport", lambda *a, **k: calls.append(1) or fake)
-    return calls
-
-
 def test_while_a_calibration_is_recorded_connect_refuses_before_opening_anything(monkeypatch):
     fake, s = mk()
     s.self_cal_start(**GO)
-    fake.selfcal_log.clear()
     n = len(fake.commands())
     calls = _patch_open(monkeypatch, fake)
     with pytest.raises(ScopeError, match="self-calibration is in progress"):
         with scope_mod.connect():
             pass
     assert calls == [] and len(fake.commands()) == n and fake.selfcal_log == []  # not even a USB open
+
+
+def test_the_refusal_while_it_may_be_running_does_not_point_at_clear(monkeypatch):
+    fake, s = mk()
+    s.self_cal_start(**GO)
+    with pytest.raises(ScopeError) as e:
+        with scope_mod.connect():
+            pass
+    assert "clear" not in str(e.value) and "owner_checked_screen" not in str(e.value)
 
 
 def test_the_mcp_tools_all_refuse_meanwhile_and_the_finish_tool_closes_it_out(monkeypatch):
@@ -138,15 +180,116 @@ def test_the_mcp_tools_all_refuse_meanwhile_and_the_finish_tool_closes_it_out(mo
     with pytest.raises(Exception, match="too early"):
         call("sds_self_cal_finish", {})
     assert len(fake.commands()) == n and fake.selfcal_log == []
-    # the quiet period passes (the record is moved back instead of waiting 15 real minutes)
-    rec = selfcal.record(SharedState().read()[1])
-    SharedState().update(selfcal={**rec, "quiet_until": rec["started_at"]})
+    age_record(900)  # the quiet period passes (the record is moved back instead of waiting 15 real minutes)
     res = json.loads(call("sds_self_cal_finish", {}).content[0].text)
     assert res["finished"] is True and res["status_query_used"] is False and res["error_queue"] == []
     assert [c for _, c, _ in fake.selfcal_log] == ["*IDN?"]  # exactly one `*IDN?` reached the busy unit
-    assert SharedState().read()[1].get("selfcal") is None
+    assert record()[0] == selfcal.ABSENT
     json.loads(call("sds_status", {}).content[0].text)  # everything works again
     no_status_query(fake)
+
+
+# ------------------------------------------------------------------------------------------------ R17-1: the gate fails CLOSED
+def _break_state(how, path):
+    if how == "future":
+        SharedState(path).update(changed_at=1)
+        with open(path, "w") as f:
+            json.dump({"changed_at": 9e12}, f)
+    elif how == "hardlink":
+        SharedState(path).update(changed_at=1)
+        os.link(path, path + ".twin")
+    elif how == "oversized":
+        with open(path, "w") as f:
+            f.write("x" * 10_000)
+    elif how == "corrupt":
+        with open(path, "w") as f:
+            f.write("{not json")
+    elif how == "deleted":
+        SharedState(path).update(changed_at=1)
+        os.unlink(path)
+    elif how == "stamped":  # what in-place stamping leaves behind
+        with open(path, "w") as f:
+            json.dump({"changed_at": 1}, f)
+
+
+@pytest.mark.parametrize("how", ["future", "hardlink", "oversized", "corrupt", "deleted", "stamped"])
+def test_whatever_happens_to_the_settle_state_file_the_gate_stays_closed(how, monkeypatch):
+    fake, s = mk()
+    s.self_cal_start(**GO)
+    _break_state(how, SharedState().path)
+    calls = _patch_open(monkeypatch, fake)
+    with pytest.raises(ScopeError, match="self-calibration is in progress"):
+        with scope_mod.connect():
+            pass
+    assert calls == [] and fake.selfcal_log == []
+
+
+def test_the_settle_state_recovery_text_cannot_be_mistaken_for_a_way_to_end_a_calibration():
+    from siglent_sds2354xhd.state import RECOVERY
+
+    assert "separate file" in RECOVERY and "deleting the state file does not release it" in RECOVERY
+
+
+@pytest.mark.parametrize("how", ["hardlink", "oversized", "corrupt", "directory", "symlink", "bad_phase", "nan", "negative"])
+def test_a_record_that_is_there_but_not_clean_is_refused_not_ignored(how, tmp_path, monkeypatch):
+    fake, s = mk()
+    s.self_cal_start(**GO)
+    p = selfcal.record_path()
+    good = open(p).read()
+    if how == "hardlink":
+        os.link(p, p + ".twin")
+    elif how == "oversized":
+        open(p, "w").write(good + " " * 10_000)
+    elif how == "corrupt":
+        open(p, "w").write("{")
+    elif how == "directory":
+        os.unlink(p)
+        os.mkdir(p)
+    elif how == "symlink":
+        os.unlink(p)
+        os.symlink(str(tmp_path / "elsewhere"), p)
+    elif how == "bad_phase":
+        open(p, "w").write(good.replace('"sent"', '"done"'))
+    elif how == "nan":
+        open(p, "w").write(good.replace('"quiet_s": 900.0', '"quiet_s": NaN'))
+    elif how == "negative":
+        open(p, "w").write(good.replace('"quiet_s": 900.0', '"quiet_s": -1'))
+    assert record()[0] == selfcal.ODD
+    _patch_open(monkeypatch, fake)
+    with pytest.raises(ScopeError, match="not readable as one"):
+        with scope_mod.connect():
+            pass
+    with pytest.raises(ScopeError, match="not readable as one"):
+        s.self_cal_finish()
+
+
+def test_only_the_absence_of_the_record_opens_the_gate(monkeypatch):
+    fake, s = mk()
+    s.self_cal_start(**GO)
+    os.unlink(selfcal.record_path())
+    assert record()[0] == selfcal.ABSENT
+    fake.advance(400)  # the (fake) unit has finished by itself
+    _patch_open(monkeypatch, fake)
+    with scope_mod.connect():
+        pass
+
+
+# ------------------------------------------------------------------------------------------------ R17-2: nothing can erase the record
+def test_in_place_stamping_of_the_settle_state_cannot_touch_the_record(monkeypatch):
+    fake, s = mk()
+    monkeypatch.setattr(SharedState, "_write_atomic", lambda self, data: (_ for _ in ()).throw(OSError("disk full")))
+    s.self_cal_start(**GO)  # its `_send` marks the settle state; the atomic write fails and the state is stamped in place
+    assert record()[0] == selfcal.OK and record()[1]["phase"] == "sent"
+    _patch_open(monkeypatch, fake)
+    with pytest.raises(ScopeError, match="self-calibration is in progress"):
+        with scope_mod.connect():
+            pass
+
+
+def test_the_settle_state_never_holds_the_calibration():
+    fake, s = mk()
+    s.self_cal_start(**GO)
+    assert "selfcal" not in SharedState().read()[1]
 
 
 # ------------------------------------------------------------------------------------------------ finish
@@ -158,6 +301,20 @@ def test_finish_refuses_early_and_sends_nothing():
     with pytest.raises(ScopeError, match="too early"):
         s.self_cal_finish()
     assert len(fake.commands()) == n and fake.selfcal_log == []
+
+
+def test_an_early_or_pointless_finish_refuses_before_any_usb_device_is_opened(monkeypatch):
+    fake = FakeScope()
+    s = Scope(fake, sleep=fake.advance, liveness_timeout=0.01)  # real clocks: `connect` checks the record with the real ones
+    calls = _patch_open(monkeypatch, fake)
+    with pytest.raises(ScopeError, match="nothing to finish"):
+        with scope_mod.connect(selfcal="finish"):
+            pass
+    s.self_cal_start(**GO)
+    with pytest.raises(ScopeError, match="too early.*no USB device was opened"):
+        with scope_mod.connect(selfcal="finish"):
+            pass
+    assert calls == []
 
 
 def test_finish_without_a_calibration_refuses():
@@ -173,9 +330,9 @@ def test_finish_writes_one_idn_with_the_time_left_as_its_timeout_and_reads_the_e
     out = s.self_cal_finish()
     assert out["finished"] and out["error_queue"] == [] and out["answered_after_s"] == 900.0
     assert fake.selfcal_log == []  # the unit was already back: nothing was queued
-    idn = [(c, to) for c, to in [(c, to) for c, to in fake.log] if c == "*IDN?"][-1]
+    idn = [(c, to) for c, to in fake.log if c == "*IDN?"][-1]
     assert idn[1] == 900.0  # deadline (1800) - elapsed (900)
-    assert SharedState().read()[1].get("selfcal") is None and s._recently_changed()  # readings count as unsettled afterwards
+    assert record()[0] == selfcal.ABSENT and s._recently_changed()  # readings count as unsettled afterwards
     no_status_query(fake)
 
 
@@ -205,14 +362,14 @@ def test_a_write_that_is_refused_until_the_deadline_is_a_latched_hang_and_leaves
         s.self_cal_finish()
     assert "cancelled by libusb" in str(e.value) and "replug" in str(e.value) and s.dead
     assert fake.selfcal_log[-1][1:] == ("*IDN?", 900.0)  # waited the whole time left, nothing cancelled earlier
-    assert selfcal.record(SharedState().read()[1])["phase"] == "unanswered"
+    assert record()[1]["phase"] == "unanswered"
     _patch_open(monkeypatch, fake)
-    with pytest.raises(ScopeError, match="owner must look at the screen"):
+    with pytest.raises(ScopeError, match="person at the instrument"):
         with scope_mod.connect():
             pass
 
 
-def test_silence_until_the_deadline_is_reported_never_retried_and_cleared_only_by_the_owner(monkeypatch):
+def test_silence_until_the_deadline_is_reported_never_retried_and_cleared_only_by_the_person_at_the_instrument(monkeypatch):
     fake, s = mk(selfcal_s=math.inf)
     s.self_cal_start(**GO)
     fake.advance(900)
@@ -220,17 +377,18 @@ def test_silence_until_the_deadline_is_reported_never_retried_and_cleared_only_b
         s.self_cal_finish()
     assert "Nothing was aborted, cleared or retried" in str(e.value) and not s.dead  # silence is not a latched hang
     assert [c for _, c, _ in fake.selfcal_log] == ["*IDN?"]
-    with pytest.raises(ScopeError, match="owner must look at the screen"):
+    with pytest.raises(ScopeError, match="person at the instrument"):
         s.self_cal_finish()  # no second `*IDN?`
     assert [c for _, c, _ in fake.selfcal_log] == ["*IDN?"]
     _patch_open(monkeypatch, fake)
-    with pytest.raises(ScopeError, match="owner must look at the screen"):
+    with pytest.raises(ScopeError, match="person at the instrument"):
         with scope_mod.connect():
             pass
     n = len(fake.selfcal_log)
-    out = s.self_cal_finish(clear=True)
-    assert out["cleared"] and out["usb_traffic"] is False and len(fake.selfcal_log) == n
-    assert SharedState().read()[1].get("selfcal") is None
+    with pytest.raises(NotAllowed, match="owner_checked_screen"):
+        s.self_cal_finish(clear=True)  # the flag is required
+    out = s.self_cal_finish(clear=True, owner_checked_screen=True)
+    assert out["cleared"] and out["usb_traffic"] is False and len(fake.selfcal_log) == n and record()[0] == selfcal.ABSENT
 
 
 def test_a_calibration_that_ends_with_errors_is_closed_out_but_reported():
@@ -240,28 +398,163 @@ def test_a_calibration_that_ends_with_errors_is_closed_out_but_reported():
     fake.push_error(-200, "Execution error")
     out = s.self_cal_finish()
     assert out["finished"] is False and out["error_queue"] and "NOT empty" in out["inferred_from"]
-    assert SharedState().read()[1].get("selfcal") is None
+    assert record()[0] == selfcal.ABSENT
 
 
-def test_a_wrong_reply_to_the_idn_keeps_every_tool_refusing():
+# ------------------------------------------------------------------------------------------------ R17-3: clear is for the person at the instrument
+@pytest.mark.parametrize("phase", ["sending", "sent"])
+@pytest.mark.parametrize("at", [0, 899, 1799])
+def test_clear_is_refused_while_the_calibration_may_be_running_even_with_the_flag(phase, at):
+    fake, s = mk()
+    s.self_cal_start(**GO)
+    age_record(0, phase=phase)
+    fake.advance(at)
+    with pytest.raises(NotAllowed, match="may still be running"):
+        s.self_cal_finish(clear=True, owner_checked_screen=True)
+    assert record()[0] == selfcal.OK
+    fake.advance(1800 - at)  # the deadline has passed: now the person at the instrument can release it
+    assert s.self_cal_finish(clear=True, owner_checked_screen=True)["cleared"]
+
+
+def test_clear_needs_the_flag_whatever_the_state_and_the_message_says_who_must_look():
+    fake, s = mk()
+    s.self_cal_start(**GO)
+    fake.advance(5000)  # long past the deadline
+    with pytest.raises(NotAllowed, match="person at the instrument"):
+        s.self_cal_finish(clear=True)
+    assert record()[0] == selfcal.OK
+    assert s.self_cal_finish(clear=True, owner_checked_screen=True)["cleared"]
+
+
+def test_clear_with_nothing_to_clear_says_so():
+    fake, s = mk()
+    with pytest.raises(ScopeError, match="nothing to finish"):
+        selfcal.clear_record(True)
+
+
+def test_the_mcp_clear_path_needs_the_flag_and_the_cli_has_it(monkeypatch):
+    fake, s = mk()
+    s.self_cal_start(**GO)
+    age_record(5000)
+    call = lambda args: asyncio.run(srv.mcp.call_tool("sds_self_cal_finish", args))  # noqa: E731
+    with pytest.raises(Exception, match="owner_checked_screen"):
+        call({"clear": True})
+    assert record()[0] == selfcal.OK
+    assert json.loads(call({"clear": True, "owner_checked_screen": True}).content[0].text)["cleared"]
+    from siglent_sds2354xhd.cli import _build_parser
+
+    a = _build_parser().parse_args(["self-cal-finish", "--clear", "--owner-checked-screen"])
+    assert a.clear and a.owner_checked_screen
+    assert not _build_parser().parse_args(["self-cal-finish", "--clear"]).owner_checked_screen
+
+
+def test_the_cli_clear_needs_no_scope_and_no_usb(monkeypatch, capsys):
+    fake, s = mk()
+    s.self_cal_start(**GO)
+    age_record(5000)
+    calls = _patch_open(monkeypatch, fake)
+    from siglent_sds2354xhd.cli import main
+
+    assert main(["self-cal-finish", "--clear"]) == 1  # refused without the flag
+    assert record()[0] == selfcal.OK
+    assert main(["self-cal-finish", "--clear", "--owner-checked-screen"]) == 0
+    assert record()[0] == selfcal.ABSENT and calls == []
+
+
+# ------------------------------------------------------------------------------------------------ R17-4: no deadlock after a latched hang
+def test_a_latched_server_can_be_recovered_without_a_restart(monkeypatch):
+    fake, s = mk(selfcal_s=math.inf, selfcal_mode="nak")
+    s.self_cal_start(**GO)
+    fake.advance(900)
+    with pytest.raises(InstrumentUnresponsive):
+        s.self_cal_finish()  # the record is now 'unanswered'; the real server would latch `_unresponsive` here
+    monkeypatch.setattr(srv, "_unresponsive", "the scope is not accepting commands (latched)")
+    fake2 = FakeScope()
+    _patch_open(monkeypatch, fake2)
+    call = lambda name, args: asyncio.run(srv.mcp.call_tool(name, args))  # noqa: E731
+    with pytest.raises(Exception, match="latched|person at the instrument"):
+        call("sds_status", {})
+    # the person at the instrument has looked: clear works although the server is latched (it sends nothing) ...
+    assert json.loads(call("sds_self_cal_finish", {"clear": True, "owner_checked_screen": True}).content[0].text)["cleared"]
+    # ... and the health check is no longer blocked by the gate, so it clears the latch
+    json.loads(call("sds_health_check", {}).content[0].text)
+    assert srv._unresponsive is None
+    json.loads(call("sds_status", {}).content[0].text)
+
+
+# ------------------------------------------------------------------------------------------------ R17-5: a record without the command
+def test_a_process_that_died_between_the_record_and_the_command_never_makes_finish_claim_a_calibration(monkeypatch):
+    fake, s = mk()
+    real = Scope._send
+
+    def boom(self, command, timeout, mark=True):
+        if command == START:
+            raise KeyboardInterrupt  # the process dies before the command goes out
+        return real(self, command, timeout, mark)
+
+    monkeypatch.setattr(Scope, "_send", boom)
+    with pytest.raises(KeyboardInterrupt):
+        s.self_cal_start(**GO)
+    monkeypatch.setattr(Scope, "_send", real)
+    assert record()[1]["phase"] == "sending" and not fake.selfcal_started
+    _patch_open(monkeypatch, fake)
+    with pytest.raises(ScopeError, match="UNKNOWN"):
+        with scope_mod.connect():
+            pass  # still gated: whether the unit got the command is unknown
+    fake.advance(900)
+    out = s.self_cal_finish()
+    assert out["finished"] is False and out["command_sent"] == "unknown" and "UNKNOWN" in out["note"]
+    assert "do not assume a calibration was done" in out["note"] and "person at the instrument" in out["note"]
+    assert record()[0] == selfcal.ABSENT
+
+
+# ------------------------------------------------------------------------------------------------ clocks: the conservative reading
+def _rec(**kw):
+    return {"phase": "sent", "started_at": 1000.0, "started_mono": 50.0, "quiet_s": 900.0, "deadline_s": 1800.0, **kw}
+
+
+def test_a_forward_wall_clock_step_cannot_end_the_quiet_period_early():
+    assert selfcal.elapsed(_rec(), wall=1000.0 + 5000, mono=50.0 + 10) == 10.0  # wall jumped, monotonic did not
+
+
+def test_a_backward_wall_clock_step_only_lengthens_the_wait():
+    assert selfcal.elapsed(_rec(started_at=9000.0), wall=1000.0, mono=50.0 + 2000) == 0.0  # started "in the future": no time has passed
+    assert selfcal.elapsed(_rec(), wall=900.0, mono=50.0 + 2000) == 0.0
+
+
+def test_after_a_reboot_the_monotonic_clock_is_not_believed():
+    assert selfcal.elapsed(_rec(started_mono=5e6), wall=1000.0 + 700, mono=100.0) == 700.0
+
+
+def test_finish_uses_the_conservative_reading(monkeypatch):
+    fake, s = mk()
+    s.self_cal_start(**GO)
+    s2 = Scope(fake, sleep=fake.advance, wallclock=lambda: fake.now() + 5000, monoclock=fake.now, liveness_timeout=0.01)  # wall jumped
+    n = len(fake.commands())
+    with pytest.raises(ScopeError, match="too early"):
+        s2.self_cal_finish()
+    assert len(fake.commands()) == n
+
+
+# ------------------------------------------------------------------------------------------------ R17-7: a stale or foreign reply
+def test_a_reply_that_is_not_this_units_identity_does_not_close_the_calibration_out():
     fake, s = mk(selfcal_s=10.0)
     fake.idn = "Someone,Else,1,2"
     s.self_cal_start(**GO)
     fake.advance(900)
-    with pytest.raises(ScopeError, match="unexpected reply"):
+    with pytest.raises(ScopeError, match="not this unit's identity"):
         s.self_cal_finish()
-    assert selfcal.record(SharedState().read()[1])["phase"] == "unanswered"
+    assert record()[1]["phase"] == "unanswered"
 
 
-def test_a_malformed_record_counts_as_in_progress():
-    fake, s = mk()
-    SharedState().update(selfcal={"started_at": "x"})
-    rec = selfcal.record(SharedState().read()[1])
-    assert rec["phase"] == "unreadable"
-    with pytest.raises(ScopeError, match="unreadable"):
+def test_a_reply_that_differs_from_the_identity_recorded_at_the_start_does_not_close_it_out():
+    fake, s = mk(selfcal_s=10.0)
+    s.self_cal_start(**GO)
+    fake.idn = "Siglent Technologies,SDS2354X HD,OTHER00000002,2.5.0.1.2.3.4"
+    fake.advance(900)
+    with pytest.raises(ScopeError, match="not this unit's identity"):
         s.self_cal_finish()
-    s.self_cal_finish(clear=True)
-    assert SharedState().read()[1].get("selfcal") is None
+    assert record()[1]["phase"] == "unanswered"
 
 
 def test_the_blocking_form_has_no_traffic_at_all_during_the_quiet_period():
@@ -289,4 +582,3 @@ def test_the_cli_has_the_blocking_form_and_the_recovery_form():
 
     a = _build_parser().parse_args(["self-cal", "--confirm", "--inputs-disconnected", "--quiet-s", "600"])
     assert a.confirm and a.inputs_disconnected and a.quiet_s == 600
-    assert _build_parser().parse_args(["self-cal-finish", "--clear"]).clear

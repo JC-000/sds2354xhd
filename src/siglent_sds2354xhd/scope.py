@@ -42,7 +42,8 @@ from .scpi import (MEASURE_ITEMS, ScpiError, canon_reply, choose, fmt_num, onoff
 
 from .extras import ExtrasMixin
 from .panel import Bracket, PanelMixin, RecordingTransport, debug_target
-from .selfcal import SelfCalMixin, record as _selfcal_record, refusal as _selfcal_refusal
+from . import selfcal as _selfcal
+from .selfcal import SelfCalMixin
 from .state import PROCESS as _PROCESS_STATE, RECOVERY, SharedState
 from .transport import Transport, open_transport
 from .wavedesc import decode_preamble
@@ -233,6 +234,7 @@ class Scope(PanelMixin, SelfCalMixin, ExtrasMixin):
     sync_mode: str = field(default_factory=lambda: os.environ.get("SDS2354XHD_SYNC", "auto").strip().lower())
     sync_info: dict = field(default_factory=dict, init=False)
     wallclock: Callable[[], float] = field(default=time.time, repr=False)  # wall clock for the shared settle state (tests inject one)
+    monoclock: Callable[[], float] = field(default=time.monotonic, repr=False)  # with the wall clock: the conservative time since a self-calibration start
     _shared: SharedState | None = field(default=None, init=False, repr=False)
     # Live-test switch (status.py): lets the spec-driven setters that are not yet verified be sent. No tool
     # sets it; known-hang setters stay refused regardless.
@@ -1584,16 +1586,6 @@ class Scope(PanelMixin, SelfCalMixin, ExtrasMixin):
                 "sync": {**self.sync_info, "method": self.sync_method}}
 
 
-def _selfcal_gate(wallclock: Callable[[], float] = time.time) -> None:
-    """Refuse (no USB traffic, nothing opened) while a self-calibration is recorded in the shared state: the scope ignores SCPI
-    meanwhile, and anything sent could hang it. Only `sds_self_cal_finish` / `self_cal_finish` get past this."""
-    status, data = SharedState().read()
-    if status == "ok":
-        rec = _selfcal_record(data)
-        if rec is not None:
-            raise ScopeError(_selfcal_refusal(rec, wallclock()))
-
-
 @contextmanager
 def connect(serial: str | None = None, lock_timeout: float = 10.0,
             timeout: float = DEFAULT_TIMEOUT_S, selfcal: str = "refuse") -> Iterator[Scope]:
@@ -1604,7 +1596,9 @@ def connect(serial: str | None = None, lock_timeout: float = 10.0,
     once the lock is held. `selfcal="finish"` is the one exception (used to close the calibration out): it skips the session sync and
     the identity check, because those send commands and the scope may still be busy; the finishing step sends the one `*IDN?`."""
     if selfcal == "refuse":
-        _selfcal_gate()
+        _selfcal.gate()
+    elif selfcal == "finish":
+        _selfcal.precheck_finish(time.time(), time.monotonic())  # nothing to finish / too early: refuse before ANY USB access
     transport = open_transport(serial, lock_timeout=lock_timeout, timeout=timeout)
     debug = debug_target() is not None and selfcal == "refuse"  # the opt-in remote-lock bracket (docs/safety.md)
     if debug:
@@ -1613,7 +1607,7 @@ def connect(serial: str | None = None, lock_timeout: float = 10.0,
     ok = False
     try:
         if selfcal == "refuse":
-            _selfcal_gate()  # again, now that the lock is held (another process may have started one meanwhile)
+            _selfcal.gate()  # again, now that the lock is held (another process may have started one meanwhile)
         scope = Scope(transport, timeout=timeout)
         if selfcal != "finish":
             try:
@@ -1629,7 +1623,6 @@ def connect(serial: str | None = None, lock_timeout: float = 10.0,
     finally:
         try:
             if bracket is not None:
-                st, data = SharedState().read()
-                bracket.closing(ok, calibrating=st == "ok" and _selfcal_record(data) is not None)
+                bracket.closing(ok, calibrating=_selfcal.read_record()[0] != _selfcal.ABSENT)
         finally:
             transport.close()

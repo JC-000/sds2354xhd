@@ -23,6 +23,7 @@ from pydantic import Field
 from .errors import hang_guidance, InstrumentUnresponsive, NoReply, SdsError, TransportError, WriteTimeout
 from .files import CSV_MAX_POINTS, resolve_output, save_png, save_waveform
 from .groups import describe
+from . import selfcal as selfcal_mod
 from .scope import Scope, connect
 from .surface import DECODE_FORMATS, DECODE_PROTOCOLS, TRIGGER_TYPES
 
@@ -627,8 +628,9 @@ async def sds_release_panel() -> dict[str, Any]:
 @mcp.tool(annotations=DESTRUCTIVE)
 async def sds_self_cal_start(confirm: bool = False, inputs_disconnected: bool = False, quiet_s: float = 900.0) -> dict[str, Any]:
     """START self-calibration and return at once. The scope then ignores SCPI for minutes, so EVERY other tool refuses (nothing
-    is sent) until sds_self_cal_finish has closed the calibration out; the refusal is recorded in a shared state file, so it also
-    holds across MCP servers and CLI runs.
+    is sent) until sds_self_cal_finish has closed the calibration out; the calibration is recorded in its own file next to the
+    lock, so the refusal also holds across MCP servers and CLI runs that use the same SDS2354XHD_LOCK path (others are not stopped).
+    The refusal fails closed: only the absence of that file opens it.
 
     Needs `confirm=true` AND `inputs_disconnected=true`, which you may only pass after the owner has confirmed that every input
     and the probe compensation output are disconnected and the scope has been warm for at least 30 minutes. Refused unless every
@@ -643,20 +645,34 @@ async def sds_self_cal_start(confirm: bool = False, inputs_disconnected: bool = 
 
 
 @mcp.tool(annotations=ACTION)
-async def sds_self_cal_finish(clear: bool = False) -> dict[str, Any]:
-    """Close a self-calibration out. Call it after the quiet period given by sds_self_cal_start (before that it refuses and sends
-    nothing). It writes ONE `*IDN?` and waits for the answer (normally at once; if the scope is still busy it blocks until at
-    most 1800 s after the start, with nothing aborted or retried), then reads the error queue and removes the record so the
-    other tools work again.
+async def sds_self_cal_finish(clear: bool = False, owner_checked_screen: bool = False) -> dict[str, Any]:
+    """Close a self-calibration out. Call it after the quiet period given by sds_self_cal_start (before that it refuses, sends
+    nothing and does not even open the USB device). It writes ONE `*IDN?` and waits for the answer (normally at once; if the
+    scope is still busy it blocks until at most 1800 s after the start, with nothing aborted or retried), the reply must be this
+    unit's identity, then it reads the error queue, removes the record so the other tools work again, and releases the remote
+    lock if it is ON.
 
     Completion is INFERRED from `*IDN?` answering and an empty error queue; the scope is never asked for its calibration status.
     The scope shows a 'Self Cal finished' dialog that needs a touch or key at the front panel; it answers SCPI while that
-    dialog is up. If the scope does not answer by the deadline this raises, every tool keeps refusing, and the owner must look
-    at the screen (a USB cable replug or power-cycle may be needed). `clear=true` only removes the record without any USB
-    traffic: use it after the owner has checked the screen."""
+    dialog is up. A record whose start command was still being sent when its process ended is reported as UNKNOWN, never as
+    finished. If the scope does not answer by the deadline this raises and every tool keeps refusing.
+
+    `clear` is NOT a way to get past a refusal. It exists only for the person at the instrument, after they have looked at the scope's
+    screen and confirmed that no calibration is in progress; it needs `owner_checked_screen=true` (never set it yourself) and is
+    refused while the calibration may still be running (before the deadline). It sends nothing, so it also works while the server
+    is latched; run sds_health_check afterwards."""
+    if clear:
+        def _clear():
+            try:
+                return selfcal_mod.clear_record(owner_checked_screen)
+            except SdsError as e:
+                raise ToolError(str(e)) from e
+
+        return await anyio.to_thread.run_sync(_clear)
+
     def _finish():
         with session(selfcal="finish") as scope:
-            return scope.self_cal_finish(clear=clear)
+            return scope.self_cal_finish()
 
     return await anyio.to_thread.run_sync(_finish)
 

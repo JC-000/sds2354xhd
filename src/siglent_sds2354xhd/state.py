@@ -36,7 +36,9 @@ PROCESS: dict[str, Any] = {"changed_at": None, "write_failed": {}}
 WRITE_TRIES = 3
 RECOVERY = ("to recover, remove the state file (see the path above) if you own the directory, or point SDS2354XHD_LOCK at a lock "
             "file in a directory you own (the state file lives next to it), then restart the MCP server (a running process cannot "
-            "have its environment changed; a transient failure also clears itself after the next successful write)")
+            "have its environment changed; a transient failure also clears itself after the next successful write). This concerns only the "
+            "settle state: a self-calibration record is a separate file (`<lock path>.selfcal`) that none of this touches, and deleting "
+            "the state file does not release it")
 MAX_BYTES = 4096
 FUTURE_S = 5.0  # a timestamp further ahead of the clock than this is not believed
 _RESOLVED: dict[str, str] = {}  # raw SDS2354XHD_LOCK value -> absolute path, fixed on first use in this process

@@ -7,19 +7,37 @@ and it answered SCPI while that dialog was still up. The status query `:SYSTem:S
 text blurs the command and the query form, and the same header might start a second calibration): it is refused everywhere.
 
 Shape (an MCP call must not block for 15 minutes):
-  start   preconditions, record "calibration in progress" in the shared state, send the command ONCE, return at once.
-  (quiet) NO USB traffic at all. Every other tool and CLI run refuses (see `scope.connect`) until the calibration is closed out.
+  start   preconditions, write the CALIBRATION RECORD (phase "sending"), send the command ONCE, record phase "sent", return at once.
+  (quiet) NO USB traffic at all. Every other tool and CLI run (using the same lock path) refuses, see `scope.connect`.
   finish  after the quiet period: ONE `*IDN?` written with a deadline-derived timeout and ONE patient read (no abort, no clear, no
           recovery, no latch for silence before the deadline), then the error queue, then the record is removed.
 `self_calibrate` runs both in one process for the CLI (holds the lock for the whole time, sleeping in between).
+
+THE RECORD is its own file, `<lock path>.selfcal`, deliberately NOT part of the settle state: it is written once (atomic, fsync-ed, read
+back), changes phase only by whole-file atomic replacement, and is judged only by its own content. FAIL CLOSED: the only "no
+calibration" state is that the file does not exist. A file that is there but not clean (not a regular file of ours, hard-linked,
+oversized, corrupt, odd phase or numbers) refuses everything. Clock steps cannot open the gate: the time since the start is the
+SMALLER of the wall-clock time and the monotonic time since the start (a forward wall step cannot end the quiet period early; a backward
+one only lengthens it; if the monotonic clock went backwards, i.e. a reboot, the wall clock alone is used; host sleep stalls the
+monotonic clock, which also only lengthens the wait).
+
+Releasing a stuck record (`clear_record`) needs the person at the instrument: it is refused while the calibration may still be running
+(before the deadline) and always requires `owner_checked_screen=True`. It sends nothing, so it also works while the MCP server is latched.
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
-from typing import Any
+import os
+import stat
+import tempfile
+import time
+from typing import Any, Callable
 
 from .errors import InstrumentUnresponsive, NoReply, NotAllowed, ScopeError
+from .state import lock_path
 
 COMMAND = ":SYSTem:SELFCal"  # a set with no argument and no reply. The `?` form is never sent.
 QUIET_S = 900.0  # the only figure proven on this unit: the scope answered again before this
@@ -28,57 +46,194 @@ DEADLINE_S = 1800.0  # from the start command
 MAX_DEADLINE_S = 3600.0
 MAX_QUIET_S = MAX_DEADLINE_S - 900.0
 LATE_CHECK_S = 60.0  # the window used when finish is called after the deadline (the unit has finished or is stuck)
+RECORD_SUFFIX = ".selfcal"
+MAX_BYTES = 4096
+ABSENT, OK, ODD = "absent", "ok", "odd"
+SENDING, SENT, UNANSWERED = "sending", "sent", "unanswered"
+PHASES = (SENDING, SENT, UNANSWERED)
 
 INFERENCE = ("Completion is INFERRED from `*IDN?` answering again and an empty error queue; the scope was not asked for its "
              "calibration status (`:SYSTem:SELFCal?` was never sent: the guide blurs the command and query forms, and the query might "
              "start a second calibration). The scope shows a 'Self Cal finished' dialog that needs a touch or a key at the front panel, "
-             "and it answers SCPI while that dialog is still up: the owner should look at the screen.")
+             "and it answers SCPI while that dialog is still up: the person at the instrument should look at the screen.")
+OWNER = ("Only the person at the instrument can release it: they must look at the scope's screen and confirm that it shows no "
+         "calibration in progress (and may need to replug the USB cable or power-cycle first). Do not set owner_checked_screen yourself.")
 
 
-def record(data: dict[str, Any]) -> dict[str, Any] | None:
-    """The self-calibration record in a shared-state dict: None if there is none, else a validated dict. A record that is present
-    but malformed is treated as 'in progress, unknown' (never as 'none')."""
-    rec = data.get("selfcal")
-    if rec is None:
-        return None
+# ------------------------------------------------------------------------------------------------ the record file
+def record_path() -> str:
+    return lock_path() + RECORD_SUFFIX
+
+
+def read_record(path: str | None = None) -> tuple[str, dict[str, Any] | None]:
+    """("absent", None) | ("ok", record) | ("odd", None). Only a file that does not exist is "absent"; everything else that is not a
+    clean, owned, regular, small, un-linked, well-formed file is "odd". Never blocks, never raises."""
+    path = path or record_path()
     try:
-        out = {"started_at": float(rec["started_at"]), "quiet_until": float(rec["quiet_until"]),
-               "deadline": float(rec["deadline"]), "phase": str(rec.get("phase", "running"))}
-        if not all(math.isfinite(out[k]) for k in ("started_at", "quiet_until", "deadline")):
-            raise ValueError
-        return out
-    except (KeyError, TypeError, ValueError):
-        return {"started_at": 0.0, "quiet_until": math.inf, "deadline": math.inf, "phase": "unreadable"}
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return ABSENT, None
+    except OSError:
+        return ODD, None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_size > MAX_BYTES or st.st_nlink != 1:
+            return ODD, None
+        raw = os.read(fd, MAX_BYTES + 1)
+    except OSError:
+        return ODD, None
+    finally:
+        os.close(fd)
+    if len(raw) > MAX_BYTES:
+        return ODD, None
+    try:
+        d = json.loads(raw)
+        if not isinstance(d, dict) or d.get("phase") not in PHASES:
+            return ODD, None
+        out: dict[str, Any] = {"phase": d["phase"]}
+        for k in ("started_at", "quiet_s", "deadline_s"):
+            v = d[k]
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+                return ODD, None
+            out[k] = float(v)
+        m = d.get("started_mono")
+        if m is not None:
+            if isinstance(m, bool) or not isinstance(m, (int, float)) or not math.isfinite(m):
+                return ODD, None
+            m = float(m)
+        out["started_mono"] = m
+        if out["quiet_s"] <= 0 or out["deadline_s"] < out["quiet_s"]:
+            return ODD, None
+        idn = d.get("idn_sha")
+        out["idn_sha"] = idn if isinstance(idn, str) else None
+        return OK, out
+    except (ValueError, KeyError, TypeError):
+        return ODD, None
 
 
-def refusal(rec: dict[str, Any], now: float) -> str:
-    """Why every other tool refuses while a calibration is recorded."""
-    if rec["phase"] == "unanswered":
-        return ("self-calibration was started but the scope did not answer by the deadline: the owner must look at the screen first "
-                "(and may need to unplug and replug the USB cable or power-cycle). No tool sends anything until the owner has checked: "
-                "then call sds_self_cal_finish(clear=true) (no USB traffic) or remove the record by deleting the state file.")
-    if rec["phase"] == "unreadable":
-        return ("the self-calibration record in the shared state is unreadable, so a calibration may be running: nothing is sent. "
-                "Once the owner confirms the scope is idle, call sds_self_cal_finish(clear=true) or delete the state file.")
-    ago = max(0.0, now - rec["started_at"])
-    wait = max(0.0, rec["quiet_until"] - now)
-    when = (f"the earliest check is in {wait:.0f} s" if wait > 0 else "the quiet period is over: call sds_self_cal_finish")
-    return (f"self-calibration is in progress (started {ago:.0f} s ago; the scope ignores SCPI meanwhile and nothing may be sent): "
-            f"{when}. Use sds_self_cal_finish; no other tool works until it has closed the calibration out.")
+def write_record(rec: dict[str, Any], path: str | None = None) -> bool:
+    """Replace the record atomically (mkstemp in the same directory, fsync, rename, fsync of the directory) and READ IT BACK. False
+    if any step failed or the read-back differs. Never merges: the whole record is written."""
+    path = path or record_path()
+    directory = os.path.dirname(path) or "."
+    tmp = None
+    try:
+        fd, tmp = tempfile.mkstemp(prefix=".sds2354xhd-selfcal-", dir=directory)
+        with os.fdopen(fd, "w") as f:
+            json.dump(rec, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+        tmp = None
+        dfd = os.open(directory, os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    except (OSError, ValueError):
+        return False
+    finally:
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+    status, back = read_record(path)
+    return status == OK and all(back.get(k) == rec.get(k) for k in ("phase", "started_at", "quiet_s", "deadline_s"))
+
+
+def elapsed(rec: dict[str, Any], wall: float, mono: float) -> float:
+    """Seconds since the start, read conservatively: the smaller of the wall and the monotonic elapsed time (never negative)."""
+    w = wall - rec["started_at"]
+    m = rec.get("started_mono")
+    if m is not None and mono >= m:
+        w = min(w, mono - m)
+    return max(0.0, w)
+
+
+# ------------------------------------------------------------------------------------------------ messages
+def refusal(status: str, rec: dict[str, Any] | None, el: float = 0.0) -> str:
+    """Why every other tool refuses while a calibration is recorded (never points at `clear` while it may still be running)."""
+    if status == ODD:
+        return ("a self-calibration record exists but is not readable as one, so a calibration may be running and nothing is sent. "
+                + OWNER + " Then sds_self_cal_finish(clear=true, owner_checked_screen=true).")
+    assert rec is not None
+    if rec["phase"] == UNANSWERED:
+        return ("self-calibration was started but the scope did not answer by the deadline (or its reply was not this unit's). "
+                + OWNER + " Then sds_self_cal_finish(clear=true, owner_checked_screen=true); sds_health_check afterwards.")
+    wait = max(0.0, rec["quiet_s"] - el)
+    when = f"the earliest check is in {wait:.0f} s" if wait > 0 else "the quiet period is over: call sds_self_cal_finish"
+    sending = (" (the start command was still being sent when the record was last updated: whether the scope received it is UNKNOWN)"
+               if rec["phase"] == SENDING else "")
+    return (f"self-calibration is in progress{sending} (started {el:.0f} s ago; the scope ignores SCPI meanwhile and nothing may be "
+            f"sent): {when}. Use sds_self_cal_finish; no other tool works until it has closed the calibration out.")
+
+
+def gate() -> None:
+    """Refuse (no USB traffic, nothing opened) while a calibration is recorded. FAIL CLOSED: only the absence of the record file opens it."""
+    status, rec = read_record()
+    if status == ABSENT:
+        return
+    raise ScopeError(refusal(status, rec, elapsed(rec, time.time(), time.monotonic()) if rec else 0.0))
+
+
+def precheck_finish(wall: float, mono: float) -> None:
+    """Before the finishing session opens USB: is there anything to finish, and is the quiet period over?"""
+    status, rec = read_record()
+    if status == ABSENT:
+        raise ScopeError(NOTHING)
+    if status == ODD or rec["phase"] == UNANSWERED:
+        raise ScopeError(refusal(status, rec))
+    el = elapsed(rec, wall, mono)
+    if el < rec["quiet_s"]:
+        raise ScopeError(f"too early: the quiet period ends in {rec['quiet_s'] - el:.0f} s. Nothing was sent and no USB device was opened.")
+
+
+NOTHING = "no self-calibration is in progress, so there is nothing to finish (the record is not set)"
+
+
+def clear_record(owner_checked_screen: bool = False, wall: float | None = None, mono: float | None = None) -> dict[str, Any]:
+    """Remove the record WITHOUT any USB traffic (no scope, no session). Needs `owner_checked_screen=True` (the person at the
+    instrument has looked at the screen) and is refused while the calibration may still be running (before the deadline)."""
+    wall = time.time() if wall is None else wall
+    mono = time.monotonic() if mono is None else mono
+    status, rec = read_record()
+    if status == ABSENT:
+        raise ScopeError(NOTHING)
+    if not owner_checked_screen:
+        raise NotAllowed("refused: clearing the record needs the person at the instrument to look at the scope's screen first and "
+                         "pass owner_checked_screen=true (do not set it yourself). While a calibration may be running nothing "
+                         "can clear it.")
+    if status == OK and rec["phase"] in (SENDING, SENT):
+        el = elapsed(rec, wall, mono)
+        if el < rec["deadline_s"]:
+            raise NotAllowed(f"refused: the calibration may still be running ({rec['deadline_s'] - el:.0f} s to the deadline). "
+                             "Use sds_self_cal_finish (it waits out the quiet period); nothing can clear the record before the deadline.")
+    try:
+        os.unlink(record_path())
+    except OSError as e:
+        raise ScopeError(f"the record could not be removed ({e.strerror}): see docs/mcp-tools.md for the recovery") from e
+    return {"cleared": True, "usb_traffic": False,
+            "note": "The record was removed without any USB traffic: the tools work again. Run sds_health_check next."}
+
+
+# ------------------------------------------------------------------------------------------------ the driver side
+def _parse_idn(text: str) -> bool:
+    parts = [p.strip() for p in text.split(",", 3)]
+    return len(parts) == 4 and "siglent" in parts[0].lower() and "SDS" in parts[1].upper()
 
 
 class SelfCalMixin:
-    """Mixed into `Scope`; needs `query`, `drain_errors`, `_send`, `_state`, `_mark_changed`, `wallclock`, `sleep`, `transport`."""
+    """Mixed into `Scope`; needs `query`, `drain_errors`, `_send`, `_mark_changed`, `wallclock`, `monoclock`, `sleep`, `transport`."""
 
-    def _selfcal_record(self) -> dict[str, Any] | None:
-        status, data = self._state().read()
-        return record(data) if status == "ok" else None
+    def _clocks(self) -> tuple[float, float]:
+        return self.wallclock(), self.monoclock()
 
     def self_cal_start(self, confirm: bool = False, inputs_disconnected: bool = False, quiet_s: float = QUIET_S,
                        deadline_s: float = DEADLINE_S) -> dict[str, Any]:
         """Start self-calibration and return at once. Needs `confirm` AND the caller's statement that every input and the probe
-        compensation output are disconnected. Refused unless every channel reads 1 MOhm, the error queue is empty, no calibration is
-        recorded and the shared state can record this one (it is what makes every other tool refuse meanwhile)."""
+        compensation output are disconnected. Refused unless every channel reads 1 MOhm, the error queue is empty, no calibration
+        record exists and this one can be written (atomically, fsync-ed) and read back BEFORE the command is sent."""
         self._require_verified("system.self_calibrate")
         if not confirm:
             raise NotAllowed("self-calibration makes the scope ignore everything for minutes: pass confirm=true")
@@ -91,12 +246,10 @@ class SelfCalMixin:
         if not (isinstance(deadline_s, (int, float)) and quiet_s + 300 <= deadline_s <= MAX_DEADLINE_S):
             raise ValueError(f"deadline_s must be between quiet_s + 300 and {MAX_DEADLINE_S:g} s (default {DEADLINE_S:g})")
         self._guard()
-        if self._selfcal_record() is not None or self._state().read()[0] == "bad":
-            raise ScopeError("a self-calibration is already recorded (or the shared state is unusable): close it out first")
-        problem = self._state().problem()
-        if problem:
-            raise ScopeError(f"self-calibration is refused because it could not be recorded for the other tools ({problem}); "
-                             "see docs/mcp-tools.md for the recovery")
+        status, old = read_record()
+        if status != ABSENT:
+            raise ScopeError("a self-calibration record already exists (or one that cannot be read): "
+                             + refusal(status, old, elapsed(old, *self._clocks()) if old else 0.0))
         errors = self.drain_errors()
         if errors:
             raise ScopeError("self-calibration is refused: the error queue is not empty: "
@@ -108,40 +261,51 @@ class SelfCalMixin:
                 wrong.append(f"channel {n} reads {imp!r}")
         if wrong:
             raise ScopeError("self-calibration is refused: every channel must read 1 MOhm (" + "; ".join(wrong) + ")")
-        now = self.wallclock()
-        rec = {"started_at": now, "quiet_until": now + quiet_s, "deadline": now + deadline_s, "phase": "running"}
-        if not self._state().update(selfcal=rec):  # recorded BEFORE the command, so a half-sent command still blocks the others
-            raise ScopeError("self-calibration is refused: the record that makes every other tool wait could not be written")
+        idn = self.query("*IDN?").strip()
+        wall, mono = self._clocks()
+        rec = {"phase": SENDING, "started_at": wall, "started_mono": mono, "quiet_s": float(quiet_s), "deadline_s": float(deadline_s),
+               "idn_sha": hashlib.sha256(idn.encode()).hexdigest()[:16]}
+        if not write_record(rec):  # BEFORE the command: a half-sent command must still gate the others
+            raise ScopeError("self-calibration is refused: the record that makes every other tool wait could not be written and "
+                             f"read back at {record_path()} (see docs/mcp-tools.md for the recovery)")
         self._send(COMMAND, self.timeout)  # THE one first-time command; no reply, nothing read, no error-queue check (the unit may be busy)
-        return {"started": True, "command": COMMAND, "quiet_s": quiet_s, "deadline_s": deadline_s,
-                "check_after_s": quiet_s,
-                "note": ("Nothing is sent to the scope from now on until sds_self_cal_finish (every other tool refuses). Call it "
-                         f"after {quiet_s:.0f} s (it blocks only if the scope is still busy, until at most {deadline_s:.0f} s after "
-                         "the start). " + INFERENCE)}
+        warning = None
+        if not any(write_record({**rec, "phase": SENT}) for _ in range(2)):
+            warning = ("the record could not be moved to phase 'sent' (it stays 'sending', which makes finish report that it is "
+                       "unknown whether the command went out)")
+        out = {"started": True, "command": COMMAND, "quiet_s": quiet_s, "deadline_s": deadline_s, "check_after_s": quiet_s,
+               "note": ("Nothing is sent to the scope from now on until sds_self_cal_finish (every other tool refuses, in every "
+                        f"process that uses the same lock path). Call it after {quiet_s:.0f} s (it blocks only if the scope is still "
+                        f"busy, until at most {deadline_s:.0f} s after the start). " + INFERENCE)}
+        if warning:
+            out["warning"] = warning
+        return out
 
-    def self_cal_finish(self, clear: bool = False) -> dict[str, Any]:
-        """Close a self-calibration out. `clear=true` only removes the record (no USB traffic): for after the owner has looked at
-        the screen. Otherwise: refused until the quiet period is over (nothing sent); then ONE `*IDN?` (written with timeout =
-        the time left to the deadline, so a scope that NAKs bulk-OUT while busy is waited for) and ONE patient read; then the error
-        queue. Silence until the deadline is reported, never retried, and leaves every tool refusing."""
-        rec = self._selfcal_record()
-        if rec is None:
-            if self._state().read()[0] == "bad":
-                raise ScopeError("the shared state is unusable, so a recorded calibration cannot be told from none: see docs/mcp-tools.md")
-            raise ScopeError("no self-calibration is in progress, so there is nothing to finish (the record is not set)")
+    def _unanswered(self, rec: dict[str, Any]) -> None:
+        write_record({**{k: rec[k] for k in ("started_at", "quiet_s", "deadline_s")}, "started_mono": rec.get("started_mono"),
+                      "idn_sha": rec.get("idn_sha"), "phase": UNANSWERED})
+
+    def self_cal_finish(self, clear: bool = False, owner_checked_screen: bool = False) -> dict[str, Any]:
+        """Close a self-calibration out. `clear=true` only removes the record (no USB traffic) and needs the person at the instrument
+        (`owner_checked_screen=true`); it is refused while the calibration may still be running. Otherwise: refused until the quiet
+        period is over (nothing sent); then ONE `*IDN?` (written with timeout = the time left to the deadline, so a scope that NAKs
+        bulk-OUT while busy is waited for) and ONE patient read; the reply must be this unit's identity; then the error queue.
+        Silence until the deadline is reported, never retried, and leaves every tool refusing."""
         if clear:
-            if not self._state().update(selfcal=None):
-                raise ScopeError("the record could not be removed: see docs/mcp-tools.md for the recovery")
+            out = clear_record(owner_checked_screen, *self._clocks())
             self._mark_changed()
-            return {"cleared": True, "usb_traffic": False,
-                    "note": "The record was removed without any USB traffic: the tools work again. Check the scope's screen first."}
-        if rec["phase"] in ("unanswered", "unreadable"):
-            raise ScopeError(refusal(rec, self.wallclock()))  # no second `*IDN?`: the owner looks at the screen, then clear=true
-        now = self.wallclock()
-        if now < rec["quiet_until"]:
-            raise ScopeError(f"too early: the quiet period ends in {rec['quiet_until'] - now:.0f} s. Nothing was sent.")
+            return out
+        status, rec = read_record()
+        if status == ABSENT:
+            raise ScopeError(NOTHING)
+        if status == ODD or rec["phase"] == UNANSWERED:
+            raise ScopeError(refusal(status, rec))  # no second `*IDN?`: the person at the instrument looks at the screen first
+        wall, mono = self._clocks()
+        el = elapsed(rec, wall, mono)
+        if el < rec["quiet_s"]:
+            raise ScopeError(f"too early: the quiet period ends in {rec['quiet_s'] - el:.0f} s. Nothing was sent.")
         self._guard()
-        left = rec["deadline"] - now
+        left = rec["deadline_s"] - el
         late = left < LATE_CHECK_S
         window = LATE_CHECK_S if late else left
         # `*IDN?` is written with the whole window as its USB timeout (a busy scope may NAK bulk-OUT), through the driver's write choke
@@ -149,26 +313,42 @@ class SelfCalMixin:
         try:
             self._send("*IDN?", window, mark=False)
         except InstrumentUnresponsive as e:
-            self._state().update(selfcal={**rec, "phase": "unanswered"})
+            self._unanswered(rec)
             raise InstrumentUnresponsive(
                 f"{e} (During the self-calibration close-out the `*IDN?` write was refused until its deadline and cancelled by libusb: "
-                "that is the hang-class-2 signature. The owner should look at the screen; a USB cable replug may be needed.)") from None
-        left2 = max(1.0, window - (self.wallclock() - now))
+                "that is the hang-class-2 signature. The person at the instrument should look at the screen; a USB cable replug may be "
+                "needed. After that: sds_self_cal_finish(clear=true, owner_checked_screen=true) works even while the server is "
+                "latched, then sds_health_check.)") from None
+        wall2, mono2 = self._clocks()
+        left2 = max(1.0, window - (wall2 - wall))
         data = self.transport.read_patient(left2)
-        waited = self.wallclock() - rec["started_at"]
+        waited = elapsed(rec, *self._clocks())
         if data is None:
-            self._state().update(selfcal={**rec, "phase": "unanswered"})
+            self._unanswered(rec)
             raise ScopeError(f"the scope did not answer `*IDN?` within {waited:.0f} s of the start (the deadline was "
-                             f"{rec['deadline'] - rec['started_at']:.0f} s). Nothing was aborted, cleared or retried. "
-                             + refusal({**rec, "phase": "unanswered"}, self.wallclock()))
+                             f"{rec['deadline_s']:.0f} s). Nothing was aborted, cleared or retried. " + refusal(OK, {**rec, "phase": UNANSWERED}))
         text = data.decode("ascii", errors="replace").strip()
-        if "SDS" not in text:
-            self._state().update(selfcal={**rec, "phase": "unanswered"})
-            raise ScopeError(f"unexpected reply to `*IDN?` after the calibration: {text[:60]!r}; every tool keeps refusing")
+        sha = hashlib.sha256(text.encode()).hexdigest()[:16]
+        # The reply must be THIS unit's identity: a USBTMC unit answers the current request with whatever is queued, so a stale reply
+        # queued by an earlier session cannot be told from a fresh one by its tag. The gate is the real defence; this is the backstop.
+        if not _parse_idn(text) or (rec.get("idn_sha") and sha != rec["idn_sha"]):
+            self._unanswered(rec)
+            raise ScopeError(f"the reply to `*IDN?` after the calibration is not this unit's identity ({text[:40]!r}): treated as NOT "
+                             "answered, a stale or foreign reply cannot close a calibration out. " + refusal(OK, {**rec, "phase": UNANSWERED}))
         errors = [e.to_dict() for e in self.drain_errors()]
-        if not self._state().update(selfcal=None):
-            raise ScopeError("the scope answered but the record could not be removed: see docs/mcp-tools.md for the recovery")
+        try:
+            os.unlink(record_path())
+        except OSError as e:
+            raise ScopeError(f"the scope answered but the record could not be removed ({e.strerror}): see docs/mcp-tools.md for the "
+                             "recovery") from e
         self._mark_changed()  # a calibration may shift readings: measurements right after count as unsettled
+        if rec["phase"] == SENDING:
+            return {"finished": False, "command_sent": "unknown", "answered_after_s": round(waited, 1), "error_queue": errors,
+                    "status_query_used": False,
+                    "note": ("The record shows the start command was still being SENT when the process that started the calibration "
+                             "ended, so it is UNKNOWN whether the scope ever received `:SYSTem:SELFCal`. The scope answers `*IDN?` now. "
+                             "Ask the person at the instrument whether the screen showed a calibration (or the 'Self Cal finished' "
+                             "dialog); do not assume a calibration was done.")}
         out: dict[str, Any] = {"finished": not errors, "answered_after_s": round(waited, 1), "error_queue": errors,
                                "inferred_from": "`*IDN?` answered and the error queue was " + ("empty" if not errors else "NOT empty"),
                                "status_query_used": False, "note": INFERENCE}
@@ -189,11 +369,11 @@ class SelfCalMixin:
                        deadline_s: float = DEADLINE_S) -> dict[str, Any]:
         """Both halves in one process (the CLI): start, sleep with no USB traffic, finish. Holds the scope lock the whole time."""
         started = self.self_cal_start(confirm=confirm, inputs_disconnected=inputs_disconnected, quiet_s=quiet_s, deadline_s=deadline_s)
-        rec = self._selfcal_record()
-        if rec is None:  # cannot happen: the record was just written
-            raise ScopeError("the self-calibration record vanished")
-        while self.wallclock() < rec["quiet_until"]:
-            self.sleep(min(1.0, rec["quiet_until"] - self.wallclock()))
+        status, rec = read_record()
+        if status != OK:  # cannot happen: the record was just written
+            raise ScopeError("the self-calibration record vanished or is unreadable: " + refusal(status, rec))
+        while elapsed(rec, *self._clocks()) < rec["quiet_s"]:
+            self.sleep(min(1.0, rec["quiet_s"] - elapsed(rec, *self._clocks())))
         out = self.self_cal_finish()
         out["started"] = started
         return out

@@ -176,19 +176,41 @@ self-calibration status query `:SYSTem:SELFCal?` were never exercised on this un
 - **Self-calibration is the one operation that makes the scope unreachable for minutes**, so it has its own shape:
   - `sds_self_cal_start` needs `confirm=true` AND `inputs_disconnected=true` (pass the latter only after the owner has confirmed
     that every input and the probe compensation output are disconnected and the scope has been warm for 30 minutes). It is refused
-    unless every channel reads 1 MOhm, the error queue is empty, no calibration is already recorded and the shared state can
-    record this one. It records "calibration in progress" in the shared state BEFORE it sends `:SYSTem:SELFCal` (once, no reply
-    expected, no error-queue check) and returns at once.
+    unless every channel reads 1 MOhm, the error queue is empty, no calibration record exists and this one can be written and read
+    back. The record goes to its own file BEFORE the command (phase `sending`); then `:SYSTem:SELFCal` is sent once (no reply
+    expected, no error-queue check), the phase becomes `sent`, and the call returns at once.
+  - **The record is its own file, `<lock path>.selfcal`, deliberately not part of the settle state**: written whole, atomically and
+    fsync-ed, never merged or stamped in place, judged only by its own content (not by the settle rules, `changed_at`, link count
+    or clock). **The gate fails closed: the only "no calibration" state is that the file does not exist.** A file that is there but is
+    not a clean regular file of ours (hard-linked, oversized, corrupt, a directory or symlink, another user's, an odd phase or
+    number) refuses everything too. Deleting or corrupting the settle state file therefore cannot open the gate.
   - While a calibration is recorded EVERY other tool and every CLI run refuses, before the USB interface is opened, so no command
-    can reach the busy scope (hang class 1 froze the whole instrument). The record lives in the shared state file, so it holds
-    across MCP servers and CLI runs.
+    can reach the busy scope (hang class 1 froze the whole instrument). **The gate holds for processes that share the same lock path
+    (`SDS2354XHD_LOCK`)**: a server or CLI started with a different lock path has a different record and a different flock and is
+    not stopped. Keep one lock path per instrument.
   - `sds_self_cal_finish` is refused until the quiet period (default 900 s, minimum 300 s: the only figure proven on this unit)
-    is over, then writes ONE `*IDN?` with a timeout equal to the time left to the deadline (1800 s after the start; a busy
-    scope may NAK bulk-OUT) and does ONE patient read: no re-send, no abort, no clear-halt, no device clear, no latch for
-    silence before the deadline. Then the error queue; then the record is removed. A USB write timeout there is the
-    hang-class-2 signature and latches as usual. Silence until the deadline raises, never retries, and every tool keeps
-    refusing until the owner has looked at the screen and `sds_self_cal_finish(clear=true)` (no USB traffic) is called.
-    Ctrl-C cannot interrupt the long USB read: stopping means killing the process, and after any stop nothing is sent until
+    is over, before even opening the USB device. The time since the start is the SMALLER of the wall-clock and the monotonic
+    elapsed time: a forward wall-clock step cannot end the quiet period early, a backward one only lengthens it, after a reboot
+    (monotonic clock behind the recorded one) the wall clock alone is used, and host sleep stalls the monotonic clock, which only
+    lengthens the wait. It then writes ONE `*IDN?` with a timeout equal to the time left to the deadline (1800 s after the start;
+    a busy scope may NAK bulk-OUT) and does ONE patient read: no re-send, no abort, no clear-halt, no device clear, no latch for
+    silence before the deadline. The reply must be this unit's identity (and equal the identity recorded at the start): a USBTMC
+    unit answers the current request with whatever is queued, so a stale reply cannot be told from a fresh one by its tag; the
+    gate is the real defence and this is the backstop. Then the error queue; then the record is removed. A USB write timeout
+    there is the hang-class-2 signature and latches as usual. Silence until the deadline raises, never retries, and every tool
+    keeps refusing.
+  - **A record whose phase is still `sending`** means the process that started it ended before it could note that the command went
+    out: whether the scope received it is UNKNOWN. After the quiet period finish still checks the unit, but reports
+    `finished: false, command_sent: "unknown"` and tells the caller to ask the person at the instrument whether the screen showed
+    a calibration.
+  - **Releasing a stuck record is for the person at the instrument only.** `sds_self_cal_finish(clear=true, owner_checked_screen=true)`
+    (CLI: `self-cal-finish --clear --owner-checked-screen`) sends nothing and needs no session. It is refused without the flag,
+    refused while the calibration may still be running (before the deadline), and the refusal texts of the other tools do not point
+    at it while it may be running. Recovery after a hang-class-2 latch during the calibration: the person at the instrument looks at
+    the screen (and replugs the cable or power-cycles if needed); `clear` with the flag works although the MCP server is latched;
+    then `sds_health_check` (the gate is open now) clears the latch. No server restart is needed. As a last resort a person can
+    delete `<lock path>.selfcal` by hand; the settle-state recovery steps do not touch it.
+  - Ctrl-C cannot interrupt the long USB read: stopping means killing the process, and after any stop nothing is sent until
     the owner has confirmed the screen.
   - The result says plainly that completion is inferred from `*IDN?` answering and an empty error queue, that the scope shows a
     "Self Cal finished" dialog that needs a touch or key at the panel (it answers SCPI while that dialog is up), and that the
@@ -197,7 +219,7 @@ self-calibration status query `:SYSTem:SELFCal?` were never exercised on this un
     guide's example blurs the command and query forms and the same header might start a second calibration.
   - After the close-out the remote lock is read; if it is ON it is released (OFF) and the result says the finished dialog needs a touch.
   - The CLI form `self-cal` does both halves in one process (holds the lock for 15+ minutes, sleeping without traffic);
-    `self-cal-finish [--clear]` recovers after a killed run.
+    `self-cal-finish` recovers after a killed run (and `--clear --owner-checked-screen` as above).
 - **The generator is read-only:** every `sds_wavegen` set command, output OFF included, is refused until the generator
   has been verified; the amplitude cap is 5 Vpp (2.5 Vpp with a 50 ohm load setting).
 - Every header the tools can emit is checked against the matrix in `tests/test_headers.py`.
