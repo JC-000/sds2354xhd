@@ -163,3 +163,75 @@ def test_the_bracket_is_skipped_while_a_calibration_is_recorded_and_in_the_finis
     with scope_mod.connect(selfcal="finish") as s:  # no bracket, no sync: nothing is sent by the session itself
         assert len(fake.commands()) + len(fake.selfcal_log) == n
     assert log.read_text().count("remote-bracket") == 1
+
+
+# ------------------------------------------------------------------ R17b-1: old errors are not blamed on the release
+def test_release_panel_with_an_old_error_in_the_queue_still_reads_back_and_blames_only_new_errors():
+    fake, s = mk(locked=True)
+    fake.push_error(-113, "Undefined header")  # left by something earlier
+    out = s.release_panel()
+    assert out["released"] is True and out["remote_lock"] is False
+    assert out["errors_before_the_write"] and out["errors_before_the_write"][0]["code"] == -113
+    assert "errors_from_the_write" not in out and "rejected" not in out["note"]
+    assert fake.state["SYSTem:REMote"] is False
+
+
+def test_release_panel_reports_a_rejection_only_when_the_write_itself_queued_an_error_and_the_lock_is_still_on():
+    from siglent_sds2354xhd.errors import CommandRejected
+
+    fake, s = mk(locked=True)
+    real = fake.respond
+
+    def reject(cmd):
+        if cmd.upper().startswith(":SYSTEM:REMOTE OFF"):
+            fake.push_error(-221, "Settings conflict")
+            return None
+        return real(cmd)
+
+    fake.respond = reject
+    with pytest.raises(CommandRejected, match="Settings conflict"):
+        s.release_panel()
+    assert fake.state["SYSTem:REMote"] is True
+
+
+def test_release_panel_with_a_new_error_but_the_lock_off_still_succeeds_and_says_so():
+    fake, s = mk(locked=True)
+    real = fake.respond
+
+    def odd(cmd):
+        out = real(cmd)
+        if cmd.upper().startswith(":SYSTEM:REMOTE OFF"):
+            fake.push_error(-200, "Execution error")
+        return out
+
+    fake.respond = odd
+    out = s.release_panel()
+    assert out["released"] is True and out["errors_from_the_write"] and "read-back shows the lock is OFF" in out["note"]
+
+
+# ------------------------------------------------------------------ R17b-2: the bracket's close read cannot reach a calibrating unit
+@pytest.mark.parametrize("how", ["future", "corrupt", "deleted", "hardlink"])
+def test_the_bracket_close_read_is_skipped_during_a_calibration_whatever_state_the_settle_file_is_in(monkeypatch, tmp_path, how):
+    import os
+
+    from siglent_sds2354xhd.state import SharedState
+
+    log = tmp_path / "log.txt"
+    monkeypatch.setenv("SDS2354XHD_DEBUG_REMOTE", str(log))
+    fake, _ = mk()
+    _connect_with(monkeypatch, fake)
+    with scope_mod.connect() as s:
+        s.self_cal_start(**GO)
+        n = len(fake.commands()) + len(fake.selfcal_log)
+        path = SharedState().path  # break the settle state AFTER the start, before the session closes
+        if how == "future":
+            open(path, "w").write(json.dumps({"changed_at": 9e12}))
+        elif how == "corrupt":
+            open(path, "w").write("{nope")
+        elif how == "deleted" and os.path.exists(path):
+            os.unlink(path)
+        elif how == "hardlink":
+            os.link(path, path + ".twin")
+    assert "close=skipped (calibration recorded)" in log.read_text()
+    assert len(fake.commands()) + len(fake.selfcal_log) == n  # nothing at all went to the unit after the start command
+    assert fake.selfcal_log == []

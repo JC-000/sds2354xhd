@@ -217,7 +217,9 @@ self-calibration status query `:SYSTem:SELFCal?` were never exercised on this un
     status query was not used.
   - **The status query `:SYSTem:SELFCal?` is never sent by any tool or raw path**, even in live-test mode (status `withheld`): the
     guide's example blurs the command and query forms and the same header might start a second calibration.
-  - After the close-out the remote lock is read; if it is ON it is released (OFF) and the result says the finished dialog needs a touch.
+  - After the close-out the remote lock is read; if it is ON the finish step SENDS `:SYSTem:REMote OFF` (the only set it ever sends besides the
+    start command) and reads it back, and the result says the finished dialog needs a touch. Errors that were already in the queue are
+    drained and reported before that write; only new ones are attributed to it.
   - The CLI form `self-cal` does both halves in one process (holds the lock for 15+ minutes, sleeping without traffic);
     `self-cal-finish` recovers after a killed run (and `--clear --owner-checked-screen` as above).
 - **The generator is read-only:** every `sds_wavegen` set command, output OFF included, is refused until the generator

@@ -19,7 +19,7 @@ import sys
 import time
 from typing import Any, Callable
 
-from .errors import SdsError
+from .errors import CommandRejected, NoReply, SdsError
 from .transport import Transport
 
 DEBUG_ENV = "SDS2354XHD_DEBUG_REMOTE"
@@ -44,12 +44,33 @@ class PanelMixin:
         self._require_verified("system.remote_release")
         if not self._b(":SYSTem:REMote?"):
             return {"was_locked": False, "released": False, "remote_lock": False, "note": "the panel was not locked: nothing was sent"}
-        self.write(":SYSTem:REMote OFF")  # the error queue is read after it; a rejection raises CommandRejected
+        # Errors that were already in the queue are drained and reported FIRST, so that only what the write itself queues is
+        # attributed to the write; the lock is always read back, whatever the queue held.
+        before = [e.to_dict() for e in self.drain_errors()]
+        self._guard()
+        command = ":SYSTem:REMote OFF"
+        self._send(command, self.timeout)
+        try:
+            new = self.drain_errors()
+            queue_note = None
+        except NoReply:
+            new, queue_note = [], "the error queue could not be read after the write"
         after = self._b(":SYSTem:REMote?")
-        return {"was_locked": True, "released": not after, "remote_lock": after,
-                "note": ("the panel and touch screen are released. A dialog that was waiting for a touch (for example 'Self Cal "
-                         "finished! Touch screen or press any key to exit!') now needs one." if not after else
-                         "`:SYSTem:REMote OFF` was accepted but the lock still reads ON")}
+        out: dict[str, Any] = {"was_locked": True, "released": not after, "remote_lock": after}
+        if before:
+            out["errors_before_the_write"] = before  # not caused by the release
+        if new:
+            out["errors_from_the_write"] = [e.to_dict() for e in new]
+        if queue_note:
+            out["queue_note"] = queue_note
+        if new and after:
+            raise CommandRejected(command, new)  # the write was rejected and the lock is still ON
+        out["note"] = ("the panel and touch screen are released. A dialog that was waiting for a touch (for example 'Self Cal "
+                       "finished! Touch screen or press any key to exit!') now needs one." if not after else
+                       "`:SYSTem:REMote OFF` was sent but the lock still reads ON")
+        if new:
+            out["note"] += " The write queued an error, but the read-back shows the lock is OFF."
+        return out
 
 
 # ------------------------------------------------------------------------------------------ the opt-in debug bracket

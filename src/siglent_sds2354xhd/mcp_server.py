@@ -649,8 +649,8 @@ async def sds_self_cal_finish(clear: bool = False, owner_checked_screen: bool = 
     """Close a self-calibration out. Call it after the quiet period given by sds_self_cal_start (before that it refuses, sends
     nothing and does not even open the USB device). It writes ONE `*IDN?` and waits for the answer (normally at once; if the
     scope is still busy it blocks until at most 1800 s after the start, with nothing aborted or retried), the reply must be this
-    unit's identity, then it reads the error queue, removes the record so the other tools work again, and releases the remote
-    lock if it is ON.
+    unit's identity, then it reads the error queue, removes the record so the other tools work again, and reads the remote
+    lock: if it is ON it SENDS `:SYSTem:REMote OFF` (and reads it back), so the finished dialog can be dismissed by touch.
 
     Completion is INFERRED from `*IDN?` answering and an empty error queue; the scope is never asked for its calibration status.
     The scope shows a 'Self Cal finished' dialog that needs a touch or key at the front panel; it answers SCPI while that
