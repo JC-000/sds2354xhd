@@ -780,6 +780,18 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
         return age is not None and age < within
 
     @staticmethod
+    def _is_silence(exc: BaseException) -> bool:
+        """Does this exception (or anything it was raised from) mean the scope stopped answering or the link failed? `_confirm` turns a
+        missed error-queue reply into a ScopeError whose cause is the NoReply: that is silence too, and nothing is written after it."""
+        seen = set()
+        while exc is not None and id(exc) not in seen:
+            if isinstance(exc, (NoReply, TransportError)):
+                return True
+            seen.add(id(exc))
+            exc = exc.__cause__ or exc.__context__
+        return False
+
+    @staticmethod
     def _changes_depth(command: str) -> bool:
         """Does this write change (or may it change) the memory depth or what the record looks like? `:ACQ:MDEP`, `:ACQ:MMAN`, a channel
         switch (the depth set depends on the channels that are on), `*RST` and `:RECall...`. Changes made at the front panel cannot be seen."""
@@ -1570,8 +1582,9 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
         except InstrumentUnresponsive as e:
             silent = True
             raise InstrumentUnresponsive(f"{e}. The scope's :WAV: pointers may have been left changed.") from None
-        except TransportError:
-            silent = True
+        except Exception as e:
+            if self._is_silence(e):  # a missed reply, a transport error, or a ScopeError raised BECAUSE the error-queue read got no answer
+                silent = True
             raise
         finally:
             self._restore_waveform(saved, warnings)

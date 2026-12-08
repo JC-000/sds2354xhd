@@ -433,3 +433,53 @@ def test_the_cache_can_serve_a_true_for_up_to_its_age_after_the_unit_dies_and_is
     assert s.acquisition_liveness()["cached"] is True  # the documented bound: up to CACHE_S seconds stale
     fake.advance(liveness.CACHE_S)
     assert s.acquisition_liveness()["acquiring"] is False
+
+
+def test_no_run_is_sent_when_the_error_queue_read_after_a_fetch_write_gets_no_answer(monkeypatch):
+    """`_confirm` raises a ScopeError (not a TransportError) when the error-queue read after a write is not answered: that is silence too."""
+    from siglent_sds2354xhd.errors import NoReply
+
+    fake, s, _ = mk()
+    real = Scope._confirm
+
+    def confirm(self, command):
+        if command.startswith(":WAV:POIN"):
+            try:
+                raise NoReply("no reply from the scope (timed out)")
+            except NoReply as e:
+                raise ScopeError(f"sent {command!r} but the scope did not answer the error-queue check") from e
+        return real(self, command)
+
+    monkeypatch.setattr(Scope, "_confirm", confirm)
+    with pytest.raises(ScopeError, match="did not answer the error-queue check"):
+        s.fetch_waveform("C1", points=100, max_chunk=40)
+    assert ":TRIG:STOP" in fake.commands() and ":TRIG:RUN" not in fake.commands()
+
+
+def test_a_plain_scope_error_after_the_stop_still_gets_the_run_restored(monkeypatch):
+    fake, s, _ = mk()
+    real = Scope._confirm
+
+    def confirm(self, command):
+        if command.startswith(":WAV:POIN"):
+            raise ScopeError("some ordinary refusal that is not silence")
+        return real(self, command)
+
+    monkeypatch.setattr(Scope, "_confirm", confirm)
+    with pytest.raises(ScopeError, match="ordinary refusal"):
+        s.fetch_waveform("C1", points=100, max_chunk=40)
+    assert ":TRIG:STOP" in fake.commands() and fake.commands().count(":TRIG:RUN") == 1 and fake.trigger_status == "Auto"
+
+
+def test_is_silence_walks_the_cause_chain():
+    from siglent_sds2354xhd.errors import NoReply
+
+    try:
+        try:
+            raise NoReply("x")
+        except NoReply as e:
+            raise ScopeError("y") from e
+    except ScopeError as outer:
+        assert Scope._is_silence(outer) is True
+    assert Scope._is_silence(ScopeError("plain")) is False
+    assert Scope._is_silence(ValueError("v")) is False
