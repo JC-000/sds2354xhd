@@ -495,7 +495,8 @@ hung the instrument, never sent.
 | storage.recall_setup | unverified | :RECall:SETup INTernal,<n> |
 | storage.save_waveform | unverified | :SAVE:BINary/CSV/REFerence to the internal local path |
 | system.set_clock | verified | :SYSTem:DATE <YYYYMMDD> then :SYSTem:TIME <HHMMSS>: accepted, read back, health ok |
-| system.self_calibrate | withheld | :SYSTem:SELFCal: refused by every tool until approved; never run, never queried |
+| system.self_calibrate | verified | :SYSTem:SELFCal (no argument, a set with no reply), once, every input open: accepted; the scope answered `*IDN?` again before 900 s (exact duration unknown), error queue empty, no setting changed. Only through sds_self_cal_start/finish |
+| system.self_calibrate_status | withheld | :SYSTem:SELFCal? was NEVER sent (the guide blurs the command and query forms; the same header may start a second calibration): refused by every tool and raw path |
 | display.clear_sweeps | unverified | :DISPlay:CLEar and :ACQuire:CSWeep |
 | counter.config | unverified | :COUNter extras: totalizer, statistics, level |
 | dvm.config | unverified | :DVM extras: hold, alarm, autorange |

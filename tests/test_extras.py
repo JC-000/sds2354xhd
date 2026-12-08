@@ -183,13 +183,15 @@ def test_set_clock_writes_host_time_and_reports_before_after():
     assert ":SYST:DATE 20300506" in fake.commands() and ":SYST:TIME 070809" in fake.commands()
 
 
-def test_self_calibration_is_withheld_whatever_the_flags_and_sends_nothing():
+def test_the_self_calibration_status_query_is_withheld_whatever_the_flags_and_sends_nothing():
     fake, s = mk(allow=True)  # even in live-test mode
-    for confirm in (False, True):
-        with pytest.raises(NotAllowed, match="withheld"):
-            s.self_calibrate(confirm=confirm)
+    with pytest.raises(NotAllowed, match="withheld"):
+        s._require_verified("system.self_calibrate_status")
+    for line in (":SYSTem:SELFCal?", ":SYST:SELFC?", ":SYSTem:SELFCal", "*CAL?"):
+        with pytest.raises(NotAllowed):
+            s.raw_query(line) if line.endswith("?") else s.raw_write(line)
     assert fake.writes() == [] and not fake.selfcal_started
-    assert not any("SELFC" in c.upper() for c in fake.commands())  # not even the status query
+    assert not any("SELFC" in c.upper() for c in fake.commands())
 
 
 def test_value_queries_are_refused_as_unverified_with_nothing_sent():

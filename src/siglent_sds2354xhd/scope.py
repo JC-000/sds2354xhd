@@ -41,6 +41,7 @@ from .scpi import (MEASURE_ITEMS, ScpiError, canon_reply, choose, fmt_num, onoff
                    parse_float, parse_float_or_none, parse_int, quote, unquote)
 
 from .extras import ExtrasMixin
+from .selfcal import SelfCalMixin, record as _selfcal_record, refusal as _selfcal_refusal
 from .state import PROCESS as _PROCESS_STATE, RECOVERY, SharedState
 from .transport import Transport, open_transport
 from .wavedesc import decode_preamble
@@ -213,7 +214,7 @@ class TriggerState:
 
 
 @dataclass
-class Scope(ExtrasMixin):
+class Scope(SelfCalMixin, ExtrasMixin):
     """One scope behind one transport. Not thread-safe: one command in flight."""
 
     transport: Transport
@@ -1581,19 +1582,38 @@ class Scope(ExtrasMixin):
                 "sync": {**self.sync_info, "method": self.sync_method}}
 
 
+def _selfcal_gate(wallclock: Callable[[], float] = time.time) -> None:
+    """Refuse (no USB traffic, nothing opened) while a self-calibration is recorded in the shared state: the scope ignores SCPI
+    meanwhile, and anything sent could hang it. Only `sds_self_cal_finish` / `self_cal_finish` get past this."""
+    status, data = SharedState().read()
+    if status == "ok":
+        rec = _selfcal_record(data)
+        if rec is not None:
+            raise ScopeError(_selfcal_refusal(rec, wallclock()))
+
+
 @contextmanager
 def connect(serial: str | None = None, lock_timeout: float = 10.0,
-            timeout: float = DEFAULT_TIMEOUT_S) -> Iterator[Scope]:
+            timeout: float = DEFAULT_TIMEOUT_S, selfcal: str = "refuse") -> Iterator[Scope]:
     """Open the scope (USB), check it is a Siglent in native SCPI mode, and
-    close it again, releasing the cross-process lock."""
+    close it again, releasing the cross-process lock.
+
+    While a self-calibration is recorded in the shared state every session is refused, before the USB interface is opened and again
+    once the lock is held. `selfcal="finish"` is the one exception (used to close the calibration out): it skips the session sync and
+    the identity check, because those send commands and the scope may still be busy; the finishing step sends the one `*IDN?`."""
+    if selfcal == "refuse":
+        _selfcal_gate()
     transport = open_transport(serial, lock_timeout=lock_timeout, timeout=timeout)
     try:
+        if selfcal == "refuse":
+            _selfcal_gate()  # again, now that the lock is held (another process may have started one meanwhile)
         scope = Scope(transport, timeout=timeout)
-        try:
-            scope.sync()
-            scope.verify_identity()
-        except WriteTimeout as e:
-            raise WriteTimeout(f"the scope is not accepting commands: {e}. {hang_guidance()}") from None
+        if selfcal != "finish":
+            try:
+                scope.sync()
+                scope.verify_identity()
+            except WriteTimeout as e:
+                raise WriteTimeout(f"the scope is not accepting commands: {e}. {hang_guidance()}") from None
         yield scope
     finally:
         transport.close()

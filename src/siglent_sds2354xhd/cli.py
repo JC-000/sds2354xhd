@@ -38,6 +38,13 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--points", type=int)
     p.add_argument("--stop", action="store_true", help="stop the acquisition first (left stopped)")
     p.add_argument("--overwrite", action="store_true")
+    p = sub.add_parser("self-cal", help="self-calibration in ONE process: start, no traffic for the quiet period, then `*IDN?` and the error "
+                                        "queue (blocks 15+ minutes; every input must be disconnected)")
+    p.add_argument("--confirm", action="store_true", help="you understand the scope is unreachable for minutes")
+    p.add_argument("--inputs-disconnected", action="store_true", help="every input and the probe compensation output are disconnected")
+    p.add_argument("--quiet-s", type=float, default=900.0, help="seconds without any USB traffic (default 900, minimum 300)")
+    p = sub.add_parser("self-cal-finish", help="close a recorded self-calibration out (after a killed `self-cal`); --clear only removes the record")
+    p.add_argument("--clear", action="store_true", help="remove the record without any USB traffic (after checking the screen)")
     p = sub.add_parser("raw", help="send one SCPI line (the deny-list applies); prints the reply to a query")
     p.add_argument("line")
     return ap
@@ -60,6 +67,11 @@ def _run(args, scope: Scope) -> int:
         meta = wf.metadata()
         _print({"source": wf.source, "points": wf.count, "sample_rate_hz": wf.sample_rate,
                 "stats_volts": meta["stats"], "files": files, "warnings": wf.warnings})
+    elif args.cmd == "self-cal":
+        _print(scope.self_calibrate(confirm=args.confirm, inputs_disconnected=args.inputs_disconnected, quiet_s=args.quiet_s,
+                                    deadline_s=max(1800.0, args.quiet_s + 900.0)))
+    elif args.cmd == "self-cal-finish":
+        _print(scope.self_cal_finish(clear=args.clear))
     elif args.cmd == "raw":
         _, is_query, _ = check_raw(args.line)
         if is_query:
@@ -78,7 +90,8 @@ def main(argv: list[str] | None = None) -> int:
             for d in list_usb():
                 print(f"serial={d.serial or '?'} bus={d.bus} address={d.address} product={d.product}")
             return 0
-        with connect(serial=args.serial, timeout=args.timeout) as scope:
+        with connect(serial=args.serial, timeout=args.timeout,
+                     selfcal="finish" if args.cmd == "self-cal-finish" else "refuse") as scope:
             return _run(args, scope)
     except (SdsError, ValueError) as e:
         print(f"error: {e}", file=sys.stderr)

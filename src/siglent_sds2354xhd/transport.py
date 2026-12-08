@@ -21,6 +21,7 @@ import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Callable
 
 from .blocks import parse_block
 from .errors import WriteTimeout, NoReply, TransportError
@@ -158,6 +159,12 @@ class Transport(ABC):
     @abstractmethod
     def close(self) -> None:
         """Release the instrument and the lock."""
+
+    def read_patient(self, timeout: float, clock: Callable[[], float] = time.monotonic) -> bytes | None:
+        """Wait up to `timeout` seconds in TOTAL for one reply from a scope that may be busy (self-calibration). Silence returns None
+        and sends NOTHING else: no abort, no clear-halt, no device clear. The time left is recomputed before every USB call, so the
+        deadline cannot overshoot. A USB write timeout or a stalled transfer still raises. Transports that cannot do this raise."""
+        raise TransportError(f"{self.name}: a patient read is not supported")
 
     def query_bytes(self, command: str, timeout: float | None = None) -> bytes:
         self.write(command, timeout)
@@ -313,6 +320,55 @@ class UsbtmcTransport(Transport):
                 return bytes(out)
             if len(out) > self.max_message:
                 raise TransportError(f"reply larger than {self.max_message} bytes")
+
+    def read_patient(self, timeout: float, clock: Callable[[], float] = time.monotonic) -> bytes | None:
+        """See `Transport.read_patient`. ONE request, then wait; `_read_transfer` passes one timeout to every packet, so `_bulk` is
+        wrapped for the duration to hand it the time that is really left. Deliberately never calls `_recover()`: aborting a pending
+        request on a busy scope is the recovery ladder this path exists to avoid."""
+        deadline = clock() + timeout
+        usb = self._usbcore
+        orig = self._bulk
+
+        def left_ms() -> int:
+            ms = int((deadline - clock()) * 1000)
+            if ms < 1:
+                raise usb.USBTimeoutError("deadline reached")
+            return ms
+
+        self._bulk = lambda n, t: orig(n, left_ms())
+        out = bytearray()
+        try:
+            while True:
+                if deadline - clock() <= 0:
+                    return None
+                tag = self._next_tag()
+                req = struct.pack("<BBBxIBBxx", _REQUEST_DEV_DEP_MSG_IN, tag, 0xFF ^ tag, self.max_transfer, 0, 0)
+                self._last_in_tag = tag
+                try:
+                    self._dev.write(self._ep_out, req, timeout=left_ms())
+                except usb.USBTimeoutError as e:
+                    if deadline - clock() <= 0:
+                        return None
+                    raise WriteTimeout(f"USB write timed out: {e}") from e
+                except usb.USBError as e:
+                    raise TransportError(f"USB write failed: {e}") from e
+                try:
+                    body, eom = self._read_transfer(tag, left_ms())
+                except usb.USBTimeoutError:
+                    if out:
+                        raise TransportError("the reply stopped half way") from None
+                    return None  # silent: nothing aborted, nothing cleared
+                except _Stalled as e:
+                    raise TransportError(f"USB transfer stalled mid-reply: {e}") from e
+                except usb.USBError as e:
+                    raise TransportError(f"USB read failed: {e}") from e
+                out += body
+                if eom:
+                    return bytes(out)
+                if len(out) > self.max_message:
+                    raise TransportError(f"reply larger than {self.max_message} bytes")
+        finally:
+            self.__dict__.pop("_bulk", None)
 
     def _bulk(self, n: int, t: int) -> bytes:
         return bytes(self._dev.read(self._ep_in, n, timeout=t))

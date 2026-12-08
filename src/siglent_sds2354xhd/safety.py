@@ -46,7 +46,8 @@ DENY_RULES: tuple[tuple[str, str, str], ...] = (
     ("CHANnel<n>:IMPedance", "set", "input impedance goes through set_channel (50 ohm needs confirmation)"),
     ("SYSTem:REBoot", "any", "reboots the scope"),
     ("SYSTem:SHUTdown", "any", "powers the scope off"),
-    ("SYSTem:SELFCal", "any", "self-calibration needs a warm scope with every input disconnected"),
+    ("SYSTem:SELFCal", "any", "self-calibration goes through sds_self_cal_start / sds_self_cal_finish (every input disconnected, "
+     "the scope is unreachable meanwhile); its status query was never sent and may start a second calibration"),
     ("SYSTem:PON", "any", "changes the power-on behaviour"),
     ("SYSTem:COMMunicate", "set", "network or interface reconfiguration can lock this link out"),
     ("SYSTem:NSTorage", "any", "network-storage configuration"),

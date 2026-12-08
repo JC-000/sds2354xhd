@@ -55,7 +55,7 @@ EXPECTED = {
     "sds_measure_advanced": "safe", "sds_measure_advanced_values": "action", "sds_cursors": "safe", "sds_cursor_values": "action",
     "sds_reference": "safe", "sds_mask_counts": "action", "sds_mask_create": "safe", "sds_search_results": "action",
     "sds_history_frames": "action", "sds_save_setup": "destructive", "sds_recall_setup": "destructive",
-    "sds_save_waveform": "destructive", "sds_clock": "ro", "sds_set_clock": "safe", "sds_self_cal": "destructive",
+    "sds_save_waveform": "destructive", "sds_clock": "ro", "sds_set_clock": "safe", "sds_self_cal_start": "destructive", "sds_self_cal_finish": "action",
     "sds_clear_sweeps": "action", "sds_wavegen": "destructive",
 }
 

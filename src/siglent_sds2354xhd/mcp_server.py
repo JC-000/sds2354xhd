@@ -82,7 +82,7 @@ TRANSPORT_FAILURES_TO_LATCH = 2
 
 
 @contextmanager
-def session(wait_s: float = 20, allow_latched: bool = False):
+def session(wait_s: float = 20, allow_latched: bool = False, selfcal: str = "refuse"):
     """Open the scope for one tool call. Every error the driver raises on
     purpose becomes a ToolError, the only exception whose message the SDK
     passes to the client. A scope found unresponsive, or USB transfers that keep
@@ -96,7 +96,7 @@ def session(wait_s: float = 20, allow_latched: bool = False):
                             "again and sds_health_check passes)")
         opened = None
         try:
-            with connect(lock_timeout=max(10.0, wait_s)) as scope:
+            with connect(lock_timeout=max(10.0, wait_s), selfcal=selfcal) as scope:
                 opened = scope
                 yield scope
             _transport_failures = 0
@@ -615,12 +615,40 @@ async def sds_set_clock() -> dict[str, Any]:
 
 
 @mcp.tool(annotations=DESTRUCTIVE)
-async def sds_self_cal(confirm: bool = False) -> dict[str, Any]:
-    """Self-calibration: WITHHELD. This tool always refuses and sends nothing (not even a status query, which may
-    itself start a calibration) until self-calibration has been approved for a function check. Preconditions when
-    it is: warm-up of at least 30 minutes, EVERY input disconnected and nothing on the probe compensation output,
-    several minutes during which the instrument ignores its inputs."""
-    return await _run(lambda s: s.self_calibrate(confirm=confirm))
+async def sds_self_cal_start(confirm: bool = False, inputs_disconnected: bool = False, quiet_s: float = 900.0) -> dict[str, Any]:
+    """START self-calibration and return at once. The scope then ignores SCPI for minutes, so EVERY other tool refuses (nothing
+    is sent) until sds_self_cal_finish has closed the calibration out; the refusal is recorded in a shared state file, so it also
+    holds across MCP servers and CLI runs.
+
+    Needs `confirm=true` AND `inputs_disconnected=true`, which you may only pass after the owner has confirmed that every input
+    and the probe compensation output are disconnected and the scope has been warm for at least 30 minutes. Refused unless every
+    channel reads 1 MOhm, the error queue is empty, no calibration is recorded and the record can be written.
+
+    Observed on this unit (once, inputs open): the command was accepted with no reply and the scope answered again before 900 s
+    (the exact duration is unknown). `quiet_s` (default 900, minimum 300) is how long to leave the scope completely alone before
+    calling sds_self_cal_finish. The status query `:SYSTem:SELFCal?` is never sent, by any tool or raw path: it may start a second
+    calibration."""
+    return await _run(lambda s: s.self_cal_start(confirm=confirm, inputs_disconnected=inputs_disconnected, quiet_s=quiet_s,
+                                                 deadline_s=max(1800.0, quiet_s + 900.0)))
+
+
+@mcp.tool(annotations=ACTION)
+async def sds_self_cal_finish(clear: bool = False) -> dict[str, Any]:
+    """Close a self-calibration out. Call it after the quiet period given by sds_self_cal_start (before that it refuses and sends
+    nothing). It writes ONE `*IDN?` and waits for the answer (normally at once; if the scope is still busy it blocks until at
+    most 1800 s after the start, with nothing aborted or retried), then reads the error queue and removes the record so the
+    other tools work again.
+
+    Completion is INFERRED from `*IDN?` answering and an empty error queue; the scope is never asked for its calibration status.
+    The scope shows a 'Self Cal finished' dialog that needs a touch or key at the front panel; it answers SCPI while that
+    dialog is up. If the scope does not answer by the deadline this raises, every tool keeps refusing, and the owner must look
+    at the screen (a USB cable replug or power-cycle may be needed). `clear=true` only removes the record without any USB
+    traffic: use it after the owner has checked the screen."""
+    def _finish():
+        with session(selfcal="finish") as scope:
+            return scope.self_cal_finish(clear=clear)
+
+    return await anyio.to_thread.run_sync(_finish)
 
 
 @mcp.tool(annotations=ACTION)

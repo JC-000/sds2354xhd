@@ -249,6 +249,15 @@ class FakeScope(Transport):
         self.stored: list[str] = []  # SAVE/RECall commands received
         self.cleared = 0
         self.selfcal_started = False
+        # Self-calibration model (measured: the command is accepted with no reply, the unit is then silent for minutes, answers again
+        # while its "Self Cal finished" dialog is still up, with the error queue empty and no setting changed). `selfcal_s`: how long
+        # it is busy (inf: never comes back). `selfcal_mode`: "silent" (bulk-OUT accepted and queued, nothing answered) or "nak"
+        # (bulk-OUT writes block until it is over, or time out).
+        self.selfcal_s = 300.0
+        self.selfcal_mode = "silent"
+        self.selfcal_until: float | None = None
+        self.selfcal_queue: list[str] = []
+        self.selfcal_log: list[tuple[float, str, float | None]] = []  # (virtual time, command, timeout) of every write after the start
         self.wave = {"WVTP": "SINE", "FRQ": "1000", "AMP": "3", "OFST": "0"}
         self.wave_output = False
         self.generic: dict[tuple, str] = {}  # values written to queries that only the defaults fixture knows
@@ -293,16 +302,56 @@ class FakeScope(Transport):
         self._dead = bool(value)
 
     # ---- Transport
+    def _selfcal_flush(self) -> None:
+        if self.selfcal_until is not None and self._vt >= self.selfcal_until:
+            self.selfcal_until = None
+            queued, self.selfcal_queue = self.selfcal_queue, []
+            for c in queued:
+                reply = self.respond(c)
+                if reply is not None:
+                    self.replies.append(reply)
+
     def write(self, command, timeout=None):
         if self._write_dead:
             raise WriteTimeout("USB write timed out: [Errno 60] Operation timed out")  # measured after the list setter
         text = command.decode("ascii") if isinstance(command, bytes) else command
+        self._selfcal_flush()
+        if self.selfcal_until is not None:
+            self.selfcal_log.append((self._vt, text.strip(), timeout))
+            if self.selfcal_mode == "nak":
+                wait = self.selfcal_until - self._vt
+                if timeout is None or timeout < wait:
+                    self._vt += 5.0 if timeout is None else timeout  # the transfer is cancelled at its timeout
+                    raise WriteTimeout("USB write timed out: [Errno 60] Operation timed out")
+                self._vt = self.selfcal_until  # blocked until the unit is back, then accepted
+                self._selfcal_flush()
+            else:
+                self.selfcal_queue.append(text.strip())  # accepted by the USB layer, processed when the unit is back
+                return
         self.log.append((text.strip(), timeout))
         reply = self.respond(text.strip())
         if reply is not None:
             self.replies.append(reply)
 
+    def read_patient(self, timeout, clock=None):
+        """One patient wait: the reply if the unit answers within `timeout`, else None (virtual time moves on); no recovery."""
+        self._selfcal_flush()
+        if self.selfcal_until is not None:
+            if self._vt + timeout < self.selfcal_until:
+                self._vt += timeout
+                return None
+            self._vt = self.selfcal_until
+            self._selfcal_flush()
+        if self.replies:
+            return self.replies.pop(0)
+        self._vt += timeout
+        return None
+
     def read_message(self, timeout=None):
+        self._selfcal_flush()
+        if self.selfcal_until is not None:
+            self._vt += timeout if timeout is not None else 5.0
+            raise NoReply("no reply from the scope (timed out)")
         if self.busy_reads > 0:
             self.busy_reads -= 1  # busy: this read times out and the reply it was waiting for is lost
             self.replies.clear()
@@ -557,6 +606,7 @@ class FakeScope(Transport):
             return None
         if not is_query and len(n) == 2 and n[0].startswith("SYST") and n[1].startswith("SELFC"):
             self.selfcal_started = True
+            self.selfcal_until = self._vt + self.selfcal_s
             return None
         if is_query and len(n) == 2 and n[0].startswith("SYST") and n[1].startswith("SELFC"):
             return b"DONE\n"

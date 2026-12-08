@@ -128,9 +128,9 @@ read-only).
 ## Things never to send without the user
 
 Firmware update, storage format or delete, network reconfiguration, reboot,
-shutdown, self-calibration (needs a 30 minute warm-up and every input
-disconnected), `*RST` and the factory default. Self-calibration and
-`*TST?`/`*CAL?` were deliberately not exercised on this unit.
+shutdown, `*RST` and the factory default. Self-calibration (needs a 30 minute warm-up and every input
+disconnected) only through `sds_self_cal_start` / `sds_self_cal_finish` with the owner's confirmation; `*TST?`/`*CAL?` and the
+self-calibration status query `:SYSTem:SELFCal?` were never exercised on this unit and are refused everywhere.
 
 ## Server behaviour
 
@@ -173,8 +173,30 @@ disconnected), `*RST` and the factory default. Self-calibration and
 - **USB write timeouts are a hang.** A bulk-OUT write timeout (the second hang class) latches the driver at once and the
   server after two in a row, including failures inside the session sync; the message says to check whether the display
   is frozen and to power-cycle. Cleared by `sds_health_check` once the scope answers.
-- **Self-calibration is withheld:** `sds_self_cal` always refuses and sends nothing (no `:SYSTem:SELFCal`, no status
-  query, which may itself start a calibration), even in live-test mode.
+- **Self-calibration is the one operation that makes the scope unreachable for minutes**, so it has its own shape:
+  - `sds_self_cal_start` needs `confirm=true` AND `inputs_disconnected=true` (pass the latter only after the owner has confirmed
+    that every input and the probe compensation output are disconnected and the scope has been warm for 30 minutes). It is refused
+    unless every channel reads 1 MOhm, the error queue is empty, no calibration is already recorded and the shared state can
+    record this one. It records "calibration in progress" in the shared state BEFORE it sends `:SYSTem:SELFCal` (once, no reply
+    expected, no error-queue check) and returns at once.
+  - While a calibration is recorded EVERY other tool and every CLI run refuses, before the USB interface is opened, so no command
+    can reach the busy scope (hang class 1 froze the whole instrument). The record lives in the shared state file, so it holds
+    across MCP servers and CLI runs.
+  - `sds_self_cal_finish` is refused until the quiet period (default 900 s, minimum 300 s: the only figure proven on this unit)
+    is over, then writes ONE `*IDN?` with a timeout equal to the time left to the deadline (1800 s after the start; a busy
+    scope may NAK bulk-OUT) and does ONE patient read: no re-send, no abort, no clear-halt, no device clear, no latch for
+    silence before the deadline. Then the error queue; then the record is removed. A USB write timeout there is the
+    hang-class-2 signature and latches as usual. Silence until the deadline raises, never retries, and every tool keeps
+    refusing until the owner has looked at the screen and `sds_self_cal_finish(clear=true)` (no USB traffic) is called.
+    Ctrl-C cannot interrupt the long USB read: stopping means killing the process, and after any stop nothing is sent until
+    the owner has confirmed the screen.
+  - The result says plainly that completion is inferred from `*IDN?` answering and an empty error queue, that the scope shows a
+    "Self Cal finished" dialog that needs a touch or key at the panel (it answers SCPI while that dialog is up), and that the
+    status query was not used.
+  - **The status query `:SYSTem:SELFCal?` is never sent by any tool or raw path**, even in live-test mode (status `withheld`): the
+    guide's example blurs the command and query forms and the same header might start a second calibration.
+  - The CLI form `self-cal` does both halves in one process (holds the lock for 15+ minutes, sleeping without traffic);
+    `self-cal-finish [--clear]` recovers after a killed run.
 - **The generator is read-only:** every `sds_wavegen` set command, output OFF included, is refused until the generator
   has been verified; the amplitude cap is 5 Vpp (2.5 Vpp with a 50 ohm load setting).
 - Every header the tools can emit is checked against the matrix in `tests/test_headers.py`.

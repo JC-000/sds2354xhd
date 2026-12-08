@@ -45,8 +45,8 @@ KNOWN_HANG: dict[tuple[str, str], str] = {
         "writes; it is never sent"),
 }
 
-# One-off (non-group) commands. id -> (status, note). `withheld`: sendable only with the caller's explicit
-# confirm=True, deliberately never exercised on this unit (self-calibration). Ids not listed are unverified.
+# One-off (non-group) commands. id -> (status, note). `withheld`: never sendable, by any tool, raw path or live-test switch
+# (the self-calibration status query). Ids not listed are unverified.
 CMDS: dict[str, tuple[str, str]] = {
     "trigger.type": ("verified", "all 22 types accepted and read back"),
     "decode.enable": ("verified", ":DECode ON|OFF and :DECode:BUS1 ON|OFF (BUS 1 ONLY): accepted, read back; NOTE it rewrote the decode thresholds (see decode.uart)"),
@@ -70,7 +70,8 @@ CMDS: dict[str, tuple[str, str]] = {
     "storage.recall_setup": ("unverified", ":RECall:SETup INTernal,<n>"),
     "storage.save_waveform": ("unverified", ":SAVE:BINary/CSV/REFerence to the internal local path"),
     "system.set_clock": ("verified", ":SYSTem:DATE <YYYYMMDD> then :SYSTem:TIME <HHMMSS>: accepted, read back, health ok"),
-    "system.self_calibrate": ("withheld", ":SYSTem:SELFCal: refused by every tool until approved; never run, never queried"),
+    "system.self_calibrate": ("verified", ":SYSTem:SELFCal (no argument, a set with no reply), once, every input open: accepted; the scope answered `*IDN?` again before 900 s (exact duration unknown), error queue empty, no setting changed. Only through sds_self_cal_start/finish"),
+    "system.self_calibrate_status": ("withheld", ":SYSTem:SELFCal? was NEVER sent (the guide blurs the command and query forms; the same header may start a second calibration): refused by every tool and raw path"),
     "display.clear_sweeps": ("unverified", ":DISPlay:CLEar and :ACQuire:CSWeep"),
     "counter.config": ("unverified", ":COUNter extras: totalizer, statistics, level"),
     "dvm.config": ("unverified", ":DVM extras: hold, alarm, autorange"),
@@ -161,8 +162,8 @@ def cmd_refusal(cid: str) -> str | None:
     if st == "verified":
         return None
     if st == "withheld":
-        return (f"{cid}: withheld: this operation is not callable through the tools until it has been approved for a "
-                "function check of the instrument (self-calibration was deliberately never run on this unit)")
+        return (f"{cid}: withheld: never sent to this unit and not callable through any tool or raw path (the self-calibration status "
+                "query shares its header with the start command and might start a second calibration)")
     return (f"{cid}: unverified on this firmware (implemented from the programming guide, never sent to the "
             "instrument): refused until it has been verified live")
 

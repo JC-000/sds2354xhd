@@ -436,14 +436,6 @@ class ExtrasMixin(AreasMixin):
             out["note"] = "the clock read-back is not in YYYYMMDD / HHMMSS form"
         return out
 
-    def self_calibrate(self, confirm: bool = False) -> dict:
-        """Self-calibration is WITHHELD: this method never sends anything (neither `:SYSTem:SELFCal` nor its status
-        query, which may itself start a calibration) until it has been approved for a function check. The
-        preconditions are stated so the refusal is explicit: at least 30 minutes of warm-up, every input and the
-        probe compensation output disconnected, several minutes of exclusive use."""
-        self._require_verified("system.self_calibrate")  # withheld: always refuses, even in live-test mode
-        raise NotAllowed("self-calibration is withheld")  # unreachable unless the status table is changed
-
     def clear_sweeps(self) -> dict:
         self._require_verified("display.clear_sweeps")
         self.write(":ACQ:CSW")

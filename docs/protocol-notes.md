@@ -276,7 +276,9 @@ on C1. Every setter was read back and restored; the final state matched the foun
 
 ## Not yet verified on hardware
 
-- `*TST?`, `*CAL?` and self-calibration (never sent, by decision).
+- `*TST?`, `*CAL?` and the self-calibration STATUS query `:SYSTem:SELFCal?` (never sent, by decision; the guide's example text
+  blurs the command and the query form, and the same header might start a second calibration). The duration of a calibration is
+  unknown (only: less than 900 s).
 - The sign of the trigger delay in the waveform time axis (needs a signal).
 - WAVEDESC offsets that read 0 on the open input (vertical and horizontal offset) and the
   sequence-mode fields; sequence-mode frames; `:WAV:BYT MSB`; `:WAV:INT` other than 1.
@@ -353,7 +355,7 @@ the guide's text for TIME says 8 digits); the generator (`C1:BSWV`, `C1:OUTP`). 
 gated and were not sent at all: advanced measurement values and statistics, mask counts, search count and event,
 history frame and time, decode results, cursor values (`IXDelta?` and `MITem?` are never sent by any tool). The
 reply shapes of those queries are unknown; the fake invents plausible ones (marked assumed in tests/fake_scope.py).
-Self-calibration is implemented behind `confirm=true` and has never been run.
+Self-calibration: see "Self-calibration (observed)" below.
 
 ### Outcome of the second event (observed)
 
@@ -522,3 +524,22 @@ hard-linked, corrupt, NaN, dated more than 5 s ahead of the clock or oversized c
 exceptions are `*CLS`, the `:WAV:` readout pointers and the driver's own measurement plumbing). Front-panel changes are invisible to the driver. A measurement is `settled` when the
 values changed between two reads and at least 1.5 s have passed since the last known change, or at least 10 s have passed (or nothing is on record), and voltage-type values fit the
 current screen range (a stale 17 mV reading at 2 mV/div does not and is listed under `implausible`).
+
+## Self-calibration (observed)
+
+One run, warm unit, factory defaults, every input and the generator output open, the owner at the unit:
+
+- `:SYSTem:SELFCal` (no argument) was accepted: a set with no reply. Nothing at all was sent during the quiet period (the unit may
+  ignore or hang on anything sent while busy; see the first hang class).
+- `*IDN?` written 900 s after the start was answered at once, so the calibration took less than 900 s. The real duration is NOT
+  known (nothing was sent earlier).
+- The error queue was empty afterwards and no setting changed (a state snapshot before and after was identical, volatile fields
+  aside).
+- The screen showed a "Self Cal finished" dialog that asks for a touch or a key press; the front panel showed "Remote" in red. The
+  unit answered SCPI while that dialog was still up, so an answer to `*IDN?` does not mean the dialog was dismissed.
+- Not verified: the status query `:SYSTem:SELFCal?` (never sent), whether the calibration changes anything with a signal connected,
+  the duration, what a USB write during the calibration does (the driver never sends one before the quiet period is over).
+
+Driver behaviour: `docs/safety.md` ("Self-calibration is the one operation..."). A bulk-OUT write to a busy unit may be NAKed, so the
+`*IDN?` that closes the calibration out is written with a timeout equal to the time left to the deadline; the read that follows is a
+single request that is never aborted before the deadline (`Transport.read_patient`).
