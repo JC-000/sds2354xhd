@@ -729,7 +729,7 @@ class Scope(ExtrasMixin):
     # ------------------------------------------------ settling of readings after a change
     def _state(self) -> SharedState:
         if self._shared is None:
-            self._shared = SharedState()
+            self._shared = SharedState(clock=self.wallclock)
         return self._shared
 
     def _mark_changed(self) -> None:

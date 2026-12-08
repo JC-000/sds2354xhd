@@ -5,7 +5,8 @@ object. It is kept in a small JSON file next to the cross-process lock (`<lock p
 session holds that lock (a session is open for the whole of a tool call).
 
 The file is advisory and FAIL-SAFE: a missing file means "no known change"; anything else that is not a clean, owned, regular,
-small, well-formed file (unreadable, a FIFO or symlink, another user's, oversized, corrupt, NaN, future-dated) is reported as
+small, well-formed file (unreadable, a FIFO or symlink, a hard-linked file, another user's, oversized, corrupt, NaN, dated more than a few
+seconds in the future) is reported as
 "bad", which callers treat as "a change may have just happened". It is never trusted to say that nothing changed.
 
 Reads never block (`O_NONBLOCK`, `O_NOFOLLOW`, regular files only); writes go to an unpredictable temporary name made by
@@ -13,7 +14,7 @@ Reads never block (`O_NONBLOCK`, `O_NOFOLLOW`, regular files only); writes go to
 
 The lock path is normalised in ONE place (`lock_path()`, used by the lock itself and by this module), so the state file always sits
 next to the lock that guards it; a relative `SDS2354XHD_LOCK` becomes an absolute path (relative to the current directory when it
-is read).
+is first used by the process: later `chdir()`s do not move it; `~` is expanded).
 """
 
 from __future__ import annotations
@@ -24,7 +25,7 @@ import os
 import stat
 import tempfile
 import time
-from typing import Any
+from typing import Any, Callable
 
 DEFAULT_LOCK = "/tmp/sds2354xhd.lock"
 # Process-wide memory, shared by every Scope in this process (a tool call or CLI run makes a new Scope each time): the last
@@ -37,12 +38,17 @@ RECOVERY = ("to recover, remove the state file (see the path above) if you own t
             "file in a directory you own (the state file lives next to it), then restart the MCP server (a running process cannot "
             "have its environment changed; a transient failure also clears itself after the next successful write)")
 MAX_BYTES = 4096
+FUTURE_S = 5.0  # a timestamp further ahead of the clock than this is not believed
+_RESOLVED: dict[str, str] = {}  # raw SDS2354XHD_LOCK value -> absolute path, fixed on first use in this process
 ABSENT, OK, BAD = "absent", "ok", "bad"
 
 
 def lock_path() -> str:
     """The scope lock path: `$SDS2354XHD_LOCK` (or the default), made absolute. The only place this is decided."""
-    return os.path.abspath(os.environ.get("SDS2354XHD_LOCK") or DEFAULT_LOCK)
+    raw = os.environ.get("SDS2354XHD_LOCK") or DEFAULT_LOCK
+    if raw not in _RESOLVED:
+        _RESOLVED[raw] = os.path.abspath(os.path.expanduser(raw))
+    return _RESOLVED[raw]
 
 
 def default_path() -> str:
@@ -51,8 +57,9 @@ def default_path() -> str:
 
 
 class SharedState:
-    def __init__(self, path: str | None = None):
+    def __init__(self, path: str | None = None, clock: Callable[[], float] = time.time):
         self.path = path or default_path()
+        self.clock = clock  # wall clock used to refuse timestamps from the future
 
     def read(self) -> tuple[str, dict[str, Any]]:
         """("absent", {}) | ("ok", data) | ("bad", {}). Never blocks, never raises."""
@@ -64,7 +71,8 @@ class SharedState:
             return BAD, {}
         try:
             st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_size > MAX_BYTES:
+            if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_size > MAX_BYTES
+                    or st.st_nlink != 1):  # a hard link could be another file we must not treat as ours
                 return BAD, {}
             raw = os.read(fd, MAX_BYTES + 1)
         except OSError:
@@ -84,6 +92,8 @@ class SharedState:
                 v = data[key]
                 if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
                     return BAD, {}
+                if v > self.clock() + FUTURE_S:
+                    return BAD, {}  # a clock stepped back, or a value planted: never trusted, never preserved
         return OK, data
 
     def update(self, **kw: Any) -> bool:
@@ -145,7 +155,8 @@ class SharedState:
             return False
         try:
             st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+            if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_nlink != 1
+                    or st.st_size > MAX_BYTES):  # same checks as read(), on the open fd: never write through a hard link
                 return False
             os.ftruncate(fd, 0)
             os.write(fd, json.dumps({"changed_at": changed_at}).encode())
@@ -182,5 +193,5 @@ class SharedState:
         if not os.access(directory, os.W_OK | os.X_OK):
             return f"the directory of {self.path} is not writable"
         if self.read()[0] == BAD:
-            return f"{self.path} is unusable (not a regular file of yours, corrupt, oversized or future-dated)"
+            return f"{self.path} is unusable (not a regular file of yours, corrupt, oversized, hard-linked or dated in the future by more than 5 s)"
         return None

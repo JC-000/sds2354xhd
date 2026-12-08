@@ -14,6 +14,7 @@ def _isolated_env(monkeypatch, tmp_path):
 
     import siglent_sds2354xhd.state as state_mod
 
+    monkeypatch.setattr(state_mod, "_RESOLVED", {})  # the lock path is resolved once per process: not across tests
     monkeypatch.setitem(state_mod.PROCESS, "changed_at", None)  # the process-wide memory must not leak between tests
     monkeypatch.setitem(state_mod.PROCESS, "write_failed", {})
     monkeypatch.setattr(Scope, "_ese_disabled", None)  # the "ESE does not work here" verdict is per process

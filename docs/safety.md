@@ -201,7 +201,7 @@ inside a session already carries that text.
 
 A measurement made soon after a setting change can return the previous range's values, so the driver records every change it makes in a
 small state file next to the scope lock (`<lock path>.state`) and waits out a settle time. The file is advisory and fail-safe: a missing
-file means no known change; an unusable one (not a regular file of yours, corrupt, oversized, future-dated), an unwritable location or a
+file means no known change; an unusable one (not a regular file of yours, hard-linked, corrupt, oversized, dated more than 5 s ahead), an unwritable location or a
 failed write all count as "a change may have just happened", so no measurement is reported `settled` until it is fixed. The lock path
 is normalised in one place, so a relative `SDS2354XHD_LOCK` pairs the lock with its state file. A failed write is retried, stamped in place
 when the file exists, remembered per state path and cleared by the next successful write; to recover from a permanent problem fix the

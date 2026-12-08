@@ -427,3 +427,77 @@ def test_the_real_transport_lock_is_what_allows_the_state_to_be_written(tmp_path
     assert t.holds_lock is False
     with pytest.raises(ScopeError, match="lock is held"):
         s._mark_changed()  # after close, the guard refuses
+
+
+# ------------------------------------------------------------------------------- round 16b
+def test_a_hard_linked_state_file_is_bad_and_is_never_stamped_through(monkeypatch, tmp_path):
+    other = tmp_path / "other-file"
+    other.write_text("precious " * 1000)  # bigger than MAX_BYTES, owned by us
+    path = tmp_path / "t.state"
+    os.link(other, path)
+    st = SharedState(str(path))
+    assert st.read()[0] == "bad" and "unusable" in st.problem()
+    break_replace(monkeypatch, 99)  # the atomic write fails, as on a full disk: stamping in place is the fallback
+    assert st.update(changed_at=123.0) is False
+    assert other.read_text() == "precious " * 1000  # not truncated, not overwritten
+    small = tmp_path / "small"
+    small.write_text("x")
+    path2 = tmp_path / "t2.state"
+    os.link(small, path2)
+    assert SharedState(str(path2)).read()[0] == "bad"
+    assert SharedState(str(path2))._stamp_in_place(1.0) is False and small.read_text() == "x"  # nlink 2
+    big = tmp_path / "big.state"
+    big.write_text("x" * (state_mod.MAX_BYTES + 1))
+    assert SharedState(str(big))._stamp_in_place(1.0) is False and big.read_text() == "x" * (state_mod.MAX_BYTES + 1)
+
+
+def test_a_normal_single_link_file_is_still_stamped_in_place(monkeypatch, tmp_path):
+    st = SharedState(str(tmp_path / "t.state"))
+    st.update(changed_at=1.0)
+    break_replace(monkeypatch, 99)
+    assert st.update(changed_at=2.0) is True and st.read() == ("ok", {"changed_at": 2.0})
+
+
+@pytest.mark.parametrize("future", [3600.0, 1e9, 1e300])
+def test_a_future_timestamp_is_bad_with_a_recovery_note_and_is_replaced_on_the_next_write(tmp_path, future):
+    clock = lambda: 1000.0
+    path = tmp_path / "t.state"
+    path.write_text(json.dumps({"changed_at": 1000.0 + future}))
+    st = SharedState(str(path), clock=clock)
+    assert st.read()[0] == "bad" and "unusable" in st.problem() and "in the future" in st.problem()
+    assert st.update(changed_at=1001.0) is True  # not preserved
+    assert st.read() == ("ok", {"changed_at": 1001.0}) and st.problem() is None
+
+
+def test_a_timestamp_a_few_seconds_ahead_is_tolerated_and_run_at_is_checked_too(tmp_path):
+    clock = lambda: 1000.0
+    path = tmp_path / "t.state"
+    path.write_text(json.dumps({"changed_at": 1003.0}))
+    assert SharedState(str(path), clock=clock).read()[0] == "ok"
+    path.write_text(json.dumps({"changed_at": 1000.0, "run_at": 5000.0}))
+    assert SharedState(str(path), clock=clock).read()[0] == "bad"
+
+
+def test_a_scope_with_an_injected_clock_judges_future_by_that_clock(tmp_path):
+    fake, s = vmk(state_path=None)
+    s._shared = None
+    path = state_path()
+    pathlib = __import__("pathlib")
+    pathlib.Path(path).write_text(json.dumps({"changed_at": fake.now() + 3600}))
+    assert s._state().read()[0] == "bad"
+    out = s.measure("C1", ["PKPK"], enable=True)
+    assert out["settled"] is False and any("SDS2354XHD_LOCK" in n for n in out["notes"])
+
+
+def test_the_lock_path_is_resolved_once_and_expands_the_home_directory(monkeypatch, tmp_path):
+    first, second = tmp_path / "a", tmp_path / "b"
+    first.mkdir()
+    second.mkdir()
+    monkeypatch.chdir(first)
+    monkeypatch.setenv("SDS2354XHD_LOCK", "rel.lock")
+    p1 = state_mod.lock_path()
+    monkeypatch.chdir(second)  # a later chdir must not move it
+    assert state_mod.lock_path() == p1 == str(first / "rel.lock") and default_path() == p1 + ".state"
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("SDS2354XHD_LOCK", "~/home.lock")
+    assert state_mod.lock_path() == str(tmp_path / "home.lock")

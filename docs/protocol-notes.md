@@ -518,7 +518,7 @@ About 6 400 driver operations, no hang. Facts that changed the driver (details a
 ### Settle state, round 14 (design, not a hardware measurement)
 
 The state that says "a setting was just changed" is fail-safe (docs/mcp-tools.md): only an absent file means no known change; a file that is unreadable, not regular, another user's,
-corrupt, NaN, future-dated or oversized counts as "just changed"; a change that cannot be written is remembered in memory; every driver write marks a change (one choke point, the
+hard-linked, corrupt, NaN, dated more than 5 s ahead of the clock or oversized counts as "just changed"; a change that cannot be written is remembered in memory; every driver write marks a change (one choke point, the
 exceptions are `*CLS`, the `:WAV:` readout pointers and the driver's own measurement plumbing). Front-panel changes are invisible to the driver. A measurement is `settled` when the
 values changed between two reads and at least 1.5 s have passed since the last known change, or at least 10 s have passed (or nothing is on record), and voltage-type values fit the
 current screen range (a stale 17 mV reading at 2 mV/div does not and is listed under `implausible`).
