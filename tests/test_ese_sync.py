@@ -205,18 +205,44 @@ def test_only_total_silence_latches(monkeypatch):
 def test_the_original_is_restored_when_the_exchange_raises(monkeypatch):
     fake = FakeScope(ese=24)
     s = fast(Scope(fake, sleep=lambda x: None))
-    orig = s._wait_for if hasattr(s, "_wait_for") else None  # noqa: F841
     real_query = fake.write
 
     def write(command, timeout=None):
         real_query(command, timeout)
         if command == "*ESE?" and fake.ese not in (24,):
-            raise KeyboardInterrupt  # killed while the token is in the register
+            raise RuntimeError("an ordinary failure while the token is in the register")
+
+    fake.write = write
+    with pytest.raises(RuntimeError):
+        s.sync()
+    assert fake.ese == 24  # put back by the finally path
+
+
+def test_after_an_interrupt_in_the_exchange_nothing_is_written_and_the_next_sync_of_the_object_puts_the_original_back():
+    """Round 19: a Ctrl-C is not an ordinary failure. A command is in flight, so not even `*ESE <original>` is written; the token stays
+    in the register until this object syncs again (a NEW session would read the token as the original: see docs/protocol-notes.md)."""
+    fake = FakeScope(ese=24)
+    s = fast(Scope(fake, sleep=lambda x: None))
+    real = fake.write
+    fired = []
+
+    def write(command, timeout=None):
+        real(command, timeout)
+        if command == "*ESE?" and fake.ese != 24 and not fired:
+            fired.append(len(fake.log))
+            raise KeyboardInterrupt  # the read-back of the token is in flight
 
     fake.write = write
     with pytest.raises(KeyboardInterrupt):
         s.sync()
-    assert fake.ese == 24  # put back by the finally path
+    token = fake.ese
+    assert fake.commands()[fired[0]:] == [] and token != 24 and token in Scope._token_values()
+    with pytest.raises(ScopeError, match="interrupted.*sync\\(\\)"):
+        s.query("*IDN?")  # refused: the object is out of step
+    assert fake.commands()[fired[0]:] == []
+    assert s.sync() == "ese" and fake.ese == 24 and s.sync_info["ese_original"] == 24
+    assert any("interrupted sentinel exchange" in n for n in s.sync_info["notes"])
+    assert s.query("*ESE?") == "24" and s.out_of_step is None
 
 
 def test_a_failed_restore_is_reported_not_raised(monkeypatch):

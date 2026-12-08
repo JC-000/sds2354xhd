@@ -20,7 +20,7 @@ from mcp.server.mcpserver.utilities.types import Image
 from mcp.types import ToolAnnotations
 from pydantic import Field
 
-from .errors import hang_guidance, InstrumentUnresponsive, NoReply, SdsError, TransportError, WriteTimeout
+from .errors import hang_guidance, with_notes, InstrumentUnresponsive, NoReply, SdsError, TransportError, WriteTimeout
 from .files import CSV_MAX_POINTS, resolve_output, save_png, save_waveform
 from .groups import describe
 from . import selfcal as selfcal_mod
@@ -118,9 +118,9 @@ def session(wait_s: float = 20, allow_latched: bool = False, selfcal: str = "ref
                 if _transport_failures >= TRANSPORT_FAILURES_TO_LATCH:
                     _unresponsive = (f"USB transfers to the scope keep failing ({e}); treat it as not "
                                      "answering. " + hang_guidance())
-            raise ToolError(str(e)) from e
+            raise ToolError(with_notes(e)) from e  # the notes say what a failed restore left changed
         except ValueError as e:
-            raise ToolError(str(e)) from e
+            raise ToolError(with_notes(e)) from e
     finally:
         _lock.release()
 
@@ -338,7 +338,9 @@ async def sds_measure(
     query for an off measurement can hang the scope). The items are switched on
     for the reads and off again unless leave_on (items cannot be queried: one the
     user already had on the screen is switched off too); the simple-measurement
-    source is switched to `source` for the reads and put back.
+    source is switched to `source` for the reads and put back. If the call fails,
+    every restore step is still tried and the error text says in brackets what could
+    not be put back (nothing is sent once the scope has stopped answering).
     A value the scope cannot compute is null; `raw` has the scope's text.
     Also returned: `acquiring` (true / false / "unknown", as in sds_status; FALSE means the counter stayed at 0 while running in AUTO, so
     the values are not live: `settled` is then false and a note says why; a flat non-zero counter is only "unknown"),
@@ -588,7 +590,8 @@ async def sds_search_results(include_event: bool = Field(default=False, descript
 @mcp.tool(annotations=ACTION)
 async def sds_history_frames(frame: int | None = Field(default=None, ge=1), timestamp: bool = True) -> dict[str, Any]:
     """Current history frame (optionally select one) and its acquisition timestamp (HH:MM:SS.uuuuuu); refused unless history is on.
-    The queries were verified with the acquisition stopped: a running acquisition is stopped first and set running again."""
+    The queries were verified with the acquisition stopped: a running acquisition is stopped first and set running again
+    (never after a missed reply or a transport error: it is then left stopped and the error is returned)."""
     return await _run(lambda s: s.history_frames(frame, timestamp))
 
 
@@ -756,9 +759,10 @@ async def sds_waveform(
     check_acquisition: bool = Field(default=True, description="Check that the scope is acquiring and say so in the result (acquiring, live_data)"),
 ) -> dict[str, Any]:
     """Read a channel's waveform memory. The result has `acquiring` and `live_data` at the top level (see sds_status; `live_data: false` means the
-    scope was running but not acquiring, so the record may be old). A multi-page read of a RUNNING acquisition stops it for the read and
-    sets it running again (pages of a running acquisition can come from different acquisitions); a single-page read goes ahead with a
-    note. A read of a running acquisition within 5 s of a memory-depth change is refused (a suspect, not a finding: wait or use stop_first). The samples are saved to a file
+    scope was running but not acquiring, so the record may be old). A multi-page read of a RUNNING acquisition in AUTO or NORMal
+    trigger mode stops it for the read and sets it running again (pages of a running acquisition can come from different acquisitions;
+    never after a missed reply or a transport error: it is then left stopped and the error is returned); a single-page read goes ahead
+    with a note. A read of a running acquisition within 5 s of a memory-depth change is refused (a suspect, not a finding: wait or use stop_first). The samples are saved to a file
     (CSV of time and volts, or NPY of raw codes, each with a JSON metadata file)
     and never returned inline: the result has the file paths, sample count and
     rate, time and voltage scaling, min/max/mean/rms/peak-to-peak and an

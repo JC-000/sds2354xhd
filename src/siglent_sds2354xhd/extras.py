@@ -14,7 +14,7 @@ import time
 from datetime import datetime
 from typing import Any
 
-from .errors import InstrumentUnresponsive, NoReply, NotAllowed, NotConfirmed, ScopeError, TransportError, WriteTimeout
+from .errors import NotAllowed, NotConfirmed, ScopeError, SdsError
 from .groups import coerce_bool, source_name
 from .scpi import MEASURE_ITEMS as MEASURE_ITEMS_ADV
 from .scpi import canon_reply, choose, fmt_num, onoff, parse_float_or_none, quote
@@ -341,7 +341,9 @@ class ExtrasMixin(AreasMixin):
     def history_frames(self, frame: int | None = None, timestamp: bool = True) -> dict:
         """Number of the current history frame and its acquisition timestamp; only while history is on, and only with the
         acquisition STOPPED, the state the queries were verified in: if it is running the driver stops it first and puts it
-        running again afterwards (it is left as it was found)."""
+        running again afterwards. Not after silence (a missed reply, a transport error) and not after an interrupt (Ctrl-C): nothing
+        is sent then and the acquisition is left stopped (an interrupt carries a note saying so, and this object then refuses commands
+        until `sync()`)."""
         self._require_verified("query.history_frame")
         if timestamp:
             self._require_verified("query.history_time")
@@ -353,9 +355,15 @@ class ExtrasMixin(AreasMixin):
                 raise ValueError("frame must be a positive integer")
             self._require_verified("history.frame")
         out: dict[str, Any] = {}
-        silent = False
+        stopping = False
+
+        def left_behind() -> list[str]:
+            return ["the acquisition may be left STOPPED (it was running and was stopped for the history read: set it running again "
+                    "with run)"] if stopping else []
+
         try:
             if was_running:
+                stopping = True
                 self.stop()
                 if self.trigger_status().strip().lower() not in ("stop", "fstop"):
                     raise ScopeError("the acquisition did not stop: the history queries were verified only with it stopped")
@@ -368,13 +376,33 @@ class ExtrasMixin(AreasMixin):
                 if not m:
                     raise ScopeError(f"unexpected :HISTory:TIME? reply {raw!r} (expected HH: MM: SS. uuuuuu)")
                 out["time"] = f"{int(m.group(1)):02d}:{m.group(2)}:{m.group(3)}.{m.group(4)}"
-        except (NoReply, WriteTimeout, InstrumentUnresponsive, TransportError):
-            silent = True  # the stop rule: nothing is sent after silence, :TRIG:RUN included
+        # The restart is default-deny (no `finally`): `:TRIG:RUN` is sent only below, once the body has completed, and in the handler of
+        # an Exception that has been classified as not silence. The stop rule: nothing is sent after silence (a missed reply, a transport
+        # error, a ScopeError raised because the error-queue read got no answer) nor after an interrupt (Ctrl-C: a command may be half
+        # in flight), which reaches neither place.
+        except Exception as e:
+            try:
+                if stopping and not self.dead and not self._is_silence(e):
+                    try:
+                        self.run()
+                    except SdsError as e_run:
+                        e.add_note(f"after this error the acquisition could not be set running again ({e_run}): it may be left stopped")
+            except BaseException as e2:
+                if self._is_interrupt(e2):
+                    self._interrupted(e2, "the restart after a history read", left_behind())
+                raise
             raise
-        finally:
-            if was_running and not silent and not self.dead:
+        except BaseException as e:
+            self._interrupted(e, "a history read", left_behind())
+            raise
+        if stopping and not self.dead:
+            try:
                 self.run()
-                out["acquisition"] = "running again (it was running when found)"
+            except BaseException as e:
+                if self._is_interrupt(e):
+                    self._interrupted(e, "the restart after a history read", left_behind())
+                raise
+            out["acquisition"] = "running again (it was running when found)"
         return out
 
     # ------------------------------------------------------------- storage

@@ -25,9 +25,9 @@ recovery (abort, device clear, reopen) reported success and did not help. So:
   thought of is refused.
 - **Busy is not dead.** Slow operations (autoset, reset, recall default,
   memory-depth changes) are waited on with `*OPC?` before the error queue is
-  read, with generous timeouts. After any missed reply the driver sends one
-  `*IDN?` sentinel and waits 2 s and then 20 s for it; only silence for all of
-  that is called a hang. A scope that answers is never latched for being slow.
+  read, with generous timeouts. After any missed reply the driver runs its sentinel
+  check (the `*ESE` token exchange the session synced with, then `*IDN?`) and waits 2 s
+  and then 20 s on `*IDN?`; only silence for all of that is called a hang. A scope that answers is never latched for being slow.
 - **Triggering:** an off channel is refused as the edge trigger source (the scope answers
   `-200`; the driver refuses without sending). Starting an armed acquisition (`single`) on an
   open input leaves it `Ready` forever: force a trigger or run to leave it.
@@ -268,7 +268,40 @@ docs/mcp-tools.md.
 only "flat at 0 through a long wait while running in AUTO at a fast timebase" is called false; a flat non-zero counter, a fall, and every state where a flat
 counter is legitimate are "unknown". `sds_measure` flags its values and `sds_waveform` returns `acquiring` and `live_data` at the top level when it is false;
 neither is refused for it (the memory can still be read). `sds_health_check` does not carry the check. Fetch policy: a multi-page fetch of a running acquisition
-stops it and sets it running again; a fetch of a running acquisition within 5 s of a memory-depth change is refused (a precaution, not a finding).
+in AUTO or NORMal trigger mode stops it and sets it running again (also when the stop itself is reported rejected: it may have taken effect, and a run
+that then fails is added to the error), except after silence (a missed reply, a transport error: no `:TRIG:RUN`) or an interrupt (next section); the
+history read's stop and run follow the same rule, without the trigger-mode condition; a fetch of a running acquisition within 5 s of a memory-depth change is refused (a precaution, not a finding).
+
+## Interrupts (Ctrl-C, `SystemExit`)
+
+An interrupt can land between a USB write and the read of its reply: a command may be half in flight and a reply unread. It is treated like
+silence, more strictly:
+
+- **Nothing is written to the scope after it**, by the waveform fetch, the history read, `measure` and the sync exchanges: no pointer
+  restore, no `:TRIG:RUN`, no measurement restore (items off, source back, measurement off), no error-queue read, no `*ESE` put-back. The
+  restore after a fetch, a history read or a measurement is default-deny: it is sent only once the body has completed or after an ordinary
+  error (for the run: one classified as not silence), so an interrupt that lands anywhere (in the classification or in the restore itself
+  too) sends nothing more. Ordinary errors keep their restore: `measure` still tries every step, for everything it ATTEMPTED to switch (an
+  item or `:MEAS ON` whose write was reported rejected may have taken effect), and also when the failure comes in its setup after `:MEAS ON`
+  went out; what could not be put back is added to the error.
+- **What may be left changed:** the acquisition stopped (if the driver had stopped it), the `:WAV:` readout pointers, after `measure` the
+  items it switched on (they stay on the display), the simple-measurement source and measurement switched on, and `*ESE` at a sync
+  token (a value from 32 to 61) if the interrupt fell inside a sentinel exchange, which includes the patient wait after a missed reply. The
+  interrupt carries a note listing them. A `KeyboardInterrupt` that reaches the top shows it in the traceback; a `SystemExit` or a killed
+  process shows nothing, and nothing durable records it: the next session finds the trigger status `Stop` with no reason given.
+- **The same `Scope` object refuses every further command** (`ScopeError`: "interrupted ... call sync()") until an explicit `sync()` that
+  SUCCEEDS, because the unread reply would answer the next query (wrong values, silently). Every method refuses, `health()` included; nothing
+  syncs implicitly; a `sync()` that fails (a transport error, a failing sentinel with the fallback forbidden, a bad `SDS2354XHD_SYNC`)
+  leaves the object marked. The mark is set by every driver method that calls the transport, the patient read of the self-calibration
+  close-out included (a test checks that no transport call sits outside them).
+- **If the interrupt fell in the check that follows a missed reply** (the scope had not answered a command and the driver was waiting on its
+  sentinel, up to 22 s: the likeliest moment for a Ctrl-C), no hang is latched, because the verdict never came. The note and the refusal then
+  name the unanswered command and say the scope may be hung: look at its screen and front panel first, and if the display is frozen or
+  the panel is dead send nothing, no `sync()` and no new session ("if a scope stops answering, stop"). `sync()` writes to the scope.
+- `sync()` discards the unread reply and, if this object's exchange left a token in `*ESE`, puts
+  the original back. A new session syncs anyway, but it reads a leftover token as the original and keeps it: the original is then lost (it was 0
+  on this unit; `*RST` does not reset `*ESE`).
+- The MCP server runs the driver in a worker thread, where no interrupt is delivered; this is about the CLI and library use.
 
 ## The remote lock (front panel and touch screen)
 

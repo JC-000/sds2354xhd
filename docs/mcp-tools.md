@@ -51,7 +51,7 @@ setup or can do anything.
 | `sds_save_waveform` | destructive | Save a channel to `local/<name>.<bin|csv|ref>` in internal storage only; `confirm=true` |
 | `sds_clock` / `sds_set_clock` | RO / change | Read the scope clock; set it to this computer's local time |
 | `sds_release_panel` | change | If the remote lock reads ON (front panel and touch screen dead, red "Remote" label), send `:SYSTem:REMote OFF`, read it back, report. Never sends REMote ON or a touch setting. `sds_identify` and `sds_status` show the state under `panel` |
-| (all) `acquiring` | - | `sds_status` reports `acquiring: true / false / "unknown"` with a plain note; `sds_measure` flags its values (`settled: false`) and `sds_waveform` returns `acquiring` and `live_data` at the top level. `true` only if the counter rose; `false` only if it stayed at 0 while running in AUTO at a fast timebase; everything else (including a flat non-zero counter, which may be a cap) is "unknown". Cost: a wait of 0.3 to 3 s the first time (cached 15 s); `check_acquisition=false` or `--no-acquisition-check` skips it. `sds_health_check` does not carry it. A multi-page `sds_waveform` of a running acquisition in AUTO or NORMal mode stops it and sets it running again (never after a missed reply); a read within 5 s of a depth or channel-set change made through the driver (typed or raw; not the front panel) is refused; the verdict can be up to 15 s stale |
+| (all) `acquiring` | - | `sds_status` reports `acquiring: true / false / "unknown"` with a plain note; `sds_measure` flags its values (`settled: false`) and `sds_waveform` returns `acquiring` and `live_data` at the top level. `true` only if the counter rose; `false` only if it stayed at 0 while running in AUTO at a fast timebase; everything else (including a flat non-zero counter, which may be a cap) is "unknown". Cost: a wait of 0.3 to 3 s the first time (cached 15 s); `check_acquisition=false` or `--no-acquisition-check` skips it. `sds_health_check` does not carry it. A multi-page `sds_waveform` of a running acquisition in AUTO or NORMal mode stops it and sets it running again (never after a missed reply, a transport error or an interrupt such as Ctrl-C in the CLI: it is then left stopped; a restore step that fails after an error is appended to the error text in brackets); a read within 5 s of a depth or channel-set change made through the driver (typed or raw; not the front panel) is refused; the verdict can be up to 15 s stale |
 | `sds_self_cal_start` | destructive | START self-calibration and return at once; `confirm=true` and `inputs_disconnected=true`; every channel must read 1 MOhm and the error queue be empty; writes the calibration record (its own file next to the lock) first, so every other tool refuses until it is closed out (for processes using the same `SDS2354XHD_LOCK`) |
 | `sds_self_cal_finish` | action | After the quiet period (default 900 s; refused earlier without opening USB): one `*IDN?`, one patient read (the reply must be this unit's identity), the error queue, then removes the record, then reads the remote lock and, if it is ON, sends `:SYSTem:REMote OFF`. Completion is inferred, the status query is never used. `clear=true` with `owner_checked_screen=true` is ONLY for the person at the instrument after looking at the screen: it sends nothing, works while the server is latched, and is refused before the deadline |
 | `sds_clear_sweeps` | action | Clear persistence and averaging |
@@ -115,7 +115,10 @@ Every tool then fails fast (the latch is per server process) until the owner has
 done that and `sds_health_check` passes.
 
 `sds_measure` results carry `restore_problems` (what could not be put back),
-`partial_restore` and `items_left_on`; check them. `sds_dvm`/`sds_counter` refuse a
+`partial_restore` and `items_left_on`; check them. When the call fails, what could not be
+put back is appended to the error text in brackets. After an interrupt (Ctrl-C in the CLI or
+in library use; it cannot reach an MCP tool call) nothing is restored: the items, the source
+and the enable are left as they were (docs/safety.md, "Interrupts"). `sds_dvm`/`sds_counter` refuse a
 source channel that is off.
 
 ## Setter status
@@ -137,7 +140,7 @@ slope read RISing with search off and FALLing with search on), so features that 
 - `sds_measure_advanced_values`: item **P1 only**, one analog source that is on, no second source, mode ADVanced, measurement on; statistics: **MEAN only**, asked for after
   a 2 s settle wait. Other items and statistics are refused as unverified.
 - `sds_search_results`: the event **count** in **EDGE** mode (the central event index and other modes are unverified).
-- `sds_history_frames`: frame and time with history on and the acquisition **stopped**; the driver stops a running acquisition first and sets it running again. The time
+- `sds_history_frames`: frame and time with history on and the acquisition **stopped**; the driver stops a running acquisition first and sets it running again (never after a missed reply, a transport error or an interrupt: it is then left stopped). The time
   reply (`HH: MM: SS. uuuuuu`, spaces inside) is validated strictly and returned as `HH:MM:SS.uuuuuu`.
 - Not verified: mask counts, decode result, cursor values.
 

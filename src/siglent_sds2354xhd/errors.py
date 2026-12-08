@@ -59,6 +59,12 @@ class InstrumentUnresponsive(TransportError):
     panel dead) until it was forcibly powered off."""
 
 
+def with_notes(e: BaseException) -> str:
+    """The message of `e` followed by the notes the driver attached to it (what a failed restore left changed): the CLI and the MCP
+    server show only one string, and the notes must not be lost there."""
+    return str(e) + "".join(f" [{n}]" for n in getattr(e, "__notes__", ()))
+
+
 # ---- what to tell the user when the scope stops answering: ONE place (two distinct states have been observed)
 # State (b) was recovered ONCE by unplugging and replugging the USB cable at the scope (no power-cycle), after more than
 # an hour of write timeouts; waiting alone did not recover it. One observation: update if that changes.

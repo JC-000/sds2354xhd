@@ -386,7 +386,7 @@ class SelfCalMixin:
                 "latched, then sds_health_check.)") from None
         wall2, mono2 = self._clocks()
         left2 = max(1.0, window - (wall2 - wall))
-        data = self.transport.read_patient(left2)
+        data = self._read_patient(left2)  # through the driver: an interrupt in this read marks the object out of step
         waited = elapsed(rec, *self._clocks())
         if data is None:
             kept = self._unanswered(rec)

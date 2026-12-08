@@ -7,7 +7,7 @@ import argparse
 import json
 import sys
 
-from .errors import SdsError
+from .errors import SdsError, with_notes
 from .files import save_png, save_waveform
 from .safety import check_raw
 from .scope import Scope, connect
@@ -111,7 +111,7 @@ def main(argv: list[str] | None = None) -> int:
                      selfcal="finish" if args.cmd == "self-cal-finish" else "refuse") as scope:
             return _run(args, scope)
     except (SdsError, ValueError) as e:
-        print(f"error: {e}", file=sys.stderr)
+        print(f"error: {with_notes(e)}", file=sys.stderr)
         return 1
 
 

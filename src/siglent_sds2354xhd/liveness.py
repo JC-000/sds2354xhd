@@ -6,8 +6,9 @@ run. Every status the driver used to look at was normal in that state. The acqui
 Cause unknown.
 
 WHAT THE COUNTER IS NOT KNOWN TO DO. It read 9644 on a live unit in the mapping scan, and `:HISTory:FRAMe?` later read the same number: the
-counter may saturate at the history-frame capacity. A healthy, long-running unit may therefore also read FLAT, at a non-zero value. This has
-not been checked on a healthy unit. So, on today's evidence:
+counter may saturate at the history-frame capacity. A healthy, long-running unit may therefore also read FLAT, at a non-zero value. Observed
+since on the healthy unit (live trace, trigger status `Auto`): 9644 on ten reads in a row. That it is a cap, and how it depends on depth and
+timebase, is not characterised. So, on today's evidence:
 - `true`  only if the counter ROSE between the reads (a fall is a reset: "unknown");
 - `false` only if the counter is flat AT ZERO through the whole wait and a longer second wait, while running in AUTO at a fast timebase with
           none of the legitimate-flat conditions below: a live unit climbs away from 0 within moments, which is what was never seen in the dead

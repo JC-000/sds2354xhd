@@ -57,6 +57,18 @@ disagree, the probe wins.
     previous token (a scope that does not implement bits 1 and 6 still reads them
     back). If the original value is one a crashed sentinel could have left, it is
     noted and restored as found.
+  - **An interrupt (Ctrl-C, `SystemExit`) inside the exchange is the one case where
+    the original is NOT written back**: a command may be in flight, so nothing more is
+    sent (docs/safety.md, "Interrupts"). `*ESE` then holds the token (32 plus any of
+    1, 4, 8, 16: a value from 32 to 61). The `Scope` object that was interrupted
+    remembers the original (also when the interrupt fell in the put-back write itself)
+    and writes it back in its next `sync()`; a token-shaped value that another client
+    set in between is overwritten by it. A new session
+    cannot know it: it reads the token as the original, notes that it looks like a
+    leftover, and restores the token, so the original is lost from then on (0 on this
+    unit; `*RST` and the factory default do not touch `*ESE`, and whether a power
+    cycle resets it was not checked). The same applies to a process killed inside
+    the exchange. The original is not kept in the shared state file.
   - **"idn"** (the fallback): discard until quiet, then wait for the exact `*IDN?`
     text, then drain the error queue.
   - The `*ESE` method **never declares the scope hung by itself**. A rejection, an
@@ -565,11 +577,15 @@ For about five hours the unit looked normal to every status the driver read, yet
 - The screen showed no trace, and `:ACQuire:NUMAcq?` was flat (48 on one read series, 0 after a run, 0 for hours).
 - It survived `:RECall:FDEFault` and `*RST`; it was not caused by the self-calibration (it began earlier), and the cause is UNKNOWN.
 - A forced trigger never completed (the status did not go on to `FStop`).
+- **A hard power cycle cleared it.** The owner power-cycled the unit the next morning (2026-12-08): the acquisition was back, with a trace on
+  the screen, trigger status `Auto`, factory defaults and the remote lock off. `*RST` and the factory default had not cleared it, so the only
+  known cure is a power cycle. One observation; the cause is still unknown.
 
 The driver now checks the one reading that showed it, with the following caution. `:ACQ:NUMACq?` read 9644 on a live unit in the mapping scan and
 `:HISTory:FRAMe?` read 9644 hours later: the counter may SATURATE at the history-frame capacity, so a healthy, long-running unit may read flat at a
-non-zero value. This has not been checked (a live characterisation on a healthy unit is planned: read it once a second for two minutes at a few depths and
-timebases). So `acquisition_liveness()` reads the counter an interval apart (25 x the time per division, 0.3 to 3 s) and answers:
+non-zero value. Observed since: after the power cycle, on the healthy unit (live trace on the screen, trigger status `Auto`), `:ACQ:NUMACq?` read 9644 on ten
+consecutive reads one second apart. So the counter does sit flat at a non-zero value on a healthy unit. That 9644 is a cap, and how it depends on depth and timebase, is still
+not characterised (planned: read it once a second for two minutes at a few depths and timebases). So `acquisition_liveness()` reads the counter an interval apart (25 x the time per division, 0.3 to 3 s) and answers:
 - `true` only if the counter ROSE (a fall is a reset: `unknown`);
 - `false` only if it is flat AT ZERO through that wait and a longer second wait (2 s plus 1 s per 5M points of depth, at most 8 s), while running in AUTO at a
   timebase below 20 ms/div, with no legitimate-flat condition: a live unit climbs away from 0, and the dead one read 0;
@@ -583,7 +599,7 @@ when it is false, the numbers are still returned) and at the top level of the `s
 a detector, not a cure: what to do about a dead acquisition is for the person at the instrument.
 
 Fetch policy that came with it: a multi-page fetch of a RUNNING acquisition stops it for the read and sets it running again (pages of a running acquisition can
-come from different acquisitions); a single-page fetch goes ahead with a note; the stop and the later run happen only in AUTO and NORMal trigger mode (a SINGle trigger would turn into continuous running), and `:TRIG:RUN` is never sent after a missed reply or a transport error; a fetch of a running acquisition within 5 s of a memory-depth change (recorded in
+come from different acquisitions); a single-page fetch goes ahead with a note; the stop and the later run happen only in AUTO and NORMal trigger mode (a SINGle trigger would turn into continuous running), and `:TRIG:RUN` is never sent after a missed reply or a transport error, nor after an interrupt (Ctrl-C or `SystemExit` in the middle of the fetch: nothing is sent after it, neither the pointer restore nor the `*ESE` put-back of a sentinel exchange it fell into, the acquisition may be left stopped, and the `Scope` object refuses further commands until `sync()`; docs/safety.md, "Interrupts"); if the stop itself is reported rejected the run is still sent, because the stop may have taken effect (what the unit does with `:TRIG:RUN` while running was not measured); a fetch of a running acquisition within 5 s of a memory-depth change (recorded in
 the shared state, so it holds across one-shot calls) is refused. The change is recorded in the driver's one write choke point for `:ACQ:MDEP`, `:ACQ:MMANagement`, a channel switch
 (the depth set depends on the channels that are on), `*RST` and `:RECall...`, whoever sends it (typed setter or raw write); a change made at the FRONT PANEL cannot be seen, so the rule does not cover it. The last rule is a precaution, not a finding: the unit was last seen acquiring just before a batch
 (timebase, depth 2M, a 100-point fetch while running, depth 20M, another fetch, timebase) and was found not acquiring seconds later. The cause is unknown; revise the

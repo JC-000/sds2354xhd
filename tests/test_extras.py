@@ -244,3 +244,58 @@ def test_history_time_spaces_are_stripped_and_search_event_is_separate():
     assert s2.search_results()["count"] == 3  # the count is verified on the unit: no live-test switch
     with pytest.raises(NotAllowed, match="query.search_event"):
         s2.search_results(include_event=True)
+
+
+# ------------------------------------------------------------------------------ history: the stop / run bracket
+@pytest.mark.parametrize("exc", [KeyboardInterrupt, SystemExit])
+@pytest.mark.parametrize("where", [":TRIG:STOP", ":HISTory:FRAMe?", ":HISTory:TIME?"])
+def test_nothing_is_sent_after_an_interrupt_in_the_history_read(exc, where):
+    """A Ctrl-C is not an Exception: a command may be in flight and its reply unread, so no `:TRIG:RUN` follows it."""
+    fake, s = mk(allow=True)
+    fake.generic[(("HISTORY", ""),)] = "ON"
+    real = fake.write
+    fired = []
+
+    def write(cmd, timeout=None):
+        real(cmd, timeout)
+        if cmd == where and not fired:
+            fired.append(len(fake.log))
+            raise exc()
+
+    fake.write = write
+    with pytest.raises(exc) as info:
+        s.history_frames()
+    assert fired and ":TRIG:STOP" in fake.commands()[:fired[0]] and fake.commands()[fired[0]:] == []
+    assert ":TRIG:RUN" not in fake.commands()
+    notes = " ".join(getattr(info.value, "__notes__", []))
+    assert "left STOPPED" in notes and "nothing more was sent" in notes
+
+
+def test_no_run_after_the_history_frame_write_whose_error_queue_read_gets_no_answer(monkeypatch):
+    """`_confirm` reports a missed error-queue reply as a ScopeError raised from the NoReply: silence, as in the waveform fetch."""
+    from siglent_sds2354xhd.errors import NoReply
+
+    fake, s = mk(allow=True)
+    fake.generic[(("HISTORY", ""),)] = "ON"
+    real = Scope._confirm
+
+    def confirm(self, command):
+        if command.startswith(":HISTory:FRAMe"):
+            fake.errors.clear()  # the fake does not know this setter: its -113 is not what this test is about
+            try:
+                raise NoReply("no reply from the scope (timed out)")
+            except NoReply as e:
+                raise ScopeError(f"sent {command!r} but the scope did not answer the error-queue check") from e
+        return real(self, command)
+
+    monkeypatch.setattr(Scope, "_confirm", confirm)
+    with pytest.raises(ScopeError, match="did not answer the error-queue check"):
+        s.history_frames(frame=1)
+    assert ":TRIG:STOP" in fake.commands() and ":TRIG:RUN" not in fake.commands()
+
+
+def test_the_history_read_still_sets_a_running_acquisition_running_again():
+    fake, s = mk(allow=True)
+    fake.generic[(("HISTORY", ""),)] = "ON"
+    out = s.history_frames()
+    assert fake.commands().count(":TRIG:STOP") == 1 and fake.commands().count(":TRIG:RUN") == 1 and "running again" in out["acquisition"]

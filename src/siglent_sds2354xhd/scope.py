@@ -24,6 +24,7 @@ if the scope queued anything.
 
 from __future__ import annotations
 
+import functools
 import math
 import os
 import re
@@ -93,6 +94,21 @@ MEASURE_SETTLE_S = 1.5  # live check: a measurement 0.3 s after a range change s
 DVM_SETTLE_S = 1.5  # the DVM reading lags a mode change by about 1 s
 TIMEBASE_MIN = 1e-9  # 1 ns/div, the smallest the unit offers
 COUNTER_BELOW_RANGE = 1.0  # the counter answers 1.0 when the frequency is below its range (the screen shows < 2.0 Hz)
+
+
+def _in_flight(fn):
+    """For the methods that call the transport: an interrupt (Ctrl-C and its kind, `Scope._is_interrupt`) that lands while one of them
+    runs may have left a command with the scope and its reply unread, so the object is marked out of step and `_guard()` refuses every
+    further command until `sync()`. Applied to every method that touches `self.transport`."""
+    @functools.wraps(fn)
+    def wrapper(self, *args, **kwargs):
+        try:
+            return fn(self, *args, **kwargs)
+        except BaseException as e:
+            if Scope._is_interrupt(e):
+                self._mark_out_of_step(e)
+            raise
+    return wrapper
 
 
 def depth_points(text: str) -> float:
@@ -232,6 +248,13 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
     quiet_timeout: float = 0.05  # how long "nothing more is coming" is waited for at session start
     # (replies take 1-3 ms; each timed-out read also costs a USB abort/clear, so every window is ~25 ms more)
     dead: str | None = field(default=None, init=False)
+    # Set when an interrupt (Ctrl-C and its kind) landed in the middle of a command: a reply may be unread, so the next replies could
+    # answer the wrong queries. `_guard()` refuses everything until `sync()`, which clears it.
+    out_of_step: str | None = field(default=None, init=False)
+    # The command whose reply was missed, while the check that follows it (`_alive`) has not reached a verdict
+    _missed_reply: str | None = field(default=None, init=False, repr=False)
+    # The original `*ESE` when an interrupt stopped a sentinel exchange before the original was written back (the unit may hold the token)
+    _ese_unrestored: int | None = field(default=None, init=False, repr=False)
     sync_method: str | None = field(default=None, init=False)  # "ese", "idn" or None (not yet synced)
     _ese_original: int | None = field(default=None, init=False, repr=False)
     _idn_text: str | None = field(default=None, init=False, repr=False)
@@ -252,6 +275,24 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
     def _guard(self) -> None:
         if self.dead:
             raise InstrumentUnresponsive(self.dead)
+        if self.out_of_step:
+            raise ScopeError(self.out_of_step)
+
+    def _mark_out_of_step(self, exc: BaseException) -> None:
+        """Called for an interrupt: from here on this object sends nothing until `sync()`."""
+        if self.out_of_step is None:
+            self.out_of_step = (
+                f"refused, nothing was sent: an earlier call on this Scope was interrupted ({type(exc).__name__}) and a command may have "
+                "been in flight with its reply unread, so the next replies could answer the wrong queries. "
+                + (self._hang_warning() + " Only if it is alive: call" if self._missed_reply else "Call")
+                + " sync() on this Scope (it puts the reply stream in step), or close it and connect() again; then read back what the "
+                "interrupted call may have left changed")
+
+    def _hang_warning(self) -> str:
+        """For an interrupt that stopped the check which follows a missed reply: the scope may be hung, and `sync()` writes to it."""
+        return (f"THE SCOPE HAD NOT ANSWERED {self._missed_reply!r} when the call was interrupted, and the check whether it is still "
+                "answering did not finish: it may be hung. Look at its screen and front panel BEFORE anything else: if the display is "
+                "frozen or the panel is dead, send nothing (no sync(), no new session) and power it off and on as for a hang.")
 
     def write(self, command: str, *, timeout: float | None = None, check: bool = True, mark: bool = True) -> None:
         """Send a command, then read the error queue; raises CommandRejected if
@@ -272,6 +313,7 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
         head = command.strip().split(" ")[0].lstrip(":").upper()
         return not (head.startswith("*CLS") or head.startswith("WAV"))
 
+    @_in_flight
     def _send(self, command: str, timeout: float, mark: bool = True) -> None:
         """transport.write, with a USB write timeout latched as a hang (the second observed hang class). THE choke point for
         every write the driver makes (typed setters, the settings engine and area tools, trigger/decode/math, raw writes,
@@ -291,7 +333,7 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
         try:
             errors = self.drain_errors()
         except NoReply as e:
-            dead = self._alive(command)
+            dead = self._alive_after_miss(command)
             if dead:
                 raise dead from None
             raise ScopeError(f"sent {command!r} but the scope did not answer the error-queue check: the "
@@ -322,6 +364,7 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
                              "so it may only be slow: the setting may or may not have been applied, "
                              "read it back") from e
 
+    @_in_flight
     def query(self, command: str, *, timeout: float | None = None) -> str:
         self._guard()
         try:
@@ -332,6 +375,7 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
         except NoReply as e:
             raise self._no_reply(command, e) from None
 
+    @_in_flight
     def _query_bytes(self, command: str, timeout: float) -> bytes:
         self._guard()
         try:
@@ -349,8 +393,22 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
             return text.strip() == self._idn_text
         return text.count(",") >= 3 and not re.match(r"\s*[+-]?\d", text)
 
+    @_in_flight
     def _read_text(self, timeout: float) -> str:
         return self.transport.read_message(timeout).decode("ascii", errors="replace").strip()
+
+    @_in_flight
+    def _read_patient(self, timeout: float) -> bytes | None:
+        """The one patient read of the self-calibration close-out (selfcal.py), here so that it is marked like every transport call."""
+        return self.transport.read_patient(timeout)
+
+    def _alive_after_miss(self, command: str, what: str | None = None) -> InstrumentUnresponsive | None:
+        """`_alive` after a reply to `command` was missed. The command is remembered while the check runs: if an interrupt stops the
+        check before its verdict, the refusal and the note say that the scope had already stopped answering (it may be hung)."""
+        self._missed_reply = command
+        dead = self._alive(what or command)
+        self._missed_reply = None  # a verdict was reached: answering, or latched in `dead`
+        return dead
 
     def _flush_quiet(self, limit: int = 16) -> int:
         """Read and discard whatever the scope has queued, until nothing more
@@ -384,12 +442,18 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
         v = int(m.group(1))
         return v if 0 <= v <= 255 else None
 
+    @_in_flight
     def _put_ese_back(self, notes: list[str] | None = None) -> bool:
-        """Write the original `*ESE` back, best effort: a failure is noted, never raised."""
+        """Write the original `*ESE` back, best effort: a failure is noted, never raised. NOT after an interrupt (`out_of_step`): nothing
+        is written then, `*ESE` may be left at the token, and the original is kept in `_ese_unrestored` for this object's next `sync()`."""
         if self._ese_original is None:
+            return False
+        self._ese_unrestored = self._ese_original  # BEFORE the write: an interrupt in the write itself is remembered too
+        if self.out_of_step:
             return False
         try:
             self.transport.write(f"*ESE {self._ese_original}", self.timeout)
+            self._ese_unrestored = None
             return True
         except SdsError as e:
             msg = f"could not put *ESE back to {self._ese_original}: {e}"
@@ -411,18 +475,39 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
         value, signed NR1 forms accepted), set `*ESE` to a token drawn from bits any
         488.2 device implements, read `*ESE?` discarding every reply until the token
         returns (strays are queued ahead of it and nothing else the scope says looks
-        like it), then put the original back (also on any failure). Any problem with
+        like it), then put the original back (also on any ordinary failure; NOT after an
+        interrupt, see `_put_ese_back`). Any problem with
         it (rejection, an error-queue entry, a token that does not read back, an
         unexpected shape, silence) disables the method for the rest of the process and
         falls back to "idn": it NEVER declares the scope hung by itself.
         Method "idn": discard until quiet, then wait for the exact `*IDN?` text and
         drain the error queue. Only silence for the whole patient `*IDN?` check latches
         (InstrumentUnresponsive). Measured on hardware: `*ESE` works as described (token read back,
-        original restored, no errors); `auto` therefore uses it."""
-        self._guard()
+        original restored, no errors); `auto` therefore uses it.
+
+        This is also the way back after an interrupt (`out_of_step`): the unread reply is discarded with the other strays, an `*ESE`
+        the interrupt left at the token is put back to the original this object still remembers, and the mark is cleared ONLY IF the
+        sync succeeds. A sync that fails (a transport error, a sentinel that fails with the fallback forbidden, a bad mode, a second
+        interrupt) leaves the object marked."""
+        if self.dead:
+            raise InstrumentUnresponsive(self.dead)
         mode = self.sync_mode
-        if mode not in ("auto", "ese", "idn"):
+        if mode not in ("auto", "ese", "idn"):  # before anything is cleared or sent
             raise ScopeError(f"SDS2354XHD_SYNC must be ese, idn or auto, not {mode!r}")
+        was, missed = self.out_of_step, self._missed_reply
+        self.out_of_step = None  # lifted for the exchange itself (its put-back is not written while marked) ...
+        try:
+            method = self._sync(mode)
+        except BaseException as e:
+            if was and self.out_of_step is None:  # ... and put back if the sync did not complete (an interrupt in it has marked again)
+                self.out_of_step = was
+                e.add_note("this Scope is still out of step: the sync() after an interrupt did not complete")
+            self._missed_reply = missed
+            raise
+        self._missed_reply = None
+        return method
+
+    def _sync(self, mode: str) -> str:
         self.sync_info = {"requested": mode, "method": None, "notes": [], "ese_original": None}
         self._flush_quiet()
         if mode != "idn":
@@ -445,8 +530,11 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
             self._drain(self.timeout)  # entries left by the *ESE attempt, if any
         except (NoReply, SdsError, ValueError):
             pass
+        if self._ese_unrestored is not None:
+            self._put_ese_back()  # the stream is in step again: finish the put-back an interrupt prevented (noted if it fails)
         return "idn"
 
+    @_in_flight
     def _sync_ese(self) -> bool:
         """The `*ESE` sentinel exchange at session start. True if it worked; False (with the
         reason in `sync_info["notes"]`, the method disabled and the original restored) if not.
@@ -462,6 +550,11 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
         if original is None:
             self._disable_ese(f"*ESE? answered {text.strip()[:30]!r}, which is not an NR1 value in 0..255")
             return False
+        if self._ese_unrestored is not None and original in self._token_values():
+            # an interrupt stopped an earlier sentinel exchange of THIS object before the original was written back
+            notes.append(f"*ESE read {original}, the token an interrupted sentinel exchange left behind: the original "
+                         f"{self._ese_unrestored} is put back")
+            original = self._ese_unrestored
         self._ese_original = original
         self.sync_info["ese_original"] = original
         if original in {t for t in self._token_values()} and original:
@@ -483,6 +576,10 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
                 self._disable_ese(f"the token {token} did not read back from *ESE?")
         except SdsError as e:
             self._disable_ese(f"{type(e).__name__}: {e}")
+        except BaseException as e:
+            if self._is_interrupt(e):
+                self._mark_out_of_step(e)  # BEFORE the finally: no `*ESE <original>` is written after an interrupt
+            raise
         finally:
             self._put_ese_back(notes)
         if ok:
@@ -526,6 +623,7 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
         self.dead = _UNRESPONSIVE.format(what=repr(what), wait=self.liveness_timeout + self.health_timeout, guidance=hang_guidance())
         return InstrumentUnresponsive(self.dead)
 
+    @_in_flight
     def _wait_for(self, command: str, matches) -> None:
         """Send `command` (a query) until a reply matching `matches` comes back. The first
         try waits `liveness_timeout`, then up to `health_timeout` more is spent in tries of at
@@ -551,6 +649,7 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
         raise ScopeError("replies are out of step with the commands (the sync reply is not among the "
                          "strays); reopen the scope")
 
+    @_in_flight
     def _alive_ese(self, what: str) -> bool:
         """True if the `*ESE` sentinel came back (stream in step, scope answering). False on
         anything else, with the method disabled for the process: the caller falls back to `*IDN?`."""
@@ -565,6 +664,10 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
                 self._disable_ese(f"the token {token} did not read back after {what!r}")
         except SdsError as e:
             self._disable_ese(f"{type(e).__name__}: {e}")
+        except BaseException as e:
+            if self._is_interrupt(e):
+                self._mark_out_of_step(e)  # BEFORE the finally: no `*ESE <original>` is written after an interrupt
+            raise
         finally:
             self._put_ese_back()
         return ok
@@ -581,7 +684,7 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
         InstrumentUnresponsive. If it answers, read the error queue: a `-200`
         after a missed reply is the start of the observed hang, so it is
         reported (and latched) as a probable hang straight away."""
-        dead = self._alive(command)
+        dead = self._alive_after_miss(command)
         if dead:
             return dead  # type: ignore[return-value]
         errors: list[ScpiError] = []
@@ -590,7 +693,7 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
         except NoReply:
             # it answered *IDN? but then went quiet in the middle of the error queue: look again
             if not any(x.code == -200 for x in errors):
-                dead = self._alive("the error queue")
+                dead = self._alive_after_miss(command, "the error queue")
                 if dead:
                     return dead  # type: ignore[return-value]
         except (SdsError, ValueError):
@@ -603,6 +706,7 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
                "this query, or answered too late)")
         return NoReply(msg + (f"; error queue: {detail}" if detail else ""), errors)
 
+    @_in_flight
     def _read_error(self, timeout: float) -> ScpiError:
         """One error-queue entry, strictly `<integer>,"<text>"`. Any other reply
         is a stray answer to an earlier query: discarded, and the next one read."""
@@ -671,6 +775,7 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
         """Read (and so clear) the error queue."""
         return self.drain_errors()
 
+    @_in_flight
     def clear_status(self) -> None:
         self._guard()
         self.transport.write("*CLS", self.timeout)
@@ -790,6 +895,26 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
             seen.add(id(exc))
             exc = exc.__cause__ or exc.__context__
         return False
+
+    @staticmethod
+    def _is_interrupt(exc: BaseException) -> bool:
+        """A BaseException that is not an Exception: KeyboardInterrupt (Ctrl-C), SystemExit (a signal handler that exits), and anything
+        else of that kind. It can land between a USB write and the read of its reply, so a command may be in flight and a reply unread:
+        it is treated like silence, and nothing more is written to the scope (no restore, no `:TRIG:RUN`, no `*ESE` put-back). The
+        object is marked `out_of_step` and refuses every command until `sync()`; a new session syncs anyway."""
+        return not isinstance(exc, Exception)
+
+    def _interrupted(self, exc: BaseException, what: str, left: list[str]) -> None:
+        """An interrupt reached a stop/restore bracket: mark this object out of step (wherever the interrupt landed, in a command or
+        between two) and say on the interrupt itself what was left behind. A KeyboardInterrupt that reaches the top shows the note in
+        its traceback; a SystemExit shows nothing."""
+        self._mark_out_of_step(exc)
+        if self._ese_unrestored is not None:
+            left = left + [f"`*ESE` may be left at a sync token (a value from 32 to 61) instead of {self._ese_unrestored}"]
+        exc.add_note(f"interrupted during {what}: nothing more was sent to the scope (a command may have been in flight and its reply "
+                     "unread). " + (self._hang_warning() + " " if self._missed_reply else "")
+                     + "This Scope refuses further commands until sync(); a new session syncs first."
+                     + (" Left as it was at that moment: " + "; ".join(left) + "." if left else ""))
 
     @staticmethod
     def _changes_depth(command: str) -> bool:
@@ -1170,6 +1295,13 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
         afterwards the items are switched off again unless `leave_on` (an item the
         user already had on the screen is therefore switched off too). The
         simple-measurement source is pointed at `source` and put back.
+        After an ordinary error every restore step is still tried and what could
+        not be put back is added to the error as a note. After an interrupt
+        (Ctrl-C, SystemExit) NOTHING is sent, the restore included: a command may
+        be half in flight. The items may then stay on the display, the source may
+        stay at `source` and measurement may stay switched on; the interrupt
+        carries a note listing them, and this object refuses further commands
+        until `sync()`.
         A value the scope cannot compute comes back as None. Unless `check_acquisition` is false the acquisition counter is checked
         (`acquisition_liveness`): the result carries `acquiring`, and if it is false (the scope is running in AUTO but not
         acquiring) the values are flagged `settled: false` with the reason.
@@ -1190,23 +1322,58 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
         mode = self.query(":MEAS:MODE?")
         if not mode.strip().upper().startswith("SIMP"):
             raise ScopeError(f"measurement mode is {mode!r}, not SIMPle; the driver does not change it")
-        turned_on = False
-        if not self._b(":MEAS?"):
-            if not enable:
-                raise ScopeError("measurement is switched off: asking an off measurement for values can hang "
-                                 "the scope. Pass enable=True to switch it on for the read (and off again)")
-            self.write(":MEAS ON", mark=False)
-            turned_on = True
-        original = self.query(":MEAS:SIMP:SOUR?").strip()
+        original = ""
+        switched: list[str] = []
+        touched = {"enable": False, "source": False, "items": []}  # set BEFORE each write goes out: what an interrupt may leave changed
+
+        def left_behind() -> list[str]:
+            left = [f"measurement item {n} may be left switched on (on the display)" for n in touched["items"]]
+            if touched["source"]:
+                left.append(f"the simple-measurement source may be left at {src} (it was {original})")
+            if touched["enable"]:
+                left.append("measurement may be left switched ON (it was off)")
+            return left
+
+        def restore() -> list[str]:
+            # Driven by `touched` (set BEFORE each write), not by what was confirmed: a switch-on that was reported rejected, or whose
+            # confirmation failed, may have taken effect all the same. A source that was never written is not written back.
+            try:
+                return self._restore_measure(original if touched["source"] else src, src, touched["enable"],
+                                             [] if leave_on else list(touched["items"]))
+            except BaseException as e:
+                if self._is_interrupt(e):  # it landed in the restore itself: the restore ends there
+                    self._interrupted(e, "the restore after a measurement", left_behind())
+                raise
+
+        try:
+            if not self._b(":MEAS?"):
+                if not enable:
+                    raise ScopeError("measurement is switched off: asking an off measurement for values can hang "
+                                     "the scope. Pass enable=True to switch it on for the read (and off again)")
+                touched["enable"] = True
+                self.write(":MEAS ON", mark=False)
+            original = self.query(":MEAS:SIMP:SOUR?").strip()
+        except Exception as e:
+            if touched["enable"]:  # `:MEAS ON` went out (or may have): switch it off again, as after an error in the body
+                problems = restore()
+                if problems:
+                    e.add_note("measurement restore incomplete: " + "; ".join(problems))
+                else:
+                    e.add_note("measurement had been switched on for this read and was switched off again")
+            raise
+        except BaseException as e:  # as below: nothing more is sent
+            self._interrupted(e, "a measurement", left_behind())
+            raise
         values: dict[str, float | None] = {}
         raw: dict[str, str] = {}
         invalid: dict[str, str] = {}
         settled, mnotes, evidence, implausible = True, [], "", {}
-        switched: list[str] = []
         try:
             if original.upper() != src:
+                touched["source"] = True
                 self.write(f":MEAS:SIMP:SOUR {src}", mark=False)
             for name in names:
+                touched["items"].append(name)
                 self.write(f":MEAS:SIMP:ITEM {name},ON", mark=False)
                 switched.append(name)
             age = self._change_age()
@@ -1261,12 +1428,18 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
                 settled = False
                 for item, why in implausible.items():
                     mnotes.append(f"{item}: off screen or stale: {why} (the number is returned as read)")
-        except BaseException as e:
-            problems = self._restore_measure(original, src, turned_on, [] if leave_on else switched)
+        # The restore is default-deny, as in `fetch_waveform`: it is sent only below, once the body has completed, and in the handler
+        # of an ordinary Exception. An interrupt (Ctrl-C and its kind) reaches neither: a command may be half in flight, so nothing
+        # more is sent, and the items, the source and the enable are left as they were at that moment.
+        except Exception as e:
+            problems = restore()
             if problems:
                 e.add_note("measurement restore incomplete: " + "; ".join(problems))
             raise
-        problems = self._restore_measure(original, src, turned_on, [] if leave_on else switched)
+        except BaseException as e:
+            self._interrupted(e, "a measurement", left_behind())
+            raise
+        problems = restore()
         left_on = [n for n in switched if leave_on or any(f"item {n} " in x for x in problems)]
         if invalid:
             mnotes.append("some items returned error text instead of a measurement: they are in `invalid` and their value is null "
@@ -1430,6 +1603,17 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
         anything if the record is longer. With `stop_first` the acquisition is
         stopped first (left stopped): the guide advises reading a frozen frame.
 
+        Run state: a multi-page read of an acquisition that is running in AUTO or
+        NORMal mode stops it and sets it running again (also when the stop itself is
+        reported rejected: it may have taken effect). What is NOT put back: after
+        silence (a missed reply, a transport error) no `:TRIG:RUN` is sent, so the
+        acquisition is left stopped; once the scope has stopped answering nothing is
+        sent at all; and after an interrupt (Ctrl-C, SystemExit) nothing is sent
+        either: pointers, run state and possibly `*ESE` are left as they were at
+        that moment, the interrupt carries a note listing them, and this object
+        refuses further commands until `sync()`. A restore step that fails after an
+        error is added to that error as a note.
+
         Time: t0 = delay - timebase * 10 / 2 + start * dt, dt = interval /
         `:ACQ:SRAT?` (guide EN11G p.759; TODO-VERIFY the sign of the delay with a
         non-zero horizontal position). Volts: see wavedesc.py (BYTE divisor is
@@ -1453,7 +1637,27 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
         was_running = False
         can_autostop = False
         stopped_by_us = False
-        silent = False  # a missed reply or a transport error: nothing more is written to the scope (no `:TRIG:RUN`)
+
+        def left_behind() -> list[str]:
+            left = ["the acquisition may be left STOPPED (it was running and was stopped for the fetch: set it running again with "
+                    "run)"] if stopped_by_us else []
+            if saved:
+                left.append("the :WAV: readout pointers (source, width, start, points, interval, byte order) may be left changed")
+            return left
+
+        def restore_after_fetch(run_too: bool, problems: list[str]) -> None:
+            """The pointers back, then (if the driver stopped the acquisition, and not after silence) `:TRIG:RUN`."""
+            try:
+                self._restore_waveform(saved, problems)
+                if run_too and stopped_by_us and not self.dead:
+                    try:
+                        self.run()  # put it back as it was found
+                    except SdsError as e:
+                        problems.append(f"the acquisition was stopped for the fetch and could not be set running again ({e})")
+            except BaseException as e:
+                if self._is_interrupt(e):  # it landed in the restore itself: the restore ends there
+                    self._interrupted(e, "the restore after a waveform fetch", left_behind())
+                raise
         if not stop_first:
             was_running = self.trigger_status().strip().lower() not in ("stop", "fstop")
             # only AUTO and NORMal come back to the state they were in with a plain RUN; SINGle armed (Ready/Arm) would become continuous
@@ -1501,8 +1705,8 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
             if can_autostop and want > chunk:
                 # each `:WAV:DATA?` page reads whatever record is current: on a running acquisition pages from different acquisitions
                 # would be spliced together. Stop for the fetch and set it running again afterwards.
+                stopped_by_us = True  # set BEFORE the stop goes out: an interrupt or a failure in the middle of it may have stopped it
                 self.stop()
-                stopped_by_us = True
                 notes.append(f"the acquisition was running and the fetch needs {-(-want // chunk)} pages, so it was stopped for the fetch "
                              "and set running again afterwards (pages of a running acquisition can come from different acquisitions)")
             elif was_running and not can_autostop and want > chunk:
@@ -1575,24 +1779,33 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
             delay = self._f(":TIM:DEL?")
             tscale = self._f(":TIM:SCAL?")
             t0 = delay - tscale * GRID_DIVISIONS / 2 + start * dt
-            return Waveform(source=src, width=width, codes=codes, gain=gain, offset=offset, t0=t0,
-                            dt=dt, start=start, preamble=pre, alignment=used, warnings=warnings, notes=notes,
-                            sample_rate_hz=srate / interval, acquiring=acquiring,
-                            live_data=True if acquiring is True else (False if acquiring is False else None))
+            wf = Waveform(source=src, width=width, codes=codes, gain=gain, offset=offset, t0=t0,
+                          dt=dt, start=start, preamble=pre, alignment=used, warnings=warnings, notes=notes,
+                          sample_rate_hz=srate / interval, acquiring=acquiring,
+                          live_data=True if acquiring is True else (False if acquiring is False else None))
+        # The restore is default-deny: there is no `finally`. It is sent only (a) below, once the body has completed, and (b) in the
+        # handler of an Exception that has been classified. An interrupt anywhere (the body, the classification, the restore itself)
+        # reaches neither place, so nothing is written after it.
         except InstrumentUnresponsive as e:
-            silent = True
             raise InstrumentUnresponsive(f"{e}. The scope's :WAV: pointers may have been left changed.") from None
         except Exception as e:
-            if self._is_silence(e):  # a missed reply, a transport error, or a ScopeError raised BECAUSE the error-queue read got no answer
-                silent = True
+            # a missed reply, a transport error, or a ScopeError raised BECAUSE the error-queue read got no answer: no `:TRIG:RUN`
+            try:
+                run_too = not self._is_silence(e)
+            except BaseException as e2:
+                if self._is_interrupt(e2):  # it landed in the classification: nothing has been allowed yet
+                    self._interrupted(e2, "a waveform fetch", left_behind())
+                raise
+            problems: list[str] = []
+            restore_after_fetch(run_too, problems)
+            if problems:  # the warnings list dies with the exception: say it on the exception
+                e.add_note("after this error: " + "; ".join(problems))
             raise
-        finally:
-            self._restore_waveform(saved, warnings)
-            if stopped_by_us and not self.dead and not silent:
-                try:
-                    self.run()  # put it back as it was found
-                except SdsError as e:
-                    warnings.append(f"the acquisition was stopped for the fetch and could not be set running again ({e})")
+        except BaseException as e:  # Ctrl-C and its kind: a command may be half in flight, so nothing at all is written after it
+            self._interrupted(e, "a waveform fetch", left_behind())
+            raise
+        restore_after_fetch(True, warnings)
+        return wf
 
     def _restore_waveform(self, saved: dict[str, str], notes: list[str]) -> None:
         """Put the waveform pointers back. Skipped once the scope has stopped
@@ -1606,7 +1819,7 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
                 self.write(f":WAV:{key} {value}", check=False)
             self._drain(self.liveness_timeout)
         except NoReply:
-            dead = self._alive("the waveform pointer restore")
+            dead = self._alive_after_miss("the waveform pointer restore")
             notes.append("the waveform pointers may not all have been restored (no reply to the "
                          "confirmation read); read them back" + ("; the scope has stopped answering" if dead else ""))
         except (SdsError, ValueError) as e:
@@ -1651,6 +1864,7 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
         self.write(command.strip())
 
     # --------------------------------------------- dedicated destructive ops
+    @_in_flight
     def reset(self, confirm: bool = False) -> None:
         """`*RST`: factory defaults. Discards the user's setup."""
         if not confirm:
@@ -1694,6 +1908,8 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
         """Is the SCPI processor answering? A patient `*IDN?` sentinel (a busy
         scope gets `health_timeout` seconds), which also puts the reply stream
         back in step, then a normal `*IDN?` and the error queue."""
+        if self.out_of_step:  # refused up front, and no implicit sync: the sentinel below would write to the scope
+            raise ScopeError(self.out_of_step)
         self.dead = None  # a fresh look: the caller decides whether to trust the old latch
         dead = self._alive("the health check")
         if dead:

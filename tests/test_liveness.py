@@ -483,3 +483,80 @@ def test_is_silence_walks_the_cause_chain():
         assert Scope._is_silence(outer) is True
     assert Scope._is_silence(ScopeError("plain")) is False
     assert Scope._is_silence(ValueError("v")) is False
+
+
+# ------------------------------------------------------------------------------------------ round 18d: an interrupt mid-fetch
+def interrupt_after(fake, command, exc):
+    """The fake takes `command` (it is logged: the scope has it) and then `exc` is raised in the driver, as a Ctrl-C between the USB write
+    and the read of the reply would. Returns a list that receives the length of the command log at that moment."""
+    real = fake.write
+    fired = []
+
+    def write(cmd, timeout=None):
+        real(cmd, timeout)
+        text = cmd.decode("ascii") if isinstance(cmd, bytes) else cmd
+        if text.strip() == command and not fired:
+            fired.append(len(fake.log))
+            raise exc()
+
+    fake.write = write
+    return fired
+
+
+@pytest.mark.parametrize("exc", [KeyboardInterrupt, SystemExit])
+@pytest.mark.parametrize("where", [":TRIG:STOP", ":WAV:PRE?", ":WAV:DATA?", ":WAV:STAR 40"])
+def test_nothing_is_sent_after_an_interrupt_in_the_middle_of_a_multi_page_fetch(exc, where):
+    """A Ctrl-C (or a SystemExit raised by a signal handler) is not an Exception: a command may be half in flight and its reply unread, so
+    it is treated like silence. No `:TRIG:RUN`, no pointer restore: nothing at all."""
+    fake, s, _ = mk()
+    fired = interrupt_after(fake, where, exc)
+    with pytest.raises(exc) as info:  # it still reaches the caller
+        s.fetch_waveform("C1", points=100, max_chunk=40)
+    assert fired and ":TRIG:STOP" in fake.commands()[:fired[0]]  # the acquisition had been stopped for the fetch ...
+    assert fake.commands()[fired[0]:] == []  # ... and nothing was written to the scope after the interrupt
+    assert ":TRIG:RUN" not in fake.commands() and fake.trigger_status == "Stop"
+    notes = " ".join(getattr(info.value, "__notes__", []))
+    assert "left STOPPED" in notes and "nothing more was sent" in notes  # the person at the keyboard is told what was left behind
+
+
+def test_an_interrupt_in_a_single_page_fetch_sends_nothing_more_and_does_not_claim_a_stop():
+    fake, s, _ = mk()
+    fired = interrupt_after(fake, ":WAV:DATA?", KeyboardInterrupt)
+    with pytest.raises(KeyboardInterrupt) as info:
+        s.fetch_waveform("C1", points=100)
+    assert fake.commands()[fired[0]:] == [] and ":TRIG:STOP" not in fake.commands() and fake.trigger_status == "Auto"
+    notes = " ".join(getattr(info.value, "__notes__", []))
+    assert "nothing more was sent" in notes and "STOPPED" not in notes and ":WAV:" in notes
+
+
+@pytest.mark.parametrize("where", [":WAV:SOUR C1", ":TRIG:RUN"])
+def test_an_interrupt_during_the_restore_after_a_fetch_ends_the_restore(where):
+    """The fetch itself worked; the Ctrl-C lands in the pointer restore or in the restart. Nothing follows it."""
+    fake, s, _ = mk()
+    real = fake.write
+    seen = []
+    fired = []
+
+    def write(cmd, timeout=None):
+        real(cmd, timeout)
+        seen.append(cmd)
+        # the pointer restore is the SECOND `:WAV:SOUR C1` of the fetch (the first selects the source)
+        if cmd == where and not fired and (where == ":TRIG:RUN" or seen.count(cmd) == 2):
+            fired.append(len(fake.log))
+            raise KeyboardInterrupt()
+
+    fake.write = write
+    with pytest.raises(KeyboardInterrupt) as info:
+        s.fetch_waveform("C1", points=100, max_chunk=40)
+    assert fired and fake.commands()[fired[0]:] == []
+    assert fake.commands().count(":TRIG:RUN") == (1 if where == ":TRIG:RUN" else 0)
+    assert "nothing more was sent" in " ".join(getattr(info.value, "__notes__", []))
+
+
+def test_an_ordinary_exception_that_is_not_silence_still_gets_the_restore_and_the_run(monkeypatch):
+    """The other side of the rule: only silence and interrupts suppress the restart."""
+    fake, s, _ = mk()
+    monkeypatch.setattr(scope_mod, "decode_samples", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("a bug, not the scope")))
+    with pytest.raises(RuntimeError):
+        s.fetch_waveform("C1", points=100, max_chunk=40)
+    assert fake.commands().count(":TRIG:RUN") == 1 and fake.trigger_status == "Auto"
