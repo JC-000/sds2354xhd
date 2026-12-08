@@ -24,7 +24,8 @@ def _build_parser() -> argparse.ArgumentParser:
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("devices", help="list SDS2000X HD scopes on USB without opening them")
     sub.add_parser("idn", help="identify the scope and list its options")
-    sub.add_parser("status", help="full state snapshot as JSON")
+    p = sub.add_parser("status", help="full state snapshot as JSON")
+    p.add_argument("--no-acquisition-check", action="store_true", help="skip the acquisition-liveness check (it waits 0.3 to 3 s)")
     sub.add_parser("errors", help="pop the error queue until it is empty")
     p = sub.add_parser("screenshot", help="save the screen as a PNG")
     p.add_argument("-o", "--output", help="file to write, inside the data directory (default: a new timestamped file there)")
@@ -37,6 +38,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--start", type=int, default=0)
     p.add_argument("--points", type=int)
     p.add_argument("--stop", action="store_true", help="stop the acquisition first (left stopped)")
+    p.add_argument("--no-acquisition-check", action="store_true", help="skip the acquisition-liveness check")
     p.add_argument("--overwrite", action="store_true")
     p = sub.add_parser("self-cal", help="self-calibration in ONE process: start, no traffic for the quiet period, then `*IDN?` and the error "
                                         "queue (blocks 15+ minutes; every input must be disconnected)")
@@ -58,7 +60,7 @@ def _run(args, scope: Scope) -> int:
     if args.cmd == "idn":
         _print({**scope.identify().to_dict(), "options": scope.options()})
     elif args.cmd == "status":
-        _print(scope.snapshot())
+        _print(scope.snapshot(check_acquisition=not args.no_acquisition_check))
     elif args.cmd == "errors":
         _print({"errors": [e.to_dict() for e in scope.errors()]})
     elif args.cmd == "screenshot":
@@ -66,11 +68,12 @@ def _run(args, scope: Scope) -> int:
         print(save_png(png, args.output, args.overwrite))
     elif args.cmd == "waveform":
         wf = scope.fetch_waveform(args.channel, width=args.width, start=args.start, points=args.points,
-                                  stop_first=args.stop)
+                                  stop_first=args.stop, check_acquisition=not args.no_acquisition_check)
         files = save_waveform(wf, args.output, args.format, args.overwrite)
         meta = wf.metadata()
         _print({"source": wf.source, "points": wf.count, "sample_rate_hz": wf.sample_rate,
-                "stats_volts": meta["stats"], "files": files, "warnings": wf.warnings})
+                "stats_volts": meta["stats"], "files": files, "acquiring": wf.acquiring, "live_data": wf.live_data,
+                "warnings": wf.warnings, "notes": wf.notes})
     elif args.cmd == "release-panel":
         _print(scope.release_panel())
     elif args.cmd == "self-cal":

@@ -164,17 +164,20 @@ async def sds_health_check() -> dict[str, Any]:
 
 
 @mcp.tool(annotations=READ_ONLY)
-async def sds_status(channels: list[int] | None = None) -> dict[str, Any]:
+async def sds_status(channels: list[int] | None = None, check_acquisition: bool = True) -> dict[str, Any]:
     """Full state snapshot: acquisition (type, sample rate, memory depth), timebase,
     all four channels (on/off, scale, offset, coupling, bandwidth limit, probe,
     impedance, invert, unit, skew, label), edge trigger (mode, status, source,
     level, slope, coupling, hold-off), measurement mode and DVM/counter on/off, the remote lock (`panel`) and `acquiring`
-    (true / false / "unknown", with `acquiring_note`): whether the scope is really acquiring, judged from its acquisition counter. FALSE
-    means it is running in AUTO but nothing is being acquired (stale or empty screen) even though the trigger status and rates look
-    normal; "unknown" where a flat counter is legitimate (stopped, NORMal/SINGle, sequence, roll, slow timebase).
-    `channels` limits the channel list, e.g. [1, 2]."""
+    (true / false / "unknown", with `acquiring_note`): whether the scope is really acquiring, judged from its acquisition counter. TRUE
+    only if the counter rose. FALSE only if it stayed at 0 through a long wait while running in AUTO at a fast timebase (nothing is
+    acquired: stale or empty screen even though the trigger status and rates look normal). "unknown" everywhere else: stopped, a setting
+    changed moments ago, NORMal/SINGle, sequence, roll, AVERage/ERES/peak, a math function, a slow timebase (20 ms/div and up), a counter
+    that went down, and a counter that is flat at a NON-ZERO value (it may have reached its cap).
+    `channels` limits the channel list, e.g. [1, 2]. `check_acquisition=false` skips the acquisition check (it costs a wait of 0.3 to
+    3 s the first time and is reused for 15 s while nothing changes)."""
     def act(s: Scope):
-        snap = s.snapshot()
+        snap = s.snapshot(check_acquisition=check_acquisition)
         if channels is not None:
             snap["channels"] = [c for c in snap["channels"] if c["channel"] in channels]
         return snap
@@ -328,6 +331,7 @@ async def sds_measure(
                              description="Measurement items, e.g. PKPK MAX MIN MEAN RMS FREQ PER DUTY RISE FALL"),
     enable: bool = Field(default=False, description="Switch measurement on for the read if it is off (and off again)"),
     leave_on: bool = Field(default=False, description="Leave the items switched on (on the screen) afterwards"),
+    check_acquisition: bool = Field(default=True, description="Check that the scope is acquiring and flag the values if it is not"),
 ) -> dict[str, Any]:
     """Read scope measurements (simple measurement mode) of a channel, which must
     be on. Refuses if measurement is switched off unless enable=true (a value
@@ -336,8 +340,8 @@ async def sds_measure(
     user already had on the screen is switched off too); the simple-measurement
     source is switched to `source` for the reads and put back.
     A value the scope cannot compute is null; `raw` has the scope's text.
-    Also returned: `acquiring` (true / false / "unknown": whether the scope is really acquiring, judged from its acquisition counter; FALSE
-    means it is running in AUTO but nothing is acquired, so the values are not live: `settled` is then false and a note says why),
+    Also returned: `acquiring` (true / false / "unknown", as in sds_status; FALSE means the counter stayed at 0 while running in AUTO, so
+    the values are not live: `settled` is then false and a note says why; a flat non-zero counter is only "unknown"),
     `settled` and `evidence` (see docs/mcp-tools.md: only changes made through this driver are known; front-panel changes are
     invisible), and `off_screen_or_stale`: voltage values that do not fit the current screen range, either legitimately off screen or stale
     after a range change; the number is always returned as read, never dropped or altered. If the settle state cannot be used (unwritable or
@@ -346,7 +350,8 @@ async def sds_measure(
     OVSN FPRE OVSP RPRE PER FREQ TMAX TMIN PWID NWID DUTY NDUTY WID NBWID DELAY
     TIMEL RISE FALL RISE20T80 FALL80T20 CCJ PAREA NAREA AREA ABSAREA CYCLES
     REDGES FEDGES EDGES PPULSES NPULSES PACAREA NACAREA ACAREA ABSACAREA."""
-    return await _run(lambda s: s.measure(source, items, enable=enable, leave_on=leave_on))
+    return await _run(lambda s: s.measure(source, items, enable=enable, leave_on=leave_on,
+                                                check_acquisition=check_acquisition))
 
 
 @mcp.tool(annotations=SAFE_CHANGE)
@@ -748,9 +753,12 @@ async def sds_waveform(
     format: Literal["csv", "npy"] = "csv",
     preview_points: int = Field(default=0, ge=0, le=500, description="Also return up to this many [time, volts] pairs"),
     stop_first: bool = Field(default=False, description="Stop the acquisition first (it is left stopped)"),
+    check_acquisition: bool = Field(default=True, description="Check that the scope is acquiring and say so in the result (acquiring, live_data)"),
 ) -> dict[str, Any]:
-    """Read a channel's waveform memory. If the scope is running in AUTO but not acquiring (its acquisition counter is flat) a warning in `warnings` says the
-    memory is not live data; the read goes ahead. The samples are saved to a file
+    """Read a channel's waveform memory. The result has `acquiring` and `live_data` at the top level (see sds_status; `live_data: false` means the
+    scope was running but not acquiring, so the record may be old). A multi-page read of a RUNNING acquisition stops it for the read and
+    sets it running again (pages of a running acquisition can come from different acquisitions); a single-page read goes ahead with a
+    note. A read of a running acquisition within 5 s of a memory-depth change is refused (a suspect, not a finding: wait or use stop_first). The samples are saved to a file
     (CSV of time and volts, or NPY of raw codes, each with a JSON metadata file)
     and never returned inline: the result has the file paths, sample count and
     rate, time and voltage scaling, min/max/mean/rms/peak-to-peak and an
@@ -761,13 +769,14 @@ async def sds_waveform(
         resolve_output(path, f"waveform-{source}", format)  # refuse a bad path before reading
         limit = CSV_MAX_POINTS if format == "csv" else None
         wf = s.fetch_waveform(source, width=width, start=start, points=points, stop_first=stop_first,
-                              max_points=limit)
+                              max_points=limit, check_acquisition=check_acquisition)
         files = save_waveform(wf, path, format)
         meta = wf.metadata()
         out = {
             "source": wf.source, "width": wf.width, "points": wf.count, "start_index": wf.start,
             "sample_rate_hz": wf.sample_rate, "dt_s": wf.dt, "t0_s": wf.t0,
-            "stats_volts": meta["stats"], "files": files, "warnings": wf.warnings, "notes": wf.notes,
+            "stats_volts": meta["stats"], "files": files, "acquiring": wf.acquiring, "live_data": wf.live_data,
+            "warnings": wf.warnings, "notes": wf.notes,
         }
         if preview_points:
             out["preview"] = {"columns": ["time_s", "volts"], "rows": wf.preview(preview_points)}

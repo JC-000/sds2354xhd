@@ -254,6 +254,10 @@ class FakeScope(Transport):
         # DEAD ACQUISITION (observed for hours on the real unit): every status and setting looks normal, but nothing is acquired: the
         # counter is flat at 0, a run leaves the status at `Arm`, and a forced or single trigger never completes. It survives a reset.
         self.acq_dead = False
+        # The counter may SATURATE: it read 9644 on a live unit, the same number `:HISTory:FRAMe?` read later. The fake caps it, so a healthy,
+        # long-running fake reads flat at the cap. `numacq_script`: the next replies, first to last (tests: a restart, a reset).
+        self.numacq_cap = 9644
+        self.numacq_script: list[int] = []
         # Self-calibration model (measured: the command is accepted with no reply, the unit is then silent for minutes, answers again
         # while its "Self Cal finished" dialog is still up, with the error queue empty and no setting changed). `selfcal_s`: how long
         # it is busy (inf: never comes back). `selfcal_mode`: "silent" (bulk-OUT accepted and queued, nothing answered) or "nak"
@@ -388,12 +392,13 @@ class FakeScope(Transport):
         leave `*ESE`, the `:WAV:*` readout pointers, the display and the language alone; recall
         default also switches the buzzer off."""
         keep = {k: v for k, v in self.state.items() if k.startswith("WAVeform:")}
-        ese, log, replies, dead = self.ese, self.log, self.replies, self.acq_dead
+        ese, log, replies, dead, vt = self.ese, self.log, self.replies, self.acq_dead, self._vt
         self.__init__(points=self._points_fixed, idn=self.idn, page_cap=self.page_cap,
                       byte_order_command=self.byte_order_command, ese_supported=self.ese_supported)
         self.state.update(keep)
         self.ese, self.log, self.replies = ese, log, replies
         self.acq_dead = dead
+        self._vt = vt  # a reset does not turn the clock back
         if buzzer is not None:
             self.state["SYSTem:BUZZer"] = buzzer
 
@@ -482,6 +487,7 @@ class FakeScope(Transport):
             return None
         if header_matches("TRIGger:RUN", mnemonics) and not is_query:
             self.trigger_status = "Arm" if self.acq_dead else "Auto"
+            self.numacq = 0  # measured: it reads 0 after a run
             return None
         if header_matches("TRIGger:STOP", mnemonics) and not is_query:
             self.trigger_status = "Stop"
@@ -506,10 +512,12 @@ class FakeScope(Transport):
                 return (_f(self._stale[0]) + "\n").encode()
             return (_f(self._model()[0]) + "\n").encode()
         if header_matches("ACQuire:NUMACq", mnemonics) and is_query:
+            if self.numacq_script:
+                return f"{self.numacq_script.pop(0)}\n".encode()
             if self.acq_dead:
                 return b"0\n"
             if self.trigger_status not in ("Stop", "FStop"):
-                self.numacq += 1
+                self.numacq = min(self.numacq + 1, self.numacq_cap)
             return f"{self.numacq}\n".encode()
         if header_matches("PRINt", mnemonics) and is_query:
             return self.png + b"\n" if args.upper() == "PNG" else self._undefined(command, is_query)

@@ -1,7 +1,8 @@
-"""Acquisition liveness: `acquiring: true | false | "unknown"` from two reads of `:ACQuire:NUMAcq?`.
+"""Acquisition liveness: `acquiring: true | false | "unknown"` from the acquisition counter.
 
 Observed on the real unit for hours: trigger status Auto (Arm after a stop/run), normal sample rate and points, settings accepted, yet no
-trace and a flat counter. The fake models it (`acq_dead`)."""
+trace and a counter flat at 0. The counter may also SATURATE on a healthy unit (it read 9644 once, the same number as the history-frame
+count), so a flat NON-ZERO counter is never "dead". The fake models both (`acq_dead`, `numacq_cap`)."""
 
 import asyncio
 import json
@@ -10,8 +11,10 @@ from contextlib import contextmanager
 import pytest
 
 import siglent_sds2354xhd.mcp_server as srv
+import siglent_sds2354xhd.scope as scope_mod
 from fake_scope import FakeScope
 from siglent_sds2354xhd import liveness
+from siglent_sds2354xhd.errors import ScopeError
 from siglent_sds2354xhd.scope import Scope
 
 
@@ -21,24 +24,53 @@ def mk(dead=False, **state):
     for k, v in state.items():
         fake.state[k.replace("__", ":")] = v
     slept = []
-    s = Scope(fake, sleep=slept.append, liveness_timeout=0.01)
+
+    def sleep(x):
+        slept.append(x)
+        fake.advance(x)
+
+    s = Scope(fake, sleep=sleep, wallclock=fake.now, monoclock=fake.now, liveness_timeout=0.01)
+    fake.advance(100)  # no driver change is "recent" at the start
     return fake, s, slept
 
 
-def test_a_running_scope_is_acquiring():
+# ------------------------------------------------------------------------------------------ the verdicts
+def test_a_rising_counter_is_acquiring():
     fake, s, slept = mk()
     out = s.acquisition_liveness()
-    assert out["acquiring"] is True and out["numacq"][1] != out["numacq"][0] and "moved" in out["note"]
+    assert out["acquiring"] is True and out["numacq"][1] > out["numacq"][0] and "rose" in out["note"]
     assert slept == [liveness.MIN_INTERVAL_S]  # 1 us/div: the minimum interval
 
 
-def test_a_dead_acquisition_with_every_label_normal_is_called_not_acquiring():
-    fake, s, slept = mk(dead=True)
-    # everything else a status tool used to look at is normal
-    assert s.trigger_status() == "Auto" and s.acquisition().sample_rate == 2e9 and s.acquisition().points == 20000
+def test_a_flat_non_zero_counter_may_be_a_cap_and_is_never_called_dead():
+    fake, s, slept = mk()
+    fake.numacq = fake.numacq_cap  # a healthy unit that has reached the cap
     out = s.acquisition_liveness()
-    assert out["acquiring"] is False and out["numacq"] == [0, 0] and out["trigger_status"] == "Auto"
-    assert "NOT ACQUIRING" in out["note"] and "still looked normal" in out["note"] and "person at the instrument" in out["note"]
+    assert out["acquiring"] == "unknown" and "cap" in out["note"] and "9644" in out["note"] and "NOT ACQUIRING" not in out["note"]
+    assert out["numacq"] == [9644, 9644] and len(slept) == 1  # no extra wait either: nothing more to learn
+
+
+def test_flat_at_zero_through_the_whole_wait_in_auto_at_a_fast_timebase_is_not_acquiring():
+    fake, s, slept = mk(dead=True)
+    assert s.trigger_status() == "Auto" and s.acquisition().sample_rate == 2e9 and s.acquisition().points == 20000  # all normal
+    out = s.acquisition_liveness()
+    assert out["acquiring"] is False and out["numacq"] == [0, 0, 0] and out["trigger_status"] == "Auto"
+    assert "NOT ACQUIRING (on current evidence)" in out["note"] and "climbs from 0" in out["note"] and "person at the instrument" in out["note"]
+    assert slept == [liveness.MIN_INTERVAL_S, liveness.extra_wait_for(20_000_000)]  # 20M: 2 s + 4 s
+
+
+def test_a_counter_that_is_still_zero_after_the_first_wait_but_rises_in_the_longer_one_is_acquiring():
+    fake, s, slept = mk()
+    fake.numacq_script = [0, 0, 7]
+    out = s.acquisition_liveness()
+    assert out["acquiring"] is True and "restarting" in out["note"] and out["numacq"] == [0, 0, 7]
+
+
+def test_a_counter_that_goes_down_is_a_reset_not_activity():
+    fake, s, slept = mk()
+    fake.numacq_script = [9644, 0]
+    out = s.acquisition_liveness()
+    assert out["acquiring"] == "unknown" and "DOWN" in out["note"]
 
 
 def test_after_stop_and_run_the_dead_unit_shows_arm_and_is_still_not_acquiring():
@@ -47,7 +79,8 @@ def test_after_stop_and_run_the_dead_unit_shows_arm_and_is_still_not_acquiring()
     assert s.acquisition_liveness()["acquiring"] == "unknown"  # stopped: nothing to check
     s.run()
     assert fake.trigger_status == "Arm"
-    assert s.acquisition_liveness()["acquiring"] is False  # Arm in AUTO with a flat counter
+    fake.advance(10)
+    assert s.acquisition_liveness()["acquiring"] is False  # Arm in AUTO with a counter that stays at 0
 
 
 def test_a_forced_trigger_never_completes_on_the_dead_unit_but_does_on_a_live_one():
@@ -62,101 +95,247 @@ def test_a_forced_trigger_never_completes_on_the_dead_unit_but_does_on_a_live_on
 def test_stopped_is_unknown_and_reads_the_counter_once_without_waiting():
     fake, s, slept = mk()
     s.stop()
+    fake.advance(10)
     out = s.acquisition_liveness()
     assert out["acquiring"] == "unknown" and len(out["numacq"]) == 1 and slept == [] and "stopped" in out["note"]
 
 
-@pytest.mark.parametrize("setup,why", [
-    ({"TRIGger:MODE": "NORMal"}, "trigger mode NORMAL"),
-    ({"TRIGger:MODE": "SINGle"}, "trigger mode SINGLE"),
-    ({"ACQuire:SEQuence": True}, "sequence mode"),
+@pytest.mark.parametrize("setup,word", [
+    ({"TRIGger:MODE": "NORMal"}, "NORMAL"),
+    ({"TRIGger:MODE": "SINGle"}, "SINGLE"),
+    ({"ACQuire:SEQuence": True}, "sequence"),
+    ({"TIMebase:SCALe": 0.02}, "slow timebase"),
     ({"TIMebase:SCALe": 0.5}, "slow timebase"),
+    ({"ACQuire:TYPE": "AVERage,16"}, "average"),
+    ({"ACQuire:TYPE": "ERES,1.0"}, "eres"),
+    ({"ACQuire:TYPE": "PEAK"}, "peak"),
+    ({"ACQuire:MODE": "ROLL"}, "roll"),
+    ({"FUNCtion1": True}, "math"),
 ])
-def test_where_a_flat_counter_is_legitimate_the_answer_is_unknown_never_false(setup, why):
+def test_where_a_flat_counter_is_legitimate_the_answer_is_unknown_never_false(setup, word):
     fake, s, slept = mk(dead=True)
     for k, v in setup.items():
         fake.state[k] = v
     out = s.acquisition_liveness()
-    assert out["acquiring"] == "unknown" and "cannot tell" in out["note"] and why.split()[0].lower() in out["note"].lower(), out
+    assert out["acquiring"] == "unknown" and "cannot tell" in out["note"] and word.lower() in out["note"].lower(), out
 
 
-def test_roll_mode_is_unknown():
+def test_roll_by_the_trigger_status_is_unknown():
     fake, s, slept = mk(dead=True)
     fake.trigger_status = "Roll"
     assert s.acquisition_liveness()["acquiring"] == "unknown"
 
 
-def test_an_advancing_counter_is_true_in_every_mode():
-    fake, s, slept = mk(**{"TRIGger__MODE": "NORMal"})
-    assert s.acquisition_liveness()["acquiring"] is True
+def test_just_below_the_slow_threshold_a_dead_unit_is_still_called_dead():
+    fake, s, slept = mk(dead=True, **{"TIMebase__SCALe": 0.01})
+    assert s.acquisition_liveness()["acquiring"] is False
 
 
-@pytest.mark.parametrize("tdiv,expected", [(1e-6, 0.3), (1e-3, 0.3), (0.02, 0.5), (0.1, 2.5), (0.15, 3.0)])
-def test_the_interval_scales_with_the_timebase_and_is_clamped(tdiv, expected):
+def test_a_setting_changed_moments_ago_is_unknown_because_the_counter_restarts_with_it():
+    fake, s, slept = mk(dead=True)
+    s.set_channel(1, scale=0.5)
+    out = s.acquisition_liveness()
+    assert out["acquiring"] == "unknown" and "moments ago" in out["note"] and slept == []
+
+
+@pytest.mark.parametrize("tdiv,first_wait", [(1e-6, 0.3), (1e-3, 0.3), (0.01, 0.3), (0.0004, 0.3)])
+def test_the_first_wait_scales_with_the_timebase_and_is_clamped(tdiv, first_wait):
     fake, s, slept = mk(**{"TIMebase__SCALe": tdiv})
     s.acquisition_liveness()
-    assert slept == [pytest.approx(expected)]
+    assert slept[0] == pytest.approx(first_wait)
+    assert liveness.interval_for(0.1) == 2.5 and liveness.interval_for(1.0) == 3.0
+
+
+@pytest.mark.parametrize("depth,extra", [("20M", 6.0), ("2M", 2.4), ("200k", 2.04), ("10k", 2.002)])
+def test_the_longer_second_wait_scales_with_the_memory_depth(depth, extra):
+    fake, s, slept = mk(dead=True, **{"ACQuire:MDEPth": depth})
+    s.acquisition_liveness()
+    assert slept[1] == pytest.approx(extra)
+
+
+# ------------------------------------------------------------------------------------------ cost: the verdict is cached
+def test_a_verdict_is_reused_until_a_setting_changes_or_it_is_too_old_and_a_false_is_always_rechecked():
+    fake, s, slept = mk()
+    s.acquisition_liveness()
+    n = len(slept)
+    out = s.acquisition_liveness()
+    assert out["cached"] is True and len(slept) == n  # no second wait
+    s.set_channel(1, scale=0.5)
+    fake.advance(10)
+    assert "cached" not in s.acquisition_liveness() and len(slept) == n + 1  # a change invalidated it
+    fake.advance(liveness.CACHE_S + 1)
+    assert "cached" not in s.acquisition_liveness()  # too old
+
+
+def test_a_false_verdict_is_never_cached_it_is_rechecked_every_time():
+    fake, s, slept = mk(dead=True)
+    assert s.acquisition_liveness()["acquiring"] is False
+    m = len(slept)
+    again = s.acquisition_liveness()
+    assert again["acquiring"] is False and "cached" not in again and len(slept) > m
+
+
+def test_the_cache_is_shared_by_the_scope_objects_of_one_process():
+    fake, s, slept = mk()
+    s.acquisition_liveness()
+    s2 = Scope(fake, sleep=slept.append, wallclock=fake.now, monoclock=fake.now, liveness_timeout=0.01)
+    assert s2.acquisition_liveness()["cached"] is True
 
 
 # ------------------------------------------------------------------------------------------ where it is exposed
-def test_snapshot_and_health_carry_acquiring_and_a_plain_note():
+def test_snapshot_carries_acquiring_and_the_flag_turns_it_off_but_health_does_not_carry_it():
     fake, s, _ = mk(dead=True)
-    snap, h = s.snapshot(), s.health()
-    for out in (snap, h):
-        assert out["acquiring"] is False and "NOT ACQUIRING" in out["acquiring_note"] and out["acquisition_check"]["numacq"] == [0, 0]
-    fake2, s2, _ = mk()
-    assert s2.snapshot()["acquiring"] is True and s2.health()["acquiring"] is True
+    snap = s.snapshot()
+    assert snap["acquiring"] is False and "NOT ACQUIRING" in snap["acquiring_note"] and snap["acquisition_check"]["numacq"] == [0, 0, 0]
+    n = len(fake.commands())
+    off = s.snapshot(check_acquisition=False)
+    assert off["acquiring"] == "unknown" and "not checked" in off["acquiring_note"]
+    assert ":ACQ:NUMACq?" not in fake.commands()[n:]
+    h = s.health()
+    assert "acquiring" not in h and "acquisition_check" not in h  # the latch-recovery path stays minimal
 
 
-def test_measure_flags_its_values_when_the_scope_is_not_acquiring_and_keeps_the_numbers():
+def test_measure_flags_its_values_only_when_the_verdict_is_false_and_keeps_the_numbers():
     fake, s, _ = mk(dead=True)
     out = s.measure("C1", ["PKPK"], enable=True)
     assert out["acquiring"] is False and out["settled"] is False and out["values"]["PKPK"] is not None
     assert "not acquiring" in out["evidence"] and any("NOT ACQUIRING" in n for n in out["notes"])
     ok = mk()[1].measure("C1", ["PKPK"], enable=True)
     assert ok["acquiring"] is True and ok["settled"] is True
+    capped, sc, _ = mk()
+    capped.numacq = capped.numacq_cap  # a healthy unit with a saturated counter: the values are NOT flagged
+    flat = sc.measure("C1", ["PKPK"], enable=True)
+    assert flat["acquiring"] == "unknown" and flat["settled"] is True
     skipped = mk(dead=True)[1].measure("C1", ["PKPK"], enable=True, check_acquisition=False)
     assert skipped["acquiring"] == "unknown" and skipped["settled"] is True
 
 
-def test_fetch_waveform_flags_the_result_when_the_scope_is_not_acquiring():
-    fake, s, _ = mk(dead=True)
-    wf = s.fetch_waveform("C1", points=100)
-    assert wf.count == 100 and any("NOT ACQUIRING" in w for w in wf.warnings)
-    assert not any("NOT ACQUIRING" in w for w in mk()[1].fetch_waveform("C1", points=100).warnings)
-    # stop_first: stopped on purpose, so nothing to flag (and no counter reads at all)
-    f2, s2, _ = mk(dead=True)
-    wf2 = s2.fetch_waveform("C1", points=100, stop_first=True)
-    assert not any("NOT ACQUIRING" in w for w in wf2.warnings) and ":ACQ:NUMACq?" not in f2.commands()
-
-
 def test_a_check_that_fails_is_unknown_and_never_breaks_the_call_it_guards(monkeypatch):
-    from siglent_sds2354xhd.errors import ScopeError
-
     fake, s, _ = mk()
-    monkeypatch.setattr(Scope, "acquisition_liveness", lambda self: (_ for _ in ()).throw(ScopeError("boom")))
+    monkeypatch.setattr(Scope, "acquisition_liveness", lambda self, use_cache=True: (_ for _ in ()).throw(ScopeError("boom")))
     out = s.measure("C1", ["PKPK"], enable=True)
     assert out["acquiring"] == "unknown" and out["values"]["PKPK"] is not None
     assert s.snapshot()["acquiring"] == "unknown"
 
 
-def test_the_mcp_tools_show_it(monkeypatch):
-    fake = FakeScope()
-    fake.acq_dead = True
+# ------------------------------------------------------------------------------------------ the fetch
+def test_the_fetch_result_says_acquiring_and_live_data_at_the_top_level():
+    fake, s, _ = mk(dead=True)
+    wf = s.fetch_waveform("C1", points=100)
+    assert wf.acquiring is False and wf.live_data is False and any("NOT ACQUIRING" in w for w in wf.warnings)
+    assert wf.metadata()["acquiring"] is False and wf.metadata()["live_data"] is False
+    live = mk()[1].fetch_waveform("C1", points=100)
+    assert live.acquiring is True and live.live_data is True and not any("NOT ACQUIRING" in w for w in live.warnings)
+    f3, s3, _ = mk(dead=True)
+    stopped = s3.fetch_waveform("C1", points=100, stop_first=True)  # stopped on purpose: nothing to flag, no counter read
+    assert stopped.acquiring == "unknown" and stopped.live_data is None and ":ACQ:NUMACq?" not in f3.commands()
 
-    @contextmanager
-    def connect(**kw):
-        yield Scope(fake, sleep=lambda s: None, liveness_timeout=0.01)
 
-    monkeypatch.setattr(srv, "connect", connect)
-    monkeypatch.setattr(srv, "_unresponsive", None)
-    call = lambda name, args: json.loads(asyncio.run(srv.mcp.call_tool(name, args)).content[0].text)  # noqa: E731
-    assert call("sds_status", {})["acquiring"] is False
-    assert call("sds_health_check", {})["acquiring"] is False
-    assert call("sds_measure", {"enable": True, "items": ["PKPK"]})["acquiring"] is False
+def test_a_multi_page_fetch_of_a_running_acquisition_stops_it_and_sets_it_running_again():
+    fake, s, _ = mk()
+    assert fake.trigger_status == "Auto"
+    wf = s.fetch_waveform("C1", points=100, max_chunk=40)  # three pages
+    cmds = fake.commands()
+    assert cmds.count(":TRIG:STOP") == 1 and cmds.count(":TRIG:RUN") == 1 and cmds.index(":TRIG:STOP") < cmds.index(":WAV:DATA?") < cmds.index(":TRIG:RUN")
+    assert fake.trigger_status == "Auto" and wf.count == 100
+    assert any("3 pages" in n and "stopped for the fetch" in n for n in wf.notes)
+
+
+def test_a_multi_page_fetch_of_a_stopped_acquisition_does_not_touch_the_run_state():
+    fake, s, _ = mk()
+    s.stop()
+    fake.advance(10)
+    wf = s.fetch_waveform("C1", points=100, max_chunk=40)
+    assert ":TRIG:RUN" not in fake.commands() and fake.trigger_status == "Stop" and wf.count == 100
+
+
+def test_a_single_page_fetch_of_a_running_acquisition_goes_ahead_with_a_note():
+    fake, s, _ = mk()
+    wf = s.fetch_waveform("C1", points=100)
+    assert ":TRIG:STOP" not in fake.commands() and any("single page" in n for n in wf.notes)
+
+
+def test_a_running_fetch_right_after_a_depth_change_is_refused_with_the_reason_and_nothing_is_read():
+    fake, s, _ = mk()
+    s.set_acquisition(memory_depth="2M")
+    n = len(fake.commands())
+    with pytest.raises(ScopeError, match="depth was changed .* ago.*leading \\(unproven\\) suspect.*stop_first"):
+        s.fetch_waveform("C1", points=100)
+    assert not any(c.startswith(":WAV:") for c in fake.commands()[n:])
+
+
+def test_the_depth_change_is_remembered_across_scope_objects_like_one_shot_mcp_calls():
+    fake, s, _ = mk()
+    s.set_acquisition(memory_depth="2M")
+    fake.advance(2)
+    other = Scope(fake, sleep=fake.advance, wallclock=fake.now, monoclock=fake.now, liveness_timeout=0.01)  # a new call, a new Scope
+    with pytest.raises(ScopeError, match="depth was changed"):
+        other.fetch_waveform("C1", points=100)
+
+
+def test_the_refusal_ends_after_five_seconds_and_does_not_apply_to_a_stopped_acquisition_or_stop_first():
+    fake, s, _ = mk()
+    s.set_acquisition(memory_depth="2M")
+    s.stop()
+    assert s.fetch_waveform("C1", points=100).count == 100  # stopped: fine at once
+    s.run()
+    with pytest.raises(ScopeError, match="depth was changed"):
+        s.fetch_waveform("C1", points=100)
+    assert s.fetch_waveform("C1", points=100, stop_first=True).count == 100  # stop_first: fine
+    s.run()
+    fake.advance(liveness_after := 5.1)
+    assert s.fetch_waveform("C1", points=100).count == 100
+
+
+@pytest.mark.parametrize("op", ["reset", "recall_factory_default"])
+def test_a_reset_or_factory_default_counts_as_a_depth_change(op):
+    fake, s, _ = mk()
+    getattr(s, op)(confirm=True)
+    with pytest.raises(ScopeError, match="depth was changed"):
+        s.fetch_waveform("C1", points=100)
 
 
 def test_the_dead_state_survives_a_factory_default_in_the_fake_as_it_did_on_the_unit():
     fake, s, _ = mk(dead=True)
     s.recall_factory_default(confirm=True)
+    fake.advance(10)
     assert fake.acq_dead and s.acquisition_liveness()["acquiring"] is False
+
+
+# ------------------------------------------------------------------------------------------ MCP and CLI
+@pytest.fixture
+def tools(monkeypatch):
+    fake = FakeScope()
+
+    @contextmanager
+    def connect(**kw):
+        s = Scope(fake, sleep=fake.advance, wallclock=fake.now, monoclock=fake.now, liveness_timeout=0.01)
+        yield s
+
+    monkeypatch.setattr(srv, "connect", connect)
+    monkeypatch.setattr(srv, "_unresponsive", None)
+    fake.advance(100)
+    return fake
+
+
+def call(name, args):
+    return json.loads(asyncio.run(srv.mcp.call_tool(name, args)).content[0].text)
+
+
+def test_the_mcp_tools_show_it_and_expose_the_flag(tools):
+    tools.acq_dead = True
+    assert call("sds_status", {})["acquiring"] is False
+    assert call("sds_status", {"check_acquisition": False})["acquiring"] == "unknown"
+    assert call("sds_measure", {"enable": True, "items": ["PKPK"]})["acquiring"] is False
+    assert call("sds_measure", {"enable": True, "items": ["PKPK"], "check_acquisition": False})["acquiring"] == "unknown"
+    w = call("sds_waveform", {"points": 50})
+    assert w["acquiring"] is False and w["live_data"] is False and any("NOT ACQUIRING" in x for x in w["warnings"])
+    assert "acquiring" not in call("sds_health_check", {})
+
+
+def test_the_cli_has_the_flag():
+    from siglent_sds2354xhd.cli import _build_parser
+
+    assert _build_parser().parse_args(["status", "--no-acquisition-check"]).no_acquisition_check
+    assert _build_parser().parse_args(["waveform", "C1", "--no-acquisition-check"]).no_acquisition_check
+    assert not _build_parser().parse_args(["status"]).no_acquisition_check

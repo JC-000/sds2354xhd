@@ -135,6 +135,7 @@ def test_set_acquisition_reports_unsettled_and_fetch_refuses_to_size_pages_from_
     st = s.set_acquisition(memory_depth="2M")
     assert st.settled is False and "do not (yet) agree" in st.notes[0] and st.to_dict()["settled"] is False
     n = len(fake.commands())
+    fake.trigger_status = "Stop"  # (a fetch on a RUNNING acquisition right after a depth change is refused for its own reason)
     with pytest.raises(ScopeError, match="do not agree"):
         s.fetch_waveform("C1", points=10)
     assert not any(c.startswith(":WAV:DATA?") for c in fake.commands()[n:])
@@ -145,6 +146,7 @@ def test_fetch_after_a_settled_change_uses_the_settled_values():
     s.set_timebase(scale=1e-3)
     fake.stale_reads = 3
     s.set_acquisition(memory_depth="2M")
+    fake.trigger_status = "Stop"
     wf = s.fetch_waveform("C1", points=10)
     assert wf.sample_rate == 2e8 and wf.dt == pytest.approx(5e-9)
 
@@ -224,5 +226,6 @@ def test_previous_source_that_is_off_is_one_informational_note_not_a_warning():
     fake, s = mk()
     fake.state["WAVeform:SOURce"] = "C2"
     wf = s.fetch_waveform("C1", points=10)
-    assert wf.warnings == [] and len(wf.notes) == 1 and "left at C1" in wf.notes[0]
+    assert wf.warnings == [] and "left at C1" in wf.notes[0]
+    assert [n for n in wf.notes if "left at C1" not in n] == [wf.notes[1]] and "single page" in wf.notes[1]
     assert wf.metadata()["notes"] == wf.notes

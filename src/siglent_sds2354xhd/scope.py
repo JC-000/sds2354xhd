@@ -31,7 +31,7 @@ import secrets
 import time
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
-from typing import Callable, ClassVar, Iterator
+from typing import Any, Callable, ClassVar, Iterator
 
 from .blocks import extract_png, parse_block
 from .errors import (WriteTimeout, hang_guidance, BlockError, CommandRejected, InstrumentUnresponsive, NoReply, NotAllowed, NotConfirmed,
@@ -81,6 +81,10 @@ DEPTHS_FAST = ("20k", "200k", "2M", "20M")  # one channel, or C1+C3, C2+C4, C1+C
 DEPTHS_SLOW = ("10k", "100k", "1M", "10M")  # C1+C2, C3+C4, or three or four channels: 1 GSa/s per channel
 FAST_PAIRS = ((1, 3), (2, 4), (1, 4), (2, 3))
 ACQ_SETTLE_S = 3.0  # :ACQ:SRAT? / :ACQ:POIN? lag a depth change by 1-1.5 s even after *OPC? (38 of 48 cases)
+# A fetch on a RUNNING acquisition this soon after a memory-depth change is refused. The reason is a suspicion, not a finding: the unit was last
+# seen acquiring just before a batch (timebase, depth 2M, a 100-point fetch while running, depth 20M, another fetch, timebase) and was found not
+# acquiring a few seconds later. Revise or drop this when the cause is known (docs/protocol-notes.md, "Dead acquisition").
+RUNNING_FETCH_AFTER_DEPTH_S = 5.0
 RECENT_CHANGE_S = 5.0  # a setting changed by this driver less than this long ago may not have reached the readings yet
 MEASURE_LAG_WINDOW_S = 10.0  # after a change the readout can lag for several seconds (stale for 8 s in one experiment)
 MEASURE_REREAD_S = 0.4  # a second read this long after the first: values that do not change between reads are not evidence of freshness
@@ -773,6 +777,26 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
         age = self._change_age()
         return age is not None and age < within
 
+    def _note_depth_change(self) -> None:
+        """Remember (in this process and in the shared state, so the next MCP call or CLI run sees it) that the memory depth is being
+        changed now. Recorded BEFORE the change is sent, like every other mark."""
+        now = self.wallclock()
+        _PROCESS_STATE["depth_at"] = now
+        self._state().update(depth_at=now)
+
+    def _depth_change_age(self) -> float | None:
+        """Seconds since the last known memory-depth change; None if none is known. The absolute difference is used, so a clock that
+        stepped back reads as recent."""
+        now = self.wallclock()
+        ages = []
+        if isinstance(_PROCESS_STATE.get("depth_at"), (int, float)):
+            ages.append(abs(now - _PROCESS_STATE["depth_at"]))
+        status, data = self._state().read()
+        d = data.get("depth_at") if status == "ok" else None
+        if isinstance(d, (int, float)) and not isinstance(d, bool) and math.isfinite(d):
+            ages.append(abs(now - d))
+        return min(ages) if ages else None
+
     def _run_recent(self, within: float = 30.0) -> bool:
         status, data = self._state().read()
         if status == "bad":
@@ -1035,9 +1059,11 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
             cmds.append(f":ACQ:SEQ:COUN {int(sequence_count)}")
         if sequence is not None:
             cmds.append(f":ACQ:SEQ {onoff(sequence)}")
+        depth_changed = any(c.startswith(":ACQ:MDEP") for c in cmds)
+        if depth_changed:
+            self._note_depth_change()
         for c in cmds:
             self.slow_write(c) if c in slow else self.write(c)
-        depth_changed = any(c.startswith(":ACQ:MDEP") for c in cmds)
         settled = self._settle_acquisition() if depth_changed else True
         state = self.acquisition()
         if not settled:
@@ -1397,10 +1423,23 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
         saved: dict[str, str] = {}
         warnings: list[str] = []
         notes: list[str] = []
-        if check_acquisition and not stop_first:
-            lv = self._liveness_or_unknown()
-            if lv["acquiring"] is False:  # flagged, not refused: the record in memory can still be read, but it is not live data
-                warnings.append(lv["note"])
+        acquiring: Any = "unknown"
+        was_running = False
+        stopped_by_us = False
+        if not stop_first:
+            was_running = self.trigger_status().strip().lower() not in ("stop", "fstop")
+            age = self._depth_change_age()
+            if was_running and age is not None and age < RUNNING_FETCH_AFTER_DEPTH_S:
+                raise ScopeError(
+                    f"refused: the memory depth was changed {age:.1f} s ago and the acquisition is still running. A fetch on a running "
+                    f"acquisition within {RUNNING_FETCH_AFTER_DEPTH_S:g} s of a depth change is the leading (unproven) suspect for the "
+                    "acquisition that stopped on this unit a few seconds after exactly that sequence. Wait, or pass stop_first=true "
+                    "(it stops the acquisition and leaves it stopped).")
+            if check_acquisition:
+                lv = self._liveness_or_unknown()
+                acquiring = lv["acquiring"]
+                if acquiring is False:  # flagged, not refused: the record in memory can be read, but it is not live data
+                    warnings.append(lv["note"])
         if restore:
             # `:WAV:BYT?` answers (measured on hardware), so byte order is restored too
             saved = {k: self.query(f":WAV:{k}?").strip() for k in ("SOUR", "WIDT", "STAR", "POIN", "INT", "BYT")}
@@ -1428,6 +1467,15 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
                 raise ScopeError(f"{want} points requested, more than the limit of {max_points}: "
                                  "ask for fewer points or another format")
             chunk = max(1, min(maxp, max_chunk, want))
+            if was_running and want > chunk:
+                # each `:WAV:DATA?` page reads whatever record is current: on a running acquisition pages from different acquisitions
+                # would be spliced together. Stop for the fetch and set it running again afterwards.
+                self.stop()
+                stopped_by_us = True
+                notes.append(f"the acquisition was running and the fetch needs {-(-want // chunk)} pages, so it was stopped for the fetch "
+                             "and set running again afterwards (pages of a running acquisition can come from different acquisitions)")
+            elif was_running:
+                notes.append("the acquisition was running: the record may change between the preamble and the data (single page)")
             self.write(f":WAV:SOUR {src}")
             self.write(f":WAV:WIDT {width}")
             self.write(":WAV:INT 1")
@@ -1495,11 +1543,17 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
             t0 = delay - tscale * GRID_DIVISIONS / 2 + start * dt
             return Waveform(source=src, width=width, codes=codes, gain=gain, offset=offset, t0=t0,
                             dt=dt, start=start, preamble=pre, alignment=used, warnings=warnings, notes=notes,
-                            sample_rate_hz=srate / interval)
+                            sample_rate_hz=srate / interval, acquiring=acquiring,
+                            live_data=True if acquiring is True else (False if acquiring is False else None))
         except InstrumentUnresponsive as e:
             raise InstrumentUnresponsive(f"{e}. The scope's :WAV: pointers may have been left changed.") from None
         finally:
             self._restore_waveform(saved, warnings)
+            if stopped_by_us and not self.dead:
+                try:
+                    self.run()  # put it back as it was found
+                except SdsError as e:
+                    warnings.append(f"the acquisition was stopped for the fetch and could not be set running again ({e})")
 
     def _restore_waveform(self, saved: dict[str, str], notes: list[str]) -> None:
         """Put the waveform pointers back. Skipped once the scope has stopped
@@ -1564,6 +1618,7 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
             raise NotConfirmed("*RST restores factory defaults and discards the current setup: pass confirm=True")
         self._guard()
         self._mark_changed()
+        self._note_depth_change()
         self.transport.write("*RST", self.timeout)
         self._await_completion("*RST", SLOW_TIMEOUT_S)  # measured: 8.3 s, *OPC? waits, no error; ESE and the :WAV: pointers are not reset
         self._confirm("*RST")
@@ -1572,11 +1627,13 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
         """`:RECall:FDEFault` (guide EN11D). Measured: 9.0 s, *OPC? waits, no error; it behaves as `*RST` does and also switches the buzzer off."""
         if not confirm:
             raise NotConfirmed("recalling the factory default discards the current setup: pass confirm=True")
+        self._note_depth_change()
         self.slow_write(":RECall:FDEFault")
 
     # --------------------------------------------------------------- summary
-    def snapshot(self) -> dict:
-        """Everything worth knowing at a glance (queries the probe saw answered)."""
+    def snapshot(self, check_acquisition: bool = True) -> dict:
+        """Everything worth knowing at a glance (queries the probe saw answered). Unless `check_acquisition` is false it also says whether
+        the scope is really acquiring (`acquiring`, `acquiring_note`, `acquisition_check`; see liveness.py)."""
         return {
             "acquisition": self.acquisition().to_dict(),
             "timebase": self.timebase().to_dict(),
@@ -1586,10 +1643,12 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
             "dvm_enabled": self._b(":DVM?"),
             "counter_enabled": self._b(":COUN?"),
             "panel": self.remote_state(),
-            **self._acquiring_fields(),
+            **self._acquiring_fields(check_acquisition),
         }
 
-    def _acquiring_fields(self) -> dict:
+    def _acquiring_fields(self, check: bool = True) -> dict:
+        if not check:
+            return {"acquiring": "unknown", "acquiring_note": "not checked (check_acquisition is off)"}
         lv = self._liveness_or_unknown()
         return {"acquiring": lv["acquiring"], "acquiring_note": lv["note"], "acquisition_check": lv}
 
@@ -1603,7 +1662,7 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
             raise dead
         ident = self.identify()
         return {"alive": True, "model": ident.model, "errors": [e.to_dict() for e in self.drain_errors()],
-                "sync": {**self.sync_info, "method": self.sync_method}, **self._acquiring_fields()}
+                "sync": {**self.sync_info, "method": self.sync_method}}
 
 
 @contextmanager

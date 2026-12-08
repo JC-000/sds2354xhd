@@ -566,11 +566,24 @@ For about five hours the unit looked normal to every status the driver read, yet
 - It survived `:RECall:FDEFault` and `*RST`; it was not caused by the self-calibration (it began earlier), and the cause is UNKNOWN.
 - A forced trigger never completed (the status did not go on to `FStop`).
 
-The driver now checks the one reading that showed it: `acquisition_liveness()` reads `:ACQ:NUMACq?` twice an interval apart (25 x the time per
-division, between 0.3 s and 3 s; these figures are proposals, not measurements). `acquiring` is `true` if the counter moved; `false` only if it stayed
-flat although the scope is running in AUTO trigger mode, not stopped or rolling, not in sequence mode, below 200 ms/div; otherwise `"unknown"` (stopped,
-NORMal or SINGle, sequence, roll, slow timebase, where a flat counter is legitimate). It appears in `sds_status` and `sds_health_check`
-(`acquiring`, `acquiring_note`, `acquisition_check`); `sds_measure` returns `acquiring` and, when it is false, `settled: false` with the reason (the numbers are
-still returned); `sds_waveform` adds the reason to `warnings`. `check_acquisition=false` turns it off for bulk work. `:ACQ:NUMACq?` is a read-only field of
-the acquisition settings, so it has no entry in the setter status table. This is a detector, not a cure: what to do about a dead acquisition is for the
-person at the instrument.
+The driver now checks the one reading that showed it, with the following caution. `:ACQ:NUMACq?` read 9644 on a live unit in the mapping scan and
+`:HISTory:FRAMe?` read 9644 hours later: the counter may SATURATE at the history-frame capacity, so a healthy, long-running unit may read flat at a
+non-zero value. This has not been checked (a live characterisation on a healthy unit is planned: read it once a second for two minutes at a few depths and
+timebases). So `acquisition_liveness()` reads the counter an interval apart (25 x the time per division, 0.3 to 3 s) and answers:
+- `true` only if the counter ROSE (a fall is a reset: `unknown`);
+- `false` only if it is flat AT ZERO through that wait and a longer second wait (2 s plus 1 s per 5M points of depth, at most 8 s), while running in AUTO at a
+  timebase below 20 ms/div, with no legitimate-flat condition: a live unit climbs away from 0, and the dead one read 0;
+- `"unknown"` otherwise: stopped; a setting changed by the driver moments ago; NORMal or SINGle trigger; roll (trigger status or `:ACQ:MODE`); sequence;
+  AVERage, ERES or peak acquisition; math F1 on; a timebase of 20 ms/div or slower; a counter that went down; and a counter flat at a non-zero value ("it may have
+  reached its cap").
+The figures are proposals. The verdict (other than `false`) is cached 15 s per lock path until a setting changes. It appears in `sds_status` (`acquiring`,
+`acquiring_note`, `acquisition_check`; not in `sds_health_check`, which is the latch-recovery path and stays minimal), in `sds_measure` (`acquiring`; `settled: false`
+when it is false, the numbers are still returned) and at the top level of the `sds_waveform` result (`acquiring`, `live_data`). `check_acquisition=false` (MCP) or
+`--no-acquisition-check` (CLI) skips it. `:ACQ:NUMACq?` is a read-only field of the acquisition settings, so it has no entry in the setter status table. It is
+a detector, not a cure: what to do about a dead acquisition is for the person at the instrument.
+
+Fetch policy that came with it: a multi-page fetch of a RUNNING acquisition stops it for the read and sets it running again (pages of a running acquisition can
+come from different acquisitions); a single-page fetch goes ahead with a note; a fetch of a running acquisition within 5 s of a memory-depth change (recorded in
+the shared state, so it holds across one-shot calls) is refused. The last rule is a precaution, not a finding: the unit was last seen acquiring just before a batch
+(timebase, depth 2M, a 100-point fetch while running, depth 20M, another fetch, timebase) and was found not acquiring seconds later. The cause is unknown; revise the
+rule when it is (`RUNNING_FETCH_AFTER_DEPTH_S` in scope.py).

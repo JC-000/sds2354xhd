@@ -12,6 +12,7 @@ import math
 import operator
 import sys
 from array import array
+from typing import Any
 from dataclasses import dataclass, field
 
 from .errors import ScopeError
@@ -98,6 +99,8 @@ class Waveform:
     warnings: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)  # informational, not problems
     sample_rate_hz: float | None = None  # from :ACQ:SRAT? when known; else 1 / dt
+    acquiring: Any = "unknown"  # true / false / "unknown": was the scope acquiring when this was read (see liveness.py)
+    live_data: bool | None = None  # False: the record may be old (the scope was running but not acquiring); True: acquiring; None: not known
 
     @property
     def count(self) -> int:
@@ -160,6 +163,8 @@ class Waveform:
             "scaling": "volts = code * volts_per_code + volts_offset; time = t0_s + index * dt_s",
             "stats": s.to_dict(),
             "preamble": self.preamble.to_dict(),
+            "acquiring": self.acquiring,
+            "live_data": self.live_data,
             "warnings": list(self.warnings),
             "notes": list(self.notes),
         }

@@ -367,6 +367,7 @@ def test_timebase_scale_that_never_applies_is_an_error(scope, fake):
 
 
 def test_reading_an_armed_acquisition_explains_itself(scope, fake):
+    fake.stop_after_polls = 100  # (the fetch reads the status itself before it reads the preamble)
     scope.single()  # armed, waiting for a trigger that never comes
     assert fake.trigger_status == "Ready"
     with pytest.raises(ScopeError, match="armed and waiting for a trigger"):

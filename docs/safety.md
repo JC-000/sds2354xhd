@@ -263,10 +263,12 @@ docs/mcp-tools.md.
 
 ## Acquisition liveness
 
-`sds_status` and `sds_health_check` say whether the scope is actually acquiring (`acquiring: true | false | "unknown"`), because in the dead-acquisition state
-(docs/protocol-notes.md) every label, rate and count looked normal while nothing was acquired. `sds_measure` and `sds_waveform` flag their results when it is
-false; they are not refused (the memory can still be read), but the numbers are not live data. "unknown" (stopped, NORMal/SINGle trigger, sequence, roll, slow
-timebase) is never reported as dead.
+`sds_status` says whether the scope is actually acquiring (`acquiring: true | false | "unknown"`), because in the dead-acquisition state
+(docs/protocol-notes.md) every label, rate and count looked normal while nothing was acquired. The counter it uses may saturate on a healthy unit, so
+only "flat at 0 through a long wait while running in AUTO at a fast timebase" is called false; a flat non-zero counter, a fall, and every state where a flat
+counter is legitimate are "unknown". `sds_measure` flags its values and `sds_waveform` returns `acquiring` and `live_data` at the top level when it is false;
+neither is refused for it (the memory can still be read). `sds_health_check` does not carry the check. Fetch policy: a multi-page fetch of a running acquisition
+stops it and sets it running again; a fetch of a running acquisition within 5 s of a memory-depth change is refused (a precaution, not a finding).
 
 ## The remote lock (front panel and touch screen)
 
