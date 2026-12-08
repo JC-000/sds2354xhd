@@ -226,7 +226,7 @@ def test_ten_seconds_after_the_last_known_change_a_single_read_is_settled():
     s.set_channel(1, scale=0.5)
     fake.advance(11)
     t0 = fake.now()
-    out = s.measure("C1", ["PKPK"], enable=True)
+    out = s.measure("C1", ["PKPK"], enable=True, check_acquisition=False)  # (the liveness check waits an interval of its own)
     assert fake.now() == t0 and out["settled"] is True and "11 s since the last setting change" in out["evidence"]
 
 

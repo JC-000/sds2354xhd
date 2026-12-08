@@ -511,8 +511,10 @@ About 6 400 driver operations, no hang. Facts that changed the driver (details a
 
 ### Acquisition counter and the shared settle state (measured on hardware, round 13)
 
-- `:ACQ:NUMACq?` is not a live counter: it read 48 on every one of eight reads 0.5 s apart with the acquisition running, and 48 again when stopped; after `run()` it read 0 (it had read
-  9644 in an earlier state). It is therefore not used as evidence of freshness (it never advances here, and it resets on run).
+- `:ACQ:NUMACq?` read 48 on every one of eight reads 0.5 s apart, and 48 again when stopped; after `run()` it read 0 (it had read 9644 in an earlier
+  state). That was first taken to mean the counter is not live. It is live: it was seen climbing fast earlier, and the flat 48 and the 0 were the
+  symptom of the dead-acquisition state described below (see "Dead acquisition"). It is still not used as evidence of freshness for a change (it does not
+  say which acquisition it counts), only to tell whether the scope is acquiring at all.
 - Through the MCP tool path with a fresh process per call: a vertical-scale change followed by `sds_measure` in the next process waited out the settle time (1.6 s), read twice and
   reported `settled: true` with the evidence (0.48 mV pk-pk at 2 mV/div, 40 mV at 1 V/div); an immediate second call returned error text (`invalid`, `settled: false`). A depth change
   followed by `sds_waveform` in the next process returned the settled rate and point count (200 MSa/s and 2M points at 1 ms/div) and fetched.
@@ -555,3 +557,20 @@ single request that is never aborted before the deadline (`Transport.read_patien
 - `:SYSTem:TOUCh?` answers (ON while the panel was dead). No TOUCh set was ever sent.
 - Not verified: `:SYSTem:REMote ON` (never sent), what turns the lock on, whether it survives a power cycle. `SDS2354XHD_DEBUG_REMOTE` collects the
   open/close bracket data (docs/safety.md).
+
+## Dead acquisition (observed)
+
+For about five hours the unit looked normal to every status the driver read, yet acquired nothing:
+- `:TRIG:STAT?` read `Auto`, and `Arm` after a stop/run; `:ACQ:SRAT?` and `:ACQ:POIN?` were normal; settings were accepted and read back; the error queue was empty.
+- The screen showed no trace, and `:ACQuire:NUMAcq?` was flat (48 on one read series, 0 after a run, 0 for hours).
+- It survived `:RECall:FDEFault` and `*RST`; it was not caused by the self-calibration (it began earlier), and the cause is UNKNOWN.
+- A forced trigger never completed (the status did not go on to `FStop`).
+
+The driver now checks the one reading that showed it: `acquisition_liveness()` reads `:ACQ:NUMACq?` twice an interval apart (25 x the time per
+division, between 0.3 s and 3 s; these figures are proposals, not measurements). `acquiring` is `true` if the counter moved; `false` only if it stayed
+flat although the scope is running in AUTO trigger mode, not stopped or rolling, not in sequence mode, below 200 ms/div; otherwise `"unknown"` (stopped,
+NORMal or SINGle, sequence, roll, slow timebase, where a flat counter is legitimate). It appears in `sds_status` and `sds_health_check`
+(`acquiring`, `acquiring_note`, `acquisition_check`); `sds_measure` returns `acquiring` and, when it is false, `settled: false` with the reason (the numbers are
+still returned); `sds_waveform` adds the reason to `warnings`. `check_acquisition=false` turns it off for bulk work. `:ACQ:NUMACq?` is a read-only field of
+the acquisition settings, so it has no entry in the setter status table. This is a detector, not a cure: what to do about a dead acquisition is for the
+person at the instrument.

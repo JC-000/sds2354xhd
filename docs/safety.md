@@ -261,6 +261,13 @@ when the file exists, remembered per state path and cleared by the next successf
 location (or remove the file) and **restart the MCP server**. Changes made at the front panel are invisible to the driver. Details in
 docs/mcp-tools.md.
 
+## Acquisition liveness
+
+`sds_status` and `sds_health_check` say whether the scope is actually acquiring (`acquiring: true | false | "unknown"`), because in the dead-acquisition state
+(docs/protocol-notes.md) every label, rate and count looked normal while nothing was acquired. `sds_measure` and `sds_waveform` flag their results when it is
+false; they are not refused (the memory can still be read), but the numbers are not live data. "unknown" (stopped, NORMal/SINGle trigger, sequence, roll, slow
+timebase) is never reported as dead.
+
 ## The remote lock (front panel and touch screen)
 
 `:SYSTem:REMote?` and `:SYSTem:TOUCh?` are read-only queries that answer, and they appear in `sds_identify` / `sds_status` under `panel`

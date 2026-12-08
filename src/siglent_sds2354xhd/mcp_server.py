@@ -151,7 +151,7 @@ async def sds_health_check() -> dict[str, Any]:
     """Check that the scope's SCPI processor answers (`*IDN?` and the error queue).
     Use it after the owner has recovered a scope that stopped answering (see the message the failing tool gave): when
     it passes, the latch that made every other tool refuse is cleared (the latch
-    is per process). A busy scope is given 20 seconds before it is called hung."""
+    is per process). A busy scope is given 20 seconds before it is called hung. Also reports `acquiring` (see sds_status)."""
     def _check():
         global _unresponsive, _transport_failures
         with session(allow_latched=True) as scope:
@@ -168,7 +168,10 @@ async def sds_status(channels: list[int] | None = None) -> dict[str, Any]:
     """Full state snapshot: acquisition (type, sample rate, memory depth), timebase,
     all four channels (on/off, scale, offset, coupling, bandwidth limit, probe,
     impedance, invert, unit, skew, label), edge trigger (mode, status, source,
-    level, slope, coupling, hold-off), measurement mode and DVM/counter on/off.
+    level, slope, coupling, hold-off), measurement mode and DVM/counter on/off, the remote lock (`panel`) and `acquiring`
+    (true / false / "unknown", with `acquiring_note`): whether the scope is really acquiring, judged from its acquisition counter. FALSE
+    means it is running in AUTO but nothing is being acquired (stale or empty screen) even though the trigger status and rates look
+    normal; "unknown" where a flat counter is legitimate (stopped, NORMal/SINGle, sequence, roll, slow timebase).
     `channels` limits the channel list, e.g. [1, 2]."""
     def act(s: Scope):
         snap = s.snapshot()
@@ -333,7 +336,9 @@ async def sds_measure(
     user already had on the screen is switched off too); the simple-measurement
     source is switched to `source` for the reads and put back.
     A value the scope cannot compute is null; `raw` has the scope's text.
-    Also returned: `settled` and `evidence` (see docs/mcp-tools.md: only changes made through this driver are known; front-panel changes are
+    Also returned: `acquiring` (true / false / "unknown": whether the scope is really acquiring, judged from its acquisition counter; FALSE
+    means it is running in AUTO but nothing is acquired, so the values are not live: `settled` is then false and a note says why),
+    `settled` and `evidence` (see docs/mcp-tools.md: only changes made through this driver are known; front-panel changes are
     invisible), and `off_screen_or_stale`: voltage values that do not fit the current screen range, either legitimately off screen or stale
     after a range change; the number is always returned as read, never dropped or altered. If the settle state cannot be used (unwritable or
     unusable file) no measurement is called settled and a note explains how to recover.
@@ -744,7 +749,8 @@ async def sds_waveform(
     preview_points: int = Field(default=0, ge=0, le=500, description="Also return up to this many [time, volts] pairs"),
     stop_first: bool = Field(default=False, description="Stop the acquisition first (it is left stopped)"),
 ) -> dict[str, Any]:
-    """Read a channel's waveform memory. The samples are saved to a file
+    """Read a channel's waveform memory. If the scope is running in AUTO but not acquiring (its acquisition counter is flat) a warning in `warnings` says the
+    memory is not live data; the read goes ahead. The samples are saved to a file
     (CSV of time and volts, or NPY of raw codes, each with a JSON metadata file)
     and never returned inline: the result has the file paths, sample count and
     rate, time and voltage scaling, min/max/mean/rms/peak-to-peak and an

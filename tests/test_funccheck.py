@@ -66,7 +66,7 @@ def test_measure_with_a_stopped_acquisition_after_a_change_says_it_may_be_stale(
 def test_no_recent_change_means_a_single_read_and_no_wait():
     fake, s = vmk(lag=3.0)
     t0 = fake.now()
-    out = s.measure("C1", ["PKPK"], enable=True)
+    out = s.measure("C1", ["PKPK"], enable=True, check_acquisition=False)  # (the liveness check waits an interval of its own)
     assert fake.now() == t0 and out["settled"] is True and "no setting change" in out["evidence"]
 
 

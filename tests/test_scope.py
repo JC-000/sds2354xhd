@@ -370,7 +370,7 @@ def test_reading_an_armed_acquisition_explains_itself(scope, fake):
     scope.single()  # armed, waiting for a trigger that never comes
     assert fake.trigger_status == "Ready"
     with pytest.raises(ScopeError, match="armed and waiting for a trigger"):
-        scope.fetch_waveform("C1")
+        scope.fetch_waveform("C1", check_acquisition=False)  # (the liveness check would poll the armed status itself)
     assert fake.state["WAVeform:SOURce"] == "C1"  # pointers restored all the same
 
 

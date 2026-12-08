@@ -41,6 +41,7 @@ from .scpi import (MEASURE_ITEMS, ScpiError, canon_reply, choose, fmt_num, onoff
                    parse_float, parse_float_or_none, parse_int, quote, unquote)
 
 from .extras import ExtrasMixin
+from .liveness import LivenessMixin
 from .panel import Bracket, PanelMixin, RecordingTransport, debug_target
 from . import selfcal as _selfcal
 from .selfcal import SelfCalMixin
@@ -216,7 +217,7 @@ class TriggerState:
 
 
 @dataclass
-class Scope(PanelMixin, SelfCalMixin, ExtrasMixin):
+class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
     """One scope behind one transport. Not thread-safe: one command in flight."""
 
     transport: Transport
@@ -1105,7 +1106,7 @@ class Scope(PanelMixin, SelfCalMixin, ExtrasMixin):
 
     # ---------------------------------------------------------- measurements
     def measure(self, source: str, items: list[str] | tuple[str, ...], enable: bool = False,
-                leave_on: bool = False) -> dict:
+                leave_on: bool = False, check_acquisition: bool = True) -> dict:
         """Simple-mode measurements of `items` on `source`.
 
         A value query for a measurement that is switched off may hang the scope,
@@ -1117,7 +1118,9 @@ class Scope(PanelMixin, SelfCalMixin, ExtrasMixin):
         afterwards the items are switched off again unless `leave_on` (an item the
         user already had on the screen is therefore switched off too). The
         simple-measurement source is pointed at `source` and put back.
-        A value the scope cannot compute comes back as None.
+        A value the scope cannot compute comes back as None. Unless `check_acquisition` is false the acquisition counter is checked
+        (`acquisition_liveness`): the result carries `acquiring`, and if it is false (the scope is running in AUTO but not
+        acquiring) the values are flagged `settled: false` with the reason.
         Measured: `:MEAS?` answers OFF; `:MEAS ON|OFF`, the
         `:MEAS:SIMP:ITEM` and `:MEAS:SIMP:SOUR` setters and `:MEAS:SIMP:VAL?
         <item>` were not probed."""
@@ -1193,6 +1196,14 @@ class Scope(PanelMixin, SelfCalMixin, ExtrasMixin):
                 evidence = f"the settle state cannot be relied on: {problem}"
                 mnotes.append(f"{problem}; changes made by earlier calls may be unrecorded, so no measurement can be called settled: "
                               f"{RECOVERY}")
+            acquiring = "unknown"
+            if check_acquisition:
+                lv = self._liveness_or_unknown()
+                acquiring = lv["acquiring"]
+                if acquiring is False:
+                    settled = False
+                    evidence = "the scope is not acquiring: " + lv["note"]
+                    mnotes.append(lv["note"])
             implausible = self._implausible(src, values)
             if implausible:
                 settled = False
@@ -1209,7 +1220,7 @@ class Scope(PanelMixin, SelfCalMixin, ExtrasMixin):
             mnotes.append("some items returned error text instead of a measurement: they are in `invalid` and their value is null "
                           "(measured: the scope answers this for a while after a range change)")
         return {"source": src, "values": values, "raw": raw, "invalid": invalid, "off_screen_or_stale": implausible,
-                "settled": settled and not invalid, "evidence": evidence, "notes": mnotes, "items_left_on": left_on, "restore_problems": problems, "partial_restore": bool(problems)}
+                "settled": settled and not invalid, "acquiring": acquiring, "evidence": evidence, "notes": mnotes, "items_left_on": left_on, "restore_problems": problems, "partial_restore": bool(problems)}
 
     def _implausible(self, src: str, values: dict) -> dict[str, str]:
         """Voltage-type values that do not fit the current screen range are reported (never dropped or altered): either legitimately off
@@ -1352,7 +1363,7 @@ class Scope(PanelMixin, SelfCalMixin, ExtrasMixin):
                        points: int | None = None, max_chunk: int = 1_000_000,
                        max_points: int | None = None, alignment: str = "descriptor",
                        adc_bits: int | None = None, stop_first: bool = False,
-                       restore: bool = True) -> Waveform:
+                       restore: bool = True, check_acquisition: bool = True) -> Waveform:
         """Read a channel's waveform memory in chunks.
 
         The channel must be on (reading an off channel is not attempted: value
@@ -1386,6 +1397,10 @@ class Scope(PanelMixin, SelfCalMixin, ExtrasMixin):
         saved: dict[str, str] = {}
         warnings: list[str] = []
         notes: list[str] = []
+        if check_acquisition and not stop_first:
+            lv = self._liveness_or_unknown()
+            if lv["acquiring"] is False:  # flagged, not refused: the record in memory can still be read, but it is not live data
+                warnings.append(lv["note"])
         if restore:
             # `:WAV:BYT?` answers (measured on hardware), so byte order is restored too
             saved = {k: self.query(f":WAV:{k}?").strip() for k in ("SOUR", "WIDT", "STAR", "POIN", "INT", "BYT")}
@@ -1571,7 +1586,12 @@ class Scope(PanelMixin, SelfCalMixin, ExtrasMixin):
             "dvm_enabled": self._b(":DVM?"),
             "counter_enabled": self._b(":COUN?"),
             "panel": self.remote_state(),
+            **self._acquiring_fields(),
         }
+
+    def _acquiring_fields(self) -> dict:
+        lv = self._liveness_or_unknown()
+        return {"acquiring": lv["acquiring"], "acquiring_note": lv["note"], "acquisition_check": lv}
 
     def health(self) -> dict:
         """Is the SCPI processor answering? A patient `*IDN?` sentinel (a busy
@@ -1583,7 +1603,7 @@ class Scope(PanelMixin, SelfCalMixin, ExtrasMixin):
             raise dead
         ident = self.identify()
         return {"alive": True, "model": ident.model, "errors": [e.to_dict() for e in self.drain_errors()],
-                "sync": {**self.sync_info, "method": self.sync_method}}
+                "sync": {**self.sync_info, "method": self.sync_method}, **self._acquiring_fields()}
 
 
 @contextmanager

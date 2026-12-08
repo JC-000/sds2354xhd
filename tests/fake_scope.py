@@ -251,6 +251,9 @@ class FakeScope(Transport):
         self.stored: list[str] = []  # SAVE/RECall commands received
         self.cleared = 0
         self.selfcal_started = False
+        # DEAD ACQUISITION (observed for hours on the real unit): every status and setting looks normal, but nothing is acquired: the
+        # counter is flat at 0, a run leaves the status at `Arm`, and a forced or single trigger never completes. It survives a reset.
+        self.acq_dead = False
         # Self-calibration model (measured: the command is accepted with no reply, the unit is then silent for minutes, answers again
         # while its "Self Cal finished" dialog is still up, with the error queue empty and no setting changed). `selfcal_s`: how long
         # it is busy (inf: never comes back). `selfcal_mode`: "silent" (bulk-OUT accepted and queued, nothing answered) or "nak"
@@ -385,11 +388,12 @@ class FakeScope(Transport):
         leave `*ESE`, the `:WAV:*` readout pointers, the display and the language alone; recall
         default also switches the buzzer off."""
         keep = {k: v for k, v in self.state.items() if k.startswith("WAVeform:")}
-        ese, log, replies = self.ese, self.log, self.replies
+        ese, log, replies, dead = self.ese, self.log, self.replies, self.acq_dead
         self.__init__(points=self._points_fixed, idn=self.idn, page_cap=self.page_cap,
                       byte_order_command=self.byte_order_command, ese_supported=self.ese_supported)
         self.state.update(keep)
         self.ese, self.log, self.replies = ese, log, replies
+        self.acq_dead = dead
         if buzzer is not None:
             self.state["SYSTem:BUZZer"] = buzzer
 
@@ -477,13 +481,13 @@ class FakeScope(Transport):
             self._factory_reset(buzzer=False)
             return None
         if header_matches("TRIGger:RUN", mnemonics) and not is_query:
-            self.trigger_status = "Auto"
+            self.trigger_status = "Arm" if self.acq_dead else "Auto"
             return None
         if header_matches("TRIGger:STOP", mnemonics) and not is_query:
             self.trigger_status = "Stop"
             return None
         if header_matches("TRIGger:STATus", mnemonics) and is_query:
-            if self.trigger_status == "Ready":
+            if self.trigger_status == "Ready" and not self.acq_dead:
                 self._armed_polls += 1
                 if self._armed_polls >= self.stop_after_polls:
                     self.trigger_status = "Stop"
@@ -502,6 +506,8 @@ class FakeScope(Transport):
                 return (_f(self._stale[0]) + "\n").encode()
             return (_f(self._model()[0]) + "\n").encode()
         if header_matches("ACQuire:NUMACq", mnemonics) and is_query:
+            if self.acq_dead:
+                return b"0\n"
             if self.trigger_status not in ("Stop", "FStop"):
                 self.numacq += 1
             return f"{self.numacq}\n".encode()
@@ -810,8 +816,8 @@ class FakeScope(Transport):
         if pattern == "TIMebase:SCALe":
             value = max(value, 1e-9)  # measured: 1 ns/div is the minimum; a smaller request is clipped
         self.state[pattern] = value
-        if pattern == "TRIGger:MODE" and value == "SINGle":
-            self.trigger_status = "Ready"
+        if pattern == "TRIGger:MODE" and value in ("SINGle", "FTRIG"):
+            self.trigger_status = "Ready"  # alive: `FStop` follows (measured for a forced trigger); dead: never
             self._armed_polls = 0
         return None
 
