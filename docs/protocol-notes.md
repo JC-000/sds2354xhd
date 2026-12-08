@@ -288,6 +288,14 @@ on C1. Every setter was read back and restored; the final state matched the foun
 
 ## Not yet verified on hardware
 
+- TODO-VERIFY, the leftover record (docs/safety.md): it sends nothing, but what it assumes about the unit was not observed. (a) What
+  the next session's USB layer meets after a process is KILLED in the middle of a bulk-IN transfer, and that the session sync then
+  succeeds (the stop entry and the session marker are only useful if the next session opens). (b) The vocabulary of `:TRIG:STAT?`: the stop entry is dropped only on `Auto`, `Arm`, `Ready`, `Trig'd` or `Roll` (the strings seen or
+  documented so far), read as "no longer stopped", not as "acquiring"; in the dead-acquisition state the status read `Auto` while
+  nothing was acquired. Every string the unit returns after a driver stop followed by Run, Single and Normal at the panel has not
+  been collected. (c) What a scope power cycle does to the run state: the
+  host cannot see one, and a stop entry is kept across it until the status is read. (d) The self-calibration `asking` phase: never
+  exercised with a real calibration.
 - `*TST?`, `*CAL?` and the self-calibration STATUS query `:SYSTem:SELFCal?` (never sent, by decision; the guide's example text
   blurs the command and the query form, and the same header might start a second calibration). The duration of a calibration is
   unknown (only: less than 900 s).

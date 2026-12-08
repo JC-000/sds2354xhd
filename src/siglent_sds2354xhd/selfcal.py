@@ -9,7 +9,8 @@ text blurs the command and the query form, and the same header might start a sec
 Shape (an MCP call must not block for 15 minutes):
   start   preconditions, write the CALIBRATION RECORD (phase "sending"), send the command ONCE, record phase "sent", return at once.
   (quiet) NO USB traffic at all. Every other tool and CLI run (using the same lock path) refuses, see `scope.connect`.
-  finish  after the quiet period: ONE `*IDN?` written with a deadline-derived timeout and ONE patient read (no abort, no clear, no
+  finish  after the quiet period: the record goes to phase "asking" (BEFORE the question is sent: a finish that is cut off after that
+          is never followed by a second `*IDN?`), then ONE `*IDN?` written with a deadline-derived timeout and ONE patient read (no abort, no clear, no
           recovery, no latch for silence before the deadline), then the error queue, then the record is removed.
 `self_calibrate` runs both in one process for the CLI (holds the lock for the whole time, sleeping in between).
 
@@ -50,8 +51,10 @@ LATE_CHECK_S = 60.0  # the window used when finish is called after the deadline 
 RECORD_SUFFIX = ".selfcal"
 MAX_BYTES = 4096
 ABSENT, OK, ODD = "absent", "ok", "odd"
-SENDING, SENT, UNANSWERED = "sending", "sent", "unanswered"
-PHASES = (SENDING, SENT, UNANSWERED)
+# `asking`: the close-out `*IDN?` is being sent (written BEFORE it goes out). A finish that finds it does not know whether an earlier
+# finish sent its `*IDN?` (it was interrupted or killed): it is read like `unanswered`, so no second `*IDN?` is ever sent.
+SENDING, SENT, ASKING, UNANSWERED = "sending", "sent", "asking", "unanswered"
+PHASES = (SENDING, SENT, ASKING, UNANSWERED)
 # (record path, started_at) of calibrations this process has already given up on: a second finish must not send another `*IDN?` even if
 # the record could not be rewritten as `unanswered`
 _NO_SECOND_IDN: set[tuple[str, float]] = set()
@@ -206,6 +209,11 @@ def refusal(status: str, rec: dict[str, Any] | None, el: float = 0.0) -> str:
         return ("a self-calibration record exists but is not readable as one, so a calibration may be running and nothing is sent. "
                 + OWNER + " Then sds_self_cal_finish(clear=true, owner_checked_screen=true).")
     assert rec is not None
+    if rec["phase"] == ASKING:
+        return ("a self-calibration close-out was cut off (interrupted or killed) while it was asking the scope `*IDN?`: whether that "
+                "question went out and whether the scope answered is UNKNOWN, and no second `*IDN?` is sent to a scope that may "
+                "still be calibrating. " + OWNER + " Then sds_self_cal_finish(clear=true, owner_checked_screen=true) (refused until "
+                "the calibration's deadline has passed); sds_health_check afterwards.")
     if rec["phase"] == UNANSWERED:
         return ("self-calibration was started but the scope did not answer by the deadline (or its reply was not this unit's). "
                 + OWNER + " Then sds_self_cal_finish(clear=true, owner_checked_screen=true); sds_health_check afterwards.")
@@ -230,7 +238,7 @@ def precheck_finish(wall: float, mono: float) -> None:
     status, rec = read_record()
     if status == ABSENT:
         raise ScopeError(NOTHING)
-    if status == ODD or rec["phase"] == UNANSWERED:
+    if status == ODD or rec["phase"] in (UNANSWERED, ASKING):
         raise ScopeError(refusal(status, rec))
     el = elapsed(rec, wall, mono)
     if el < rec["quiet_s"]:
@@ -262,7 +270,7 @@ def clear_record(owner_checked_screen: bool = False, wall: float | None = None, 
             raise NotAllowed(f"refused: the record cannot be read and was last written {max(age, 0):.0f} s ago, so it may belong to a "
                              f"calibration that is still running; nothing can clear it before {MAX_DEADLINE_S:.0f} s after it was written. "
                              "Do not set owner_checked_screen yourself.")
-    if status == OK and rec["phase"] in (SENDING, SENT):
+    if status == OK and rec["phase"] in (SENDING, SENT, ASKING):
         el = elapsed(rec, wall, mono)
         if el < rec["deadline_s"]:
             raise NotAllowed(f"refused: the calibration may still be running ({rec['deadline_s'] - el:.0f} s to the deadline). "
@@ -361,7 +369,7 @@ class SelfCalMixin:
         status, rec = read_record()
         if status == ABSENT:
             raise ScopeError(NOTHING)
-        if status == ODD or rec["phase"] == UNANSWERED:
+        if status == ODD or rec["phase"] in (UNANSWERED, ASKING):
             raise ScopeError(refusal(status, rec))  # no second `*IDN?`: the person at the instrument looks at the screen first
         if (record_path(), rec["started_at"]) in _NO_SECOND_IDN:  # this process already gave up on it (and could not record that)
             raise ScopeError(refusal(OK, {**rec, "phase": UNANSWERED}))
@@ -375,6 +383,12 @@ class SelfCalMixin:
         window = LATE_CHECK_S if late else left
         # `*IDN?` is written with the whole window as its USB timeout (a busy scope may NAK bulk-OUT), through the driver's write choke
         # point: a USB write timeout is a latched hang (hang class 2), silence on the read is not.
+        # RECORD BEFORE SEND: the phase becomes `asking` first. A finish that is interrupted or killed from here on leaves it, and the
+        # next finish sends nothing. If it cannot be recorded, the `*IDN?` is not sent.
+        if not write_record({**rec, "phase": ASKING}):
+            raise ScopeError("nothing was sent: the record could not be moved to phase 'asking' before the close-out `*IDN?` (it must "
+                             f"be, so that a cut-off close-out is never followed by a second `*IDN?`): {record_path()} is not writable "
+                             "(see docs/mcp-tools.md for the recovery)")
         try:
             self._send("*IDN?", window, mark=False)
         except InstrumentUnresponsive as e:
@@ -392,8 +406,8 @@ class SelfCalMixin:
             kept = self._unanswered(rec)
             raise ScopeError(f"the scope did not answer `*IDN?` within {waited:.0f} s of the start (the deadline was "
                              f"{rec['deadline_s']:.0f} s). Nothing was aborted, cleared or retried. " + refusal(OK, {**rec, "phase": UNANSWERED})
-                             + ("" if kept else " (The record could not be rewritten as 'unanswered': this process will send no second "
-                                "`*IDN?`, but another process would not know.)"))
+                             + ("" if kept else " (The record could not be rewritten as 'unanswered': it stays 'asking', which every "
+                                "process reads the same way: no second `*IDN?`.)"))
         text = data.decode("ascii", errors="replace").strip()
         sha = hashlib.sha256(text.encode()).hexdigest()[:16]
         # The reply must be THIS unit's identity: a USBTMC unit answers the current request with whatever is queued, so a stale reply
@@ -402,7 +416,19 @@ class SelfCalMixin:
             self._unanswered(rec)
             raise ScopeError(f"the reply to `*IDN?` after the calibration is not this unit's identity ({text[:40]!r}): treated as NOT "
                              "answered, a stale or foreign reply cannot close a calibration out. " + refusal(OK, {**rec, "phase": UNANSWERED}))
-        errors = [e.to_dict() for e in self.drain_errors()]
+        # THE SCOPE HAS ANSWERED: the question is no longer open, so the record leaves `asking` at once, back to the phase it had
+        # (`sent`, or `sending`), BEFORE anything else can fail. A lost error-queue reply, an interrupt or a failed removal below
+        # then leaves a record that the next finish may simply close out, as before the `asking` phase existed. (If this write
+        # fails twice the record stays `asking`: fail closed, and said in the error if something does go wrong below.)
+        back = any(write_record(dict(rec)) for _ in range(2))
+        try:
+            errors = [e.to_dict() for e in self.drain_errors()]
+        except Exception as e:
+            e.add_note("the scope had answered the close-out `*IDN?` with its identity before this error: "
+                       + ("call sds_self_cal_finish again to close the calibration out" if back else
+                          "but the record could not be moved back from 'asking', so the next finish refuses until the person at "
+                          "the instrument has cleared it"))
+            raise
         try:
             os.unlink(record_path())
         except OSError as e:

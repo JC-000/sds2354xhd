@@ -139,10 +139,11 @@ async def _run(fn: Callable[[Scope], Any]) -> Any:
 async def sds_identify() -> dict[str, Any]:
     """Identify the scope: manufacturer, model, serial, firmware, installed
     options (the raw `*OPT?` slots and the non-zero ones), the transport in use, and `panel`: the remote lock and the
-    touch setting (when the remote lock is ON the front panel and touch screen are locked; see sds_release_panel)."""
+    touch setting (when the remote lock is ON the front panel and touch screen are locked; see sds_release_panel). Also
+    `leftover`: what earlier sessions are known to have left changed (see sds_status)."""
     def act(s: Scope):
         return {**s.identify().to_dict(), "options": s.options(), "transport": s.transport.name,
-                "sync": {**s.sync_info, "method": s.sync_method}, "panel": s.remote_state()}
+                "sync": {**s.sync_info, "method": s.sync_method}, "panel": s.remote_state(), "leftover": s.leftover_report()}
     return await _run(act)
 
 
@@ -164,7 +165,8 @@ async def sds_health_check() -> dict[str, Any]:
 
 
 @mcp.tool(annotations=READ_ONLY)
-async def sds_status(channels: list[int] | None = None, check_acquisition: bool = True) -> dict[str, Any]:
+async def sds_status(channels: list[int] | None = None, check_acquisition: bool = True,
+                     clear_leftover: bool = False) -> dict[str, Any]:
     """Full state snapshot: acquisition (type, sample rate, memory depth), timebase,
     all four channels (on/off, scale, offset, coupling, bandwidth limit, probe,
     impedance, invert, unit, skew, label), edge trigger (mode, status, source,
@@ -175,9 +177,23 @@ async def sds_status(channels: list[int] | None = None, check_acquisition: bool 
     changed moments ago, NORMal/SINGle, sequence, roll, AVERage/ERES/peak, a math function, a slow timebase (20 ms/div and up), a counter
     that went down, and a counter that is flat at a NON-ZERO value (it may have reached its cap).
     `channels` limits the channel list, e.g. [1, 2]. `check_acquisition=false` skips the acquisition check (it costs a wait of 0.3 to
-    3 s the first time and is reused for 15 s while nothing changes)."""
+    3 s the first time and is reused for 15 s while nothing changes).
+    `leftover` is what the driver knows earlier sessions left changed (a file next to the scope lock, not a query): `stopped_by_driver`
+    means the driver stopped the acquisition for a multi-page read or a history read and never set it running again (an
+    interrupted or killed call): tell the user, and use sds_control run only if they want it running; nothing is restarted
+    automatically. `previous_session` means an earlier session was killed or interrupted in mid-command (shown once).
+    `record: "odd"` means the record is unreadable and leftovers are unknown: until it is cleared the driver refuses to stop a
+    running acquisition by itself. The driver cannot see the front panel: a Run and Stop pressed there since make `stopped_by_driver`
+    out of date. The record lives next to the scope lock (by default in the system temp directory, which the OS empties): an absent
+    record means nothing is KNOWN, not that nothing was left. `clear_leftover=true` removes the record's entries (an unreadable record
+    included) before the snapshot is taken and returns what they said under `leftover.cleared`; the removal itself sends nothing to
+    the scope (the snapshot's own queries follow as usual). It is for after the user has looked at the instrument: do not pass it
+    on your own initiative."""
     def act(s: Scope):
+        cleared = s.clear_leftover() if clear_leftover else None
         snap = s.snapshot(check_acquisition=check_acquisition)
+        if cleared is not None:
+            snap["leftover"]["cleared"] = cleared
         if channels is not None:
             snap["channels"] = [c for c in snap["channels"] if c["channel"] in channels]
         return snap
@@ -591,7 +607,9 @@ async def sds_search_results(include_event: bool = Field(default=False, descript
 async def sds_history_frames(frame: int | None = Field(default=None, ge=1), timestamp: bool = True) -> dict[str, Any]:
     """Current history frame (optionally select one) and its acquisition timestamp (HH:MM:SS.uuuuuu); refused unless history is on.
     The queries were verified with the acquisition stopped: a running acquisition is stopped first and set running again
-    (never after a missed reply or a transport error: it is then left stopped and the error is returned)."""
+    (never after a missed reply or a transport error: it is then left stopped and the error is returned). The stop is recorded on disk
+    first; if that record is unreadable or cannot be written the call is refused while the acquisition is running (sds_control stop
+    first, or see `leftover` in sds_status)."""
     return await _run(lambda s: s.history_frames(frame, timestamp))
 
 
@@ -668,7 +686,9 @@ async def sds_self_cal_finish(clear: bool = False, owner_checked_screen: bool = 
     Completion is INFERRED from `*IDN?` answering and an empty error queue; the scope is never asked for its calibration status.
     The scope shows a 'Self Cal finished' dialog that needs a touch or key at the front panel; it answers SCPI while that
     dialog is up. A record whose start command was still being sent when its process ended is reported as UNKNOWN, never as
-    finished. If the scope does not answer by the deadline this raises and every tool keeps refusing.
+    finished. If the scope does not answer by the deadline this raises and every tool keeps refusing. The record is moved to phase
+    `asking` before the `*IDN?` goes out: a close-out that was interrupted or killed after that is NOT repeated (no second `*IDN?` to a
+    scope that may still be calibrating); this tool then refuses and the person at the instrument has to look at the screen.
 
     `clear` is NOT a way to get past a refusal. It exists only for the person at the instrument, after they have looked at the scope's
     screen and confirmed that no calibration is in progress; it needs `owner_checked_screen=true` (never set it yourself) and is
@@ -762,7 +782,9 @@ async def sds_waveform(
     scope was running but not acquiring, so the record may be old). A multi-page read of a RUNNING acquisition in AUTO or NORMal
     trigger mode stops it for the read and sets it running again (pages of a running acquisition can come from different acquisitions;
     never after a missed reply or a transport error: it is then left stopped and the error is returned); a single-page read goes ahead
-    with a note. A read of a running acquisition within 5 s of a memory-depth change is refused (a suspect, not a finding: wait or use stop_first). The samples are saved to a file
+    with a note. The stop is recorded on disk before it is sent, so sds_status can later say that the driver left the acquisition
+    stopped; if that record is unreadable or cannot be written the multi-page read of a running acquisition is refused (use
+    stop_first=true, or see `leftover` in sds_status). A read of a running acquisition within 5 s of a memory-depth change is refused (a suspect, not a finding: wait or use stop_first). The samples are saved to a file
     (CSV of time and volts, or NPY of raw codes, each with a JSON metadata file)
     and never returned inline: the result has the file paths, sample count and
     rate, time and voltage scaling, min/max/mean/rms/peak-to-peak and an

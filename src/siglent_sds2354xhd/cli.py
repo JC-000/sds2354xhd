@@ -26,6 +26,9 @@ def _build_parser() -> argparse.ArgumentParser:
     sub.add_parser("idn", help="identify the scope and list its options")
     p = sub.add_parser("status", help="full state snapshot as JSON")
     p.add_argument("--no-acquisition-check", action="store_true", help="skip the acquisition-liveness check (it waits 0.3 to 3 s)")
+    p.add_argument("--clear-leftover", action="store_true", help="first remove what the leftover record holds (what earlier sessions "
+                   "left changed; an unreadable record too) and show what was removed; the removal itself sends nothing to the scope, the status "
+                   "queries follow as usual")
     sub.add_parser("errors", help="pop the error queue until it is empty")
     p = sub.add_parser("screenshot", help="save the screen as a PNG")
     p.add_argument("-o", "--output", help="file to write, inside the data directory (default: a new timestamped file there)")
@@ -60,7 +63,11 @@ def _run(args, scope: Scope) -> int:
     if args.cmd == "idn":
         _print({**scope.identify().to_dict(), "options": scope.options()})
     elif args.cmd == "status":
-        _print(scope.snapshot(check_acquisition=not args.no_acquisition_check))
+        cleared = scope.clear_leftover() if args.clear_leftover else None
+        snap = scope.snapshot(check_acquisition=not args.no_acquisition_check)
+        if cleared is not None:
+            snap["leftover"]["cleared"] = cleared
+        _print(snap)
     elif args.cmd == "errors":
         _print({"errors": [e.to_dict() for e in scope.errors()]})
     elif args.cmd == "screenshot":

@@ -341,7 +341,8 @@ class ExtrasMixin(AreasMixin):
     def history_frames(self, frame: int | None = None, timestamp: bool = True) -> dict:
         """Number of the current history frame and its acquisition timestamp; only while history is on, and only with the
         acquisition STOPPED, the state the queries were verified in: if it is running the driver stops it first and puts it
-        running again afterwards. Not after silence (a missed reply, a transport error) and not after an interrupt (Ctrl-C): nothing
+        running again afterwards (the stop is written to the leftover record before it is sent, and the read is refused if that
+        cannot be done: stop the acquisition yourself first). Not after silence (a missed reply, a transport error) and not after an interrupt (Ctrl-C): nothing
         is sent then and the acquisition is left stopped (an interrupt carries a note saying so, and this object then refuses commands
         until `sync()`)."""
         self._require_verified("query.history_frame")
@@ -359,12 +360,14 @@ class ExtrasMixin(AreasMixin):
 
         def left_behind() -> list[str]:
             return ["the acquisition may be left STOPPED (it was running and was stopped for the history read: set it running again "
-                    "with run)"] if stopping else []
+                    "with run; the stop is recorded, and the status of a later session says so)"] if stopping else []
 
         try:
             if was_running:
+                # recorded BEFORE the stop goes out (leftover.py). No record, no stop.
+                self._record_stop("a history read", None, "stop the acquisition yourself first (sds_control stop) and call again")
                 stopping = True
-                self.stop()
+                self.write(":TRIG:STOP")  # not stop(): that is the explicit stop, which forgets the record
                 if self.trigger_status().strip().lower() not in ("stop", "fstop"):
                     raise ScopeError("the acquisition did not stop: the history queries were verified only with it stopped")
             if frame is not None:

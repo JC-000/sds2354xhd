@@ -14,9 +14,9 @@ setup or can do anything.
 
 | Tool | Kind | What it does |
 |---|---|---|
-| `sds_identify` | RO | Model, serial, firmware, options, transport |
+| `sds_identify` | RO | Model, serial, firmware, options, transport, and `leftover` (see `sds_status`) |
 | `sds_health_check` | RO | Patient `*IDN?` and the error queue; clears the "scope not answering" latch (per process) once they pass |
-| `sds_status` | RO | Snapshot of acquisition, timebase, channels, trigger, DVM/counter state |
+| `sds_status` | RO | Snapshot of acquisition, timebase, channels, trigger, DVM/counter state, and `leftover`: what the driver knows earlier sessions left changed (`stopped_by_driver`: it stopped the acquisition for a read and never restarted it, nothing is restarted automatically; `previous_session`: a session was killed or interrupted, shown once; `record: "odd"`: the record is unreadable, leftovers unknown, and the driver will not stop a running acquisition by itself). `clear_leftover=true` removes the entries first and returns what they said; the removal itself sends nothing to the scope (the status queries follow as usual). This tool never changes the scope, but it does rewrite that local file: with the flag, and without it when it marks `previous_session` shown or drops a stop entry whose acquisition no longer reads stopped. The driver cannot see the front panel, and the record sits in the system temp directory by default: absent means nothing known, not nothing left |
 | `sds_errors` | action | Read and clear the error queue |
 | `sds_control` | action | `run`, `stop`, `single`, `force` (AUTO/NORMal put back afterwards) |
 | `sds_trigger_status` | RO | Trigger status, optionally waiting until stopped or triggered |
@@ -187,3 +187,14 @@ CLI run that uses the same lock path refuses; absent = no calibration. A file th
 Recovery: the person at the instrument looks at the screen, then `sds_self_cal_finish(clear=true, owner_checked_screen=true)` (CLI
 `self-cal-finish --clear --owner-checked-screen`), which is refused before the deadline and works even while the server is latched; then
 `sds_health_check`. Deleting the settle state file (see the settle-state recovery above) does not touch the record.
+A close-out (`sds_self_cal_finish`) that was interrupted or killed after it began asking the scope leaves the record in phase `asking`:
+every later finish refuses and sends nothing (no second `*IDN?`), and the recovery is the same one, after the deadline.
+
+## The leftover record
+
+`<lock path>.leftover` (docs/safety.md, "The leftover record") is where the driver notes, before it does it, that it is stopping the
+acquisition for a multi-page `sds_waveform` or `sds_history_frames`, and that a session is open. `sds_status` and `sds_identify` report
+what is found there under `leftover`. Absent = nothing recorded. Unreadable (`record: "odd"`) = unknown: those two tools then refuse to
+stop a running acquisition by themselves (use `stop_first=true`, or `sds_control stop` first) until `sds_status(clear_leftover=true)`
+(CLI `status --clear-leftover`) has removed it; if it cannot be removed the result names the file and the `SDS2354XHD_LOCK` way out. A third file next
+to the lock, separate from the settle state and the calibration record: deleting one does not touch the others.

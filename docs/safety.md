@@ -201,6 +201,14 @@ self-calibration status query `:SYSTem:SELFCal?` were never exercised on this un
     gate is the real defence and this is the backstop. Then the error queue; then the record is removed. A USB write timeout
     there is the hang-class-2 signature and latches as usual. Silence until the deadline raises, never retries, and every tool
     keeps refusing.
+  - **Record before send, for the close-out too:** the phase becomes `asking` (written and read back) BEFORE the one `*IDN?` goes out; if
+    that cannot be recorded the `*IDN?` is not sent. A finish that is interrupted or killed from there on leaves `asking`, and every later
+    finish, in any process, reads it like `unanswered`: **no second `*IDN?`** to a scope that may still be calibrating, the person at the
+    instrument looks at the screen, and `clear` is refused until the deadline has passed. The cost: a finish killed between the record
+    and the write also needs the owner, because whether the question went out cannot be known. **As soon as the scope has answered with
+    its identity the record leaves `asking` again** (back to `sent`), before the error queue is read: a lost error-queue reply, an
+    interrupt or a failed removal after the answer leaves a record that the next finish simply closes out, and the error says so. (TODO-VERIFY: exercised on the fake
+    only; a real calibration was not run for it.)
   - **A record whose phase is still `sending`** means the process that started it ended before it could note that the command went
     out: whether the scope received it is UNKNOWN. After the quiet period finish still checks the unit, but reports
     `finished: false, command_sent: "unknown"` and tells the caller to ask the person at the instrument whether the screen showed
@@ -272,6 +280,71 @@ in AUTO or NORMal trigger mode stops it and sets it running again (also when the
 that then fails is added to the error), except after silence (a missed reply, a transport error: no `:TRIG:RUN`) or an interrupt (next section); the
 history read's stop and run follow the same rule, without the trigger-mode condition; a fetch of a running acquisition within 5 s of a memory-depth change is refused (a precaution, not a finding).
 
+## The leftover record
+
+What the driver knows it left changed is kept across sessions and processes in `<lock path>.leftover` (leftover.py), because a call that
+is interrupted, a process that is killed in mid-command and an MCP server that dies in mid-call can tell the next session nothing from
+memory. In this version it holds three entries, and **everything it does is report: nothing is sent to the scope because of it.**
+
+- **`stop`: the driver stopped the acquisition and has not confirmed a run since.** Written BEFORE `:TRIG:STOP` goes out for a
+  multi-page waveform read or a history read; removed after the confirmed `:TRIG:RUN`. A later `sds_status`, `sds_identify` or CLI
+  `status` says `leftover.stopped_by_driver`: which operation, how long ago, and that nothing is restarted automatically. There is
+  **never an automatic run**: the person decides. The entry goes:
+  - when the trigger status no longer reads stopped, that is when it is POSITIVELY one of `Auto`, `Arm`, `Ready`, `Trig'd`, `Roll`
+    (someone set it running; this also covers an entry that outlived its own restore). Any other reply, a stray or garbled one
+    included, keeps the entry. The report says "no longer reads stopped", not "running": in the dead-acquisition state this unit read
+    `Auto` (and `Arm` after a stop and run) with nothing acquired, and whether it is really acquiring is what `acquiring` says.
+    TODO-VERIFY: the full vocabulary of `:TRIG:STAT?` was not collected on the unit;
+  - on an explicit `run` once it is confirmed (never before), and on an explicit `stop`, `single` or `stop_first` through the driver,
+    the raw path's `:TRIG:RUN` / `:TRIG:STOP` included: the run state is then the caller's choice. A stop that went out but whose
+    error-queue check failed counts too; one that was refused before sending does not.
+  **The driver cannot see the front panel.** Run and then Stop pressed there, with no status call in between, leave an entry that says
+  the driver stopped it when the person did; the report says so. An entry recorded for another instrument (the identity hash differs;
+  the serial itself is never stored) is reported as such, not judged by this unit's status, and not dropped by this unit's run or stop.
+- **`session`: the marker of an open session.** Written by `connect()` once the lock is held, before the session sync sends anything;
+  removed at a clean close (an ordinary error is a clean close). A session that ends on an interrupt, or whose `Scope` is out of step at
+  the close, leaves it marked "interrupted"; a killed process leaves it as it is. The next session holds the lock, so a marker it finds
+  is the trace of a session that is gone: it becomes `previous_session` (the first one is kept, with a count). A status or identify
+  call shows it and, as the LAST thing it does (after every query of the snapshot has been answered), marks it shown; it is dropped
+  when the next session opens after that. So a status call that fails cannot use the report up, and it is shown by every status call
+  of the session that first shows it. A call whose result nobody reads still counts as showing it (an `sds_identify` at client
+  start-up, the snapshots returned by autoset, reset and recall). It names the operation only if that session had recorded a stop;
+  it is not updated per command.
+- **The rules** (the self-calibration record's, not the settle state's): record before send; only under the scope lock; the whole file
+  replaced atomically, fsync-ed and read back, never merged or stamped in place; read without following a symlink and without blocking;
+  only a small regular file of this user with one link and well-formed entries counts. The CODE never deletes an entry for its age or
+  boot id (a host reboot does not change the scope): each entry carries the wall clock, the sleep-proof monotonic clock and the boot
+  id, and its age is the smaller of the two clocks within one boot, the wall clock alone across boots.
+- **Where it lives, and what that loses.** The record sits next to the lock, and the default lock path is in the system temp directory
+  (`/tmp/sds2354xhd.lock`). The operating system empties that directory: at a reboot, and by its periodic cleaner for files not touched
+  for some days (the cleaner exists on this host; its exact rule was not checked). A stop left over a weekend, or across a host reboot,
+  can therefore be forgotten. **An absent record means "nothing is known", never "nothing was left".** For a bench where that matters,
+  set `SDS2354XHD_LOCK` to a lock file in a directory that is kept (the settle state and the self-calibration record move with it).
+- **A wall clock stepped back.** An entry dated more than 5 s ahead of the clock makes the record odd (below). The session that wrote
+  an entry never sees its own entry that way (it reads the record with a clock no earlier than its own last write, so it can still
+  remove its marker at a clean close). An entry that stays on disk across the step (a stop) is odd for LATER sessions until the clock has
+  caught up with it, at most the size of the step; then it reads normally again. Nothing is lost and nothing needs clearing; meanwhile
+  the tier below applies.
+- **Fail closed: only a file that does not exist means "nothing is recorded".** A file that is there but not clean (corrupt, hard-linked,
+  a symlink, a directory, oversized, another user's, dated more than 5 s ahead of the clock) is `record: "odd"`: leftovers are UNKNOWN, nothing is concluded from it, and no session replaces, merges or repairs it. What
+  that does, by harm:
+  - the driver **does not stop a running acquisition by itself**: a multi-page waveform read and a history read of a running acquisition
+    are refused, with the way out (`stop_first=true`, or stop it yourself); the same when the record cannot be written (an unwritable
+    directory, a write that does not read back). No record, no automatic stop;
+  - everything else works: single-page reads, `stop_first` reads, measurements, settings, explicit run and stop;
+  - the session still opens (its marker is then not written, and status says so under `leftover.problem`).
+- **Clearing is the person's explicit act:** `sds_status(clear_leftover=true)` or `status --clear-leftover` removes the entries (an
+  unreadable record included) before the snapshot is taken, and returns what they said (`leftover.cleared.removed`: operation, age,
+  trigger mode, process id), because this may be the only time anyone sees them. THE REMOVAL ITSELF sends nothing to the scope; the
+  call around it is an ordinary status call (session sync, identity check, the snapshot's queries), so the scope must be answering.
+  It is for after someone has looked at the instrument; over MCP the tool is annotated read-only, so the docstring is the only thing
+  that tells a model not to pass the flag unasked. A record that cannot be removed (another user's file in a shared sticky directory,
+  a directory in its place) is said so with the two ways out: remove that file yourself if you may, or point `SDS2354XHD_LOCK` at a
+  lock file in a directory you own and restart the server. On a shared host any local user can put the automatic stop out of action
+  this way (the same class as the self-calibration record there); on a single-user bench it does not arise.
+- Not in this version: the `:WAV:` pointers, the `*ESE` original and the `measure` leftovers are not recorded yet, and
+  `sds_health_check` does not report the record (it stays the minimal latch-recovery path).
+
 ## Interrupts (Ctrl-C, `SystemExit`)
 
 An interrupt can land between a USB write and the read of its reply: a command may be half in flight and a reply unread. It is treated like
@@ -288,16 +361,26 @@ silence, more strictly:
   items it switched on (they stay on the display), the simple-measurement source and measurement switched on, and `*ESE` at a sync
   token (a value from 32 to 61) if the interrupt fell inside a sentinel exchange, which includes the patient wait after a missed reply. The
   interrupt carries a note listing them. A `KeyboardInterrupt` that reaches the top shows it in the traceback; a `SystemExit` or a killed
-  process shows nothing, and nothing durable records it: the next session finds the trigger status `Stop` with no reason given.
+  process shows nothing. Durable (the leftover record, above): that the driver stopped the acquisition, and that a session did not end
+  cleanly; the next status call says both. Not durable yet: the pointers, `*ESE` and the measurement leftovers.
 - **The same `Scope` object refuses every further command** (`ScopeError`: "interrupted ... call sync()") until an explicit `sync()` that
   SUCCEEDS, because the unread reply would answer the next query (wrong values, silently). Every method refuses, `health()` included; nothing
-  syncs implicitly; a `sync()` that fails (a transport error, a failing sentinel with the fallback forbidden, a bad `SDS2354XHD_SYNC`)
+  syncs implicitly (one exception, below: `health()` on an object that is also latched); a `sync()` that fails (a transport error, a failing sentinel with the fallback forbidden, a bad `SDS2354XHD_SYNC`)
   leaves the object marked. The mark is set by every driver method that calls the transport, the patient read of the self-calibration
-  close-out included (a test checks that no transport call sits outside them).
+  close-out included. Tests: by syntax tree over every module of the package, no attribute named `transport` is used outside those
+  methods; the three other holders of the transport object (the local name in `connect()`, the debug bracket's recorder and the
+  recording wrapper's inner transport) are pinned to their present uses by name; and every public method and property of `Scope`,
+  found by enumeration, sends nothing on a marked object (those that stop at argument validation are called again with valid ones).
 - **If the interrupt fell in the check that follows a missed reply** (the scope had not answered a command and the driver was waiting on its
-  sentinel, up to 22 s: the likeliest moment for a Ctrl-C), no hang is latched, because the verdict never came. The note and the refusal then
+  sentinel, up to 22 s: the likeliest moment for a Ctrl-C; also a health check or a session sync whose own sentinel had already gone
+  unanswered once), no hang is latched, because the verdict never came. The note and the refusal then
   name the unanswered command and say the scope may be hung: look at its screen and front panel first, and if the display is frozen or
   the panel is dead send nothing, no `sync()` and no new session ("if a scope stops answering, stop"). `sync()` writes to the scope.
+  A check that ends in an ordinary error instead is reported as that error and leaves no such warning behind.
+- **`health()` and the latch:** a health check of a scope latched as not answering lifts the latch for its fresh look and puts it back
+  if the check ends without a verdict (an interrupt, an error). An object that is BOTH latched and out of step is the one case where
+  `health()` runs the `sync()` itself: `sync()` refuses a latched object and `health()` would refuse a marked one, so after the owner
+  has recovered the scope the health check is the way back (library use; the MCP server and the CLI open a new object per call).
 - `sync()` discards the unread reply and, if this object's exchange left a token in `*ESE`, puts
   the original back. A new session syncs anyway, but it reads a leftover token as the original and keeps it: the original is then lost (it was 0
   on this unit; `*RST` does not reset `*ESE`).

@@ -25,6 +25,7 @@ if the scope queued anything.
 from __future__ import annotations
 
 import functools
+import hashlib
 import math
 import os
 import re
@@ -44,6 +45,7 @@ from .scpi import (MEASURE_ITEMS, ScpiError, canon_reply, choose, fmt_num, onoff
 from .extras import ExtrasMixin
 from .liveness import LivenessMixin
 from .panel import Bracket, PanelMixin, RecordingTransport, debug_target
+from . import leftover as _leftover
 from . import selfcal as _selfcal
 from .selfcal import SelfCalMixin
 from .state import PROCESS as _PROCESS_STATE, RECOVERY, SharedState
@@ -76,6 +78,9 @@ AVERAGE_COUNTS = (4, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192)
 ERES_BITS = (0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0)
 WIDTHS = ("BYTE", "WORD")
 STOPPED_STATES = ("STOP", "FSTOP")
+# The trigger statuses that mean "not stopped" (`trigger_status`), lower case. A stop entry of the leftover record is dropped only on one
+# of these. TODO-VERIFY: the full vocabulary of `:TRIG:STAT?` on this unit was not collected (docs/protocol-notes.md).
+RUNNING_STATES = ("auto", "arm", "ready", "trig'd", "roll")
 
 # Measured on hardware (function check part A): the memory depths the unit accepts depend on the channels that are on.
 DEPTHS_FAST = ("20k", "200k", "2M", "20M")  # one channel, or C1+C3, C2+C4, C1+C4, C2+C3: 2 GSa/s per channel
@@ -249,10 +254,15 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
     # (replies take 1-3 ms; each timed-out read also costs a USB abort/clear, so every window is ~25 ms more)
     dead: str | None = field(default=None, init=False)
     # Set when an interrupt (Ctrl-C and its kind) landed in the middle of a command: a reply may be unread, so the next replies could
-    # answer the wrong queries. `_guard()` refuses everything until `sync()`, which clears it.
+    # answer the wrong queries. `_guard()` refuses everything until a `sync()` that SUCCEEDS, which clears it.
     out_of_step: str | None = field(default=None, init=False)
     # The command whose reply was missed, while the check that follows it (`_alive`) has not reached a verdict
     _missed_reply: str | None = field(default=None, init=False, repr=False)
+    # The leftover record (leftover.py): why the last update of it failed (None: it is on disk), and this session's marker
+    _leftover_problem: str | None = field(default=None, init=False, repr=False)
+    _session_marked: bool = field(default=False, init=False, repr=False)
+    _session_wanted: bool = field(default=False, init=False, repr=False)
+    _leftover_latest: float = field(default=-math.inf, init=False, repr=False)
     # The original `*ESE` when an interrupt stopped a sentinel exchange before the original was written back (the unit may hold the token)
     _ese_unrestored: int | None = field(default=None, init=False, repr=False)
     sync_method: str | None = field(default=None, init=False)  # "ese", "idn" or None (not yet synced)
@@ -290,7 +300,7 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
 
     def _hang_warning(self) -> str:
         """For an interrupt that stopped the check which follows a missed reply: the scope may be hung, and `sync()` writes to it."""
-        return (f"THE SCOPE HAD NOT ANSWERED {self._missed_reply!r} when the call was interrupted, and the check whether it is still "
+        return (f"THE SCOPE HAD NOT ANSWERED {self._missed_reply} when the call was interrupted, and the check whether it is still "
                 "answering did not finish: it may be hung. Look at its screen and front panel BEFORE anything else: if the display is "
                 "frozen or the panel is dead, send nothing (no sync(), no new session) and power it off and on as for a hang.")
 
@@ -333,7 +343,7 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
         try:
             errors = self.drain_errors()
         except NoReply as e:
-            dead = self._alive_after_miss(command)
+            dead = self._alive_after_miss(command, shown=f"the error-queue read (':SYST:ERR?') after {command!r}")
             if dead:
                 raise dead from None
             raise ScopeError(f"sent {command!r} but the scope did not answer the error-queue check: the "
@@ -402,11 +412,15 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
         """The one patient read of the self-calibration close-out (selfcal.py), here so that it is marked like every transport call."""
         return self.transport.read_patient(timeout)
 
-    def _alive_after_miss(self, command: str, what: str | None = None) -> InstrumentUnresponsive | None:
+    def _alive_after_miss(self, command: str, what: str | None = None, shown: str | None = None) -> InstrumentUnresponsive | None:
         """`_alive` after a reply to `command` was missed. The command is remembered while the check runs: if an interrupt stops the
         check before its verdict, the refusal and the note say that the scope had already stopped answering (it may be hung)."""
-        self._missed_reply = command
-        dead = self._alive(what or command)
+        self._missed_reply = shown or repr(command)
+        try:
+            dead = self._alive(what or command)
+        except Exception:
+            self._missed_reply = None  # the check ended in an ordinary error, reported as such: nothing is pending (only an interrupt leaves it)
+            raise
         self._missed_reply = None  # a verdict was reached: answering, or latched in `dead`
         return dead
 
@@ -495,8 +509,8 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
         if mode not in ("auto", "ese", "idn"):  # before anything is cleared or sent
             raise ScopeError(f"SDS2354XHD_SYNC must be ese, idn or auto, not {mode!r}")
         was, missed = self.out_of_step, self._missed_reply
-        self.out_of_step = None  # lifted for the exchange itself (its put-back is not written while marked) ...
         try:
+            self.out_of_step = None  # lifted for the exchange itself (its put-back is not written while marked) ...
             method = self._sync(mode)
         except BaseException as e:
             if was and self.out_of_step is None:  # ... and put back if the sync did not complete (an interrupt in it has marked again)
@@ -634,20 +648,32 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
         n = max(1, math.ceil(self.health_timeout / 5.0))
         tries += [self.health_timeout / n] * n
         text = None
-        for to in tries:
-            try:
-                text = self.transport.query(command, to)
-                break
-            except NoReply:
-                continue
-        if text is None:
-            raise NoReply(f"no reply to {command} in {sum(tries):g} s")
-        for _ in range(8):
-            if matches(text):
-                return
-            text = self._read_text(self.liveness_timeout)
-        raise ScopeError("replies are out of step with the commands (the sync reply is not among the "
-                         "strays); reopen the scope")
+        mine = False  # did THIS wait note the missed reply (a health check or a session sync: no query went unanswered before it)
+        try:
+            for to in tries:
+                try:
+                    text = self.transport.query(command, to)
+                    break
+                except NoReply:
+                    if self._missed_reply is None:
+                        # the sentinel itself went unanswered: from here on an interrupt means "the scope may be hung"
+                        self._missed_reply, mine = repr(command), True
+                    continue
+            if text is None:
+                raise NoReply(f"no reply to {command} in {sum(tries):g} s")
+            for _ in range(8):
+                if matches(text):
+                    break
+                text = self._read_text(self.liveness_timeout)
+            else:
+                raise ScopeError("replies are out of step with the commands (the sync reply is not among the "
+                                 "strays); reopen the scope")
+        except Exception:
+            if mine:
+                self._missed_reply = None  # an ordinary end, reported by the caller (silence becomes a latch): nothing is pending
+            raise
+        if mine:
+            self._missed_reply = None
 
     @_in_flight
     def _alive_ese(self, what: str) -> bool:
@@ -790,9 +816,20 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
     def run(self) -> None:
         self.write(":TRIG:RUN")  # measured: status goes to Auto
         self._state().update(run_at=self.wallclock())  # (the change itself is marked by write())
+        self._clear_stop()  # confirmed (the error queue was read): the driver's own stop, if one is recorded, is over
 
     def stop(self) -> None:
-        self.write(":TRIG:STOP")  # measured: status goes to Stop
+        """An explicit stop: the run state is now the caller's choice, so a stop the driver had recorded as its own is forgotten.
+        (The driver's own stop-for-a-fetch does not come through here: it writes `:TRIG:STOP` after recording it.)"""
+        try:
+            self.write(":TRIG:STOP")  # measured: status goes to Stop
+        except ScopeError:
+            # the stop WENT OUT and only its error-queue check failed (rejected, or unconfirmed): it was still the caller's choice.
+            # (A refusal before sending, object latched or out of step, sent nothing: the record stays.)
+            if not self.dead and not self.out_of_step:
+                self._clear_stop()
+            raise
+        self._clear_stop()
 
     def single(self) -> None:
         """Arm a single acquisition: stop, then trigger mode SINGle (the
@@ -800,6 +837,7 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
         open input never triggers)."""
         self.write(":TRIG:STOP")
         self.write(":TRIG:MODE SING")
+        self._clear_stop()  # an explicit choice of run state
 
     def force_trigger(self) -> dict:
         """Force a trigger with `:TRIG:MODE FTRIG` (a documented mode value),
@@ -856,6 +894,198 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
         now = self.wallclock()
         _PROCESS_STATE["changed_at"] = now  # module level: shared by every Scope of this process
         self._state().update(changed_at=now)
+
+    # ------------------------------------------------ the leftover record (leftover.py; docs/safety.md)
+    def _leftover_update(self, change) -> str | None:
+        """Apply `change` to the leftover record. None if it is on disk, otherwise why not. Never raises: the callers decide what a
+        record that cannot be written means for them (the stop bracket refuses; the session marker is reported)."""
+        if not getattr(self.transport, "holds_lock", True):
+            return "internal error: the leftover record is only written while the scope lock is held"
+        try:
+            why = _leftover.update(change, self._leftover_now())
+        except Exception as e:  # noqa: BLE001  (an odd clock, a full disk, anything: the record is then simply not written)
+            why = f"the leftover record could not be updated ({type(e).__name__}: {e})"
+        self._leftover_problem = why
+        return why
+
+    def _leftover_now(self) -> float:
+        """The wall clock for reading the record, never earlier than the latest time this object itself wrote into it: a wall clock
+        stepped BACK during a session must not make the session's own marker look dated in the future (odd), which would stop it
+        from removing that marker at its clean close."""
+        self._leftover_latest = max(self._leftover_latest, self.wallclock())
+        return self._leftover_latest
+
+    def _idn_sha(self) -> str | None:
+        """A short hash of this unit's identity (never the serial itself), so an entry is not applied to another instrument."""
+        return None if self._idn_text is None else hashlib.sha256(self._idn_text.encode()).hexdigest()[:16]
+
+    def _record_stop(self, op: str, mode: str | None, instead: str) -> None:
+        """BEFORE the driver stops a running acquisition on its own initiative: write the stop entry and read it back. If that cannot
+        be done the stop is refused (no record, no automatic stop); `instead` says what the caller can do."""
+        now, mono = self.wallclock(), self.monoclock()
+
+        def change(d: dict) -> None:
+            d[_leftover.STOP] = _leftover.entry(now, mono, op=op, mode=mode, idn=self._idn_sha())  # an older entry is stale: it was running
+            if _leftover.SESSION in d:
+                d[_leftover.SESSION]["op"] = op
+
+        why = self._leftover_update(change)
+        if why:
+            raise ScopeError(f"refused, nothing was stopped: the acquisition is running and {op} would stop it and set it running "
+                             f"again, but the stop cannot be recorded first ({why}), so a later session could not be told about an "
+                             f"acquisition left stopped. Either {instead}; or, if the record is unreadable, "
+                             f"{_leftover.CLEAR_HOW}; if its directory is not writable, point SDS2354XHD_LOCK at a lock file in a "
+                             "directory you own")
+
+    def _clear_stop(self) -> None:
+        """After a confirmed `:TRIG:RUN`, or an explicit stop or single (the run state is then the caller's choice). Best effort: an
+        entry that cannot be removed is dropped later, when a status call reads the acquisition as running."""
+        mine = self._idn_sha()
+
+        def change(d: dict) -> None:
+            there = (d.get(_leftover.STOP) or {}).get("idn")
+            if there is None or mine is None or there == mine:  # an entry recorded for another instrument is not this one's to drop
+                d.pop(_leftover.STOP, None)
+
+        self._leftover_update(change)
+
+    def session_opened(self) -> None:
+        """`connect()` calls this once the lock is held, BEFORE the session sync: the marker of an open session. A marker that is
+        already there belongs to a session that did not end cleanly (it would have removed it, and it no longer holds the lock): it
+        is kept as `previous_session` (the first one, with a count) until a status call has shown it."""
+        now, mono = self.wallclock(), self.monoclock()
+        self._session_wanted = True
+
+        def change(d: dict) -> None:
+            if d.get(_leftover.PREVIOUS, {}).get("shown"):
+                d.pop(_leftover.PREVIOUS)  # a status call of an earlier session showed it and completed: it has been seen
+            old = d.pop(_leftover.SESSION, None)
+            if old is not None:
+                prev = d.get(_leftover.PREVIOUS)
+                if prev is None:
+                    d[_leftover.PREVIOUS] = {**old, "count": 1}
+                else:
+                    prev["count"] = int(prev.get("count") or 1) + 1
+            d[_leftover.SESSION] = _leftover.entry(now, mono, pid=os.getpid())
+
+        self._session_marked = self._leftover_update(change) is None
+
+    def session_closed(self, clean: bool) -> None:
+        """A clean close removes the marker. A session that ends on an interrupt (or with this object out of step) leaves it, with
+        the word "interrupted"; a killed process leaves it as it was. Never raises."""
+        if not self._session_marked:
+            return
+        if clean:
+            self._leftover_update(lambda d: d.pop(_leftover.SESSION, None))
+        else:
+            self._leftover_update(lambda d: d.get(_leftover.SESSION, {}).__setitem__("end", "interrupted"))
+
+    def leftover_report(self, trigger_status: str | None = None) -> dict:
+        """What earlier sessions (or this one) are known to have left changed, for `sds_status`, `sds_identify` and the CLI status.
+        Report only: nothing is restarted or repaired from it. A stop entry is checked against the trigger status first (read here
+        if it was not passed in) and dropped when the acquisition is running; `previous_session` is shown once and then dropped."""
+        now, mono = self._leftover_now(), self.monoclock()
+        status, data = _leftover.read(now)
+        out: dict[str, Any] = {"record": status}
+        if status == _leftover.ODD:
+            out["note"] = (_leftover.odd_text() + ". Until it is cleared a multi-page waveform read or a history read of a RUNNING "
+                           "acquisition is refused (the driver does not stop an acquisition it cannot record). To clear it: "
+                           + _leftover.CLEAR_HOW + ".")
+            return out
+        drop: list[str] = []
+        shown = False
+        stop = data.get(_leftover.STOP)
+        if stop is not None:
+            other = bool(stop.get("idn")) and self._idn_sha() is not None and stop["idn"] != self._idn_sha()
+            if trigger_status is None and not other:
+                try:
+                    trigger_status = self.trigger_status()
+                except SdsError:
+                    trigger_status = None
+            what = {"operation": stop.get("op"), "age_s": round(_leftover.age(stop, now, mono), 1)}
+            if stop.get("mode"):
+                what["trigger_mode_then"] = stop["mode"]
+            if other:
+                out["stopped_by_driver"] = {**what, "note": "recorded for a DIFFERENT instrument (the identity differs): it says nothing "
+                                            "about this one. " + _leftover.CLEAR_HOW}
+            elif trigger_status is not None and trigger_status.strip().lower() in RUNNING_STATES:
+                # only on a status that is positively one of the running ones: a stray or garbled reply keeps the entry
+                drop.append(_leftover.STOP)
+                out["stop_record_dropped"] = (f"the driver had stopped the acquisition for {stop.get('op')} and not restarted it, but the "
+                                              f"trigger status now reads {trigger_status.strip()}: it no longer reads stopped (someone set it "
+                                              "running), so the record was removed. Whether it is really acquiring is what `acquiring` says")
+            else:
+                out["stopped_by_driver"] = {
+                    **what, "trigger_status": None if trigger_status is None else trigger_status.strip(),
+                    "note": (f"THE DRIVER STOPPED THE ACQUISITION for {stop.get('op')} about {what['age_s']:.0f} s ago and did not set "
+                             "it running again (the call was interrupted, the process was killed, or the scope went silent). Nothing is "
+                             "restarted automatically: if it should be running, use run (sds_control run). An explicit run, stop or "
+                             "single through the driver removes this record. The driver CANNOT SEE THE FRONT PANEL: if someone has "
+                             "pressed Run and then Stop there since, the acquisition is stopped by their choice and this record is "
+                             "out of date."
+                             + ("" if trigger_status is None or trigger_status.strip().lower() in ("stop", "fstop") else
+                                f" (The trigger status read {trigger_status.strip()!r}, which is not a status the driver knows: the "
+                                "record is kept.)"))}
+        prev = data.get(_leftover.PREVIOUS)
+        if prev is not None:
+            shown = not prev.get("shown")
+            n = int(prev.get("count") or 1)
+            out["previous_session"] = {
+                "ended": "interrupted (Ctrl-C or an exit in mid-session)" if prev.get("end") else "not cleanly: killed or crashed (no end was recorded)",
+                "age_s": round(_leftover.age(prev, now, mono), 1), "pid": prev.get("pid"), "operation": prev.get("op"), "count": n,
+                "note": ("an earlier session did not end cleanly" + (f" ({n} of them; this is the first)" if n > 1 else "")
+                         + ": a command may have been cut off in mid-flight. The session sync has put the reply stream in step; settings "
+                         "it was changing may be left changed (read them back). This is shown until the next session opens after "
+                         "a status call that completed.")}
+        if drop or shown:
+            def change(d: dict) -> None:
+                for k in drop:
+                    d.pop(k, None)
+                if shown and _leftover.PREVIOUS in d:
+                    d[_leftover.PREVIOUS]["shown"] = True  # dropped when the NEXT session opens, not now: this call may still fail
+            self._leftover_update(change)
+        if self._leftover_problem:
+            out["problem"] = self._leftover_problem
+        return out
+
+    def clear_leftover(self) -> dict:
+        """The person's explicit act (`sds_status(clear_leftover=true)`, `status --clear-leftover`): remove what the record holds,
+        an unreadable record included, and SAY WHAT WAS REMOVED (the entries' content, not only their names: this may be the only
+        time anyone sees them). The removal itself sends nothing to the scope (the status call it is part of makes its usual
+        queries); this session's own marker is written again."""
+        now, mono = self._leftover_now(), self.monoclock()
+        status, data = _leftover.read(now)
+        out: dict[str, Any] = {"was": status, "removal_sent_to_scope": "nothing (the status call itself makes its usual queries)"}
+        stuck = (f"remove the file {_leftover.record_path()} yourself if you may (it can belong to another user, or be a directory); "
+                 "if you may not, point SDS2354XHD_LOCK at a lock file in a directory you own and restart the MCP server (the "
+                 "leftover record, the settle state and the self-calibration record all sit next to the lock, so check first "
+                 "that no self-calibration is recorded under the old path)")
+        if status == _leftover.ODD:
+            why = _leftover.remove()
+            if why is not None:
+                out["cleared"] = False
+                out["note"] = f"the unreadable record could not be removed ({why}): {stuck}"
+                return out
+            out["removed"] = {"the unreadable record": "its content could not be read, so what it said is not known"}
+            self._leftover_problem = None
+            if self._session_wanted:
+                self.session_opened()
+        else:
+            gone = {}
+            for k in (_leftover.STOP, _leftover.PREVIOUS):
+                if k in data:
+                    e = data[k]
+                    gone[k] = {"age_s": round(_leftover.age(e, now, mono), 1),
+                               **{name: e[key] for name, key in (("operation", "op"), ("trigger_mode_then", "mode"), ("pid", "pid"),
+                                                                 ("count", "count"), ("end", "end")) if e.get(key) is not None}}
+            why = self._leftover_update(lambda d: [d.pop(k, None) for k in gone])
+            if why:
+                out["cleared"] = False
+                out["note"] = f"{why}: {stuck}"
+                return out
+            out["removed"] = gone
+        out["cleared"] = True
+        return out
 
     def _state_problem(self) -> str | None:
         """`SharedState.problem()` after letting a failed write heal itself (while the lock is held)."""
@@ -1605,7 +1835,11 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
 
         Run state: a multi-page read of an acquisition that is running in AUTO or
         NORMal mode stops it and sets it running again (also when the stop itself is
-        reported rejected: it may have taken effect). What is NOT put back: after
+        reported rejected: it may have taken effect). The stop is written to the
+        leftover record BEFORE it is sent and removed after the confirmed run, so a
+        later session can say that the driver left the acquisition stopped; if the
+        record cannot be written or is unreadable the read is refused and nothing is
+        stopped (pass `stop_first=True`, or clear the record). What is NOT put back: after
         silence (a missed reply, a transport error) no `:TRIG:RUN` is sent, so the
         acquisition is left stopped; once the scope has stopped answering nothing is
         sent at all; and after an interrupt (Ctrl-C, SystemExit) nothing is sent
@@ -1640,7 +1874,7 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
 
         def left_behind() -> list[str]:
             left = ["the acquisition may be left STOPPED (it was running and was stopped for the fetch: set it running again with "
-                    "run)"] if stopped_by_us else []
+                    "run; the stop is recorded, and the status of a later session says so)"] if stopped_by_us else []
             if saved:
                 left.append("the :WAV: readout pointers (source, width, start, points, interval, byte order) may be left changed")
             return left
@@ -1661,7 +1895,8 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
         if not stop_first:
             was_running = self.trigger_status().strip().lower() not in ("stop", "fstop")
             # only AUTO and NORMal come back to the state they were in with a plain RUN; SINGle armed (Ready/Arm) would become continuous
-            can_autostop = was_running and self.query(":TRIG:MODE?").strip().upper().startswith(("AUTO", "NORM"))
+            mode_then = self.query(":TRIG:MODE?").strip() if was_running else None
+            can_autostop = was_running and mode_then.upper().startswith(("AUTO", "NORM"))
             age = self._depth_change_age()
             if was_running and age is not None and age < RUNNING_FETCH_AFTER_DEPTH_S:
                 raise ScopeError(
@@ -1705,8 +1940,11 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
             if can_autostop and want > chunk:
                 # each `:WAV:DATA?` page reads whatever record is current: on a running acquisition pages from different acquisitions
                 # would be spliced together. Stop for the fetch and set it running again afterwards.
+                # recorded BEFORE the stop goes out (leftover.py): a later session can then say who stopped it. No record, no stop.
+                self._record_stop("a multi-page waveform read", mode_then,
+                                  "pass stop_first=true (the acquisition is then stopped, and left stopped, on your instruction)")
                 stopped_by_us = True  # set BEFORE the stop goes out: an interrupt or a failure in the middle of it may have stopped it
-                self.stop()
+                self.write(":TRIG:STOP")  # not stop(): that is the explicit stop, which forgets the record
                 notes.append(f"the acquisition was running and the fetch needs {-(-want // chunk)} pages, so it was stopped for the fetch "
                              "and set running again afterwards (pages of a running acquisition can come from different acquisitions)")
             elif was_running and not can_autostop and want > chunk:
@@ -1819,7 +2057,7 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
                 self.write(f":WAV:{key} {value}", check=False)
             self._drain(self.liveness_timeout)
         except NoReply:
-            dead = self._alive_after_miss("the waveform pointer restore")
+            dead = self._alive_after_miss("the waveform pointer restore", shown="the error-queue read (':SYST:ERR?') after the waveform pointer restore")
             notes.append("the waveform pointers may not all have been restored (no reply to the "
                          "confirmation read); read them back" + ("; the scope has stopped answering" if dead else ""))
         except (SdsError, ValueError) as e:
@@ -1862,6 +2100,9 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
         if is_query:
             raise ScopeError("raw_write needs a command, not a query; use raw_query")
         self.write(command.strip())
+        head = command.strip().split(" ")[0].lstrip(":").upper().split(":")
+        if len(head) == 2 and head[0] in ("TRIG", "TRIGGER") and head[1] in ("RUN", "STOP"):
+            self._clear_stop()  # an explicit run or stop by the raw path is the caller's choice of run state too
 
     # --------------------------------------------- dedicated destructive ops
     @_in_flight
@@ -1886,7 +2127,7 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
     def snapshot(self, check_acquisition: bool = True) -> dict:
         """Everything worth knowing at a glance (queries the probe saw answered). Unless `check_acquisition` is false it also says whether
         the scope is really acquiring (`acquiring`, `acquiring_note`, `acquisition_check`; see liveness.py)."""
-        return {
+        snap = {
             "acquisition": self.acquisition().to_dict(),
             "timebase": self.timebase().to_dict(),
             "channels": [self.channel(n).to_dict() for n in CHANNELS],
@@ -1897,6 +2138,10 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
             "panel": self.remote_state(),
             **self._acquiring_fields(check_acquisition),
         }
+        # LAST, after every query of the snapshot has been answered: the report marks `previous_session` as shown, and a status call
+        # that fails must not have used that up. (It sends nothing itself: the trigger status read above is handed in.)
+        snap["leftover"] = self.leftover_report(snap["trigger"].get("status"))
+        return snap
 
     def _acquiring_fields(self, check: bool = True) -> dict:
         if not check:
@@ -1907,11 +2152,27 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
     def health(self) -> dict:
         """Is the SCPI processor answering? A patient `*IDN?` sentinel (a busy
         scope gets `health_timeout` seconds), which also puts the reply stream
-        back in step, then a normal `*IDN?` and the error queue."""
-        if self.out_of_step:  # refused up front, and no implicit sync: the sentinel below would write to the scope
+        back in step, then a normal `*IDN?` and the error queue.
+
+        An object that is out of step (an interrupt) is refused up front, with no implicit sync: the sentinel would write to the
+        scope. The one exception is an object that is ALSO latched as not answering: there `sync()` refuses because of the latch and
+        this check would refuse because of the mark, so this check, which exists to take a fresh look after the owner has recovered
+        the scope, lifts the latch and runs the `sync()` itself. If the check ends without a verdict (an interrupt, an error) the
+        old latch is put back."""
+        was_dead = self.dead
+        if self.out_of_step and not was_dead:
             raise ScopeError(self.out_of_step)
         self.dead = None  # a fresh look: the caller decides whether to trust the old latch
-        dead = self._alive("the health check")
+        try:
+            if self.out_of_step:  # latched AND marked: the way back is the sync (it is the same sentinel, plus the flush)
+                self.sync()
+                dead = None
+            else:
+                dead = self._alive("the health check")
+        except BaseException:
+            if self.dead is None:
+                self.dead = was_dead  # no verdict was reached: the scope is not known to answer, the latch stays
+            raise
         if dead:
             raise dead
         ident = self.identify()
@@ -1938,10 +2199,13 @@ def connect(serial: str | None = None, lock_timeout: float = 10.0,
         transport = RecordingTransport(transport)
     bracket = None
     ok = False
+    scope = None
+    clean = True
     try:
         if selfcal == "refuse":
             _selfcal.gate()  # again, now that the lock is held (another process may have started one meanwhile)
         scope = Scope(transport, timeout=timeout)
+        scope.session_opened()  # the marker of an open session, BEFORE the first command (leftover.py)
         if selfcal != "finish":
             try:
                 scope.sync()
@@ -1953,9 +2217,16 @@ def connect(serial: str | None = None, lock_timeout: float = 10.0,
             bracket.opened()
         yield scope
         ok = True
+    except BaseException as e:
+        clean = isinstance(e, Exception)  # an ordinary error ends a session in order; an interrupt does not
+        raise
     finally:
         try:
             if bracket is not None:
                 bracket.closing(ok, calibrating=_selfcal.read_record()[0] != _selfcal.ABSENT)
         finally:
-            transport.close()
+            try:
+                if scope is not None:
+                    scope.session_closed(clean and not scope.out_of_step)
+            finally:
+                transport.close()

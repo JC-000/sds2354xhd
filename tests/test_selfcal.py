@@ -656,9 +656,12 @@ def test_if_the_unanswered_mark_cannot_be_written_a_second_finish_still_sends_no
     monkeypatch.setattr(selfcal, "write_record", lambda rec, path=None: False if rec.get("phase") == "unanswered" else real(rec, path))
     with pytest.raises(ScopeError, match="could not be rewritten"):
         s.self_cal_finish()
-    assert record()[1]["phase"] == "sent"  # the mark failed
+    assert record()[1]["phase"] == "asking"  # the mark failed: the record stays where it was put BEFORE the `*IDN?` went out
     with pytest.raises(ScopeError, match="person at the instrument"):
         s.self_cal_finish()
+    other = Scope(fake, sleep=fake.advance, wallclock=fake.now, monoclock=fake.now)  # another process reads the same thing now
+    with pytest.raises(ScopeError, match="no second `\\*IDN\\?` is sent"):
+        other.self_cal_finish()
     assert [c for _, c, _ in fake.selfcal_log] == ["*IDN?"]  # still just the one
 
 
@@ -672,3 +675,142 @@ def test_the_cli_devices_command_is_gated_while_a_calibration_is_recorded(monkey
     fake, s = mk()
     s.self_cal_start(**GO)
     assert main(["devices"]) == 1 and calls == [1]  # recorded: refused, no descriptor read
+
+
+# ------------------------------------------------------------------------------------------ the `asking` phase (record before send)
+def test_the_record_says_asking_before_the_close_out_idn_goes_out_and_is_removed_when_the_scope_answers():
+    fake, s = mk(selfcal_s=10.0)
+    s.self_cal_start(**GO)
+    fake.advance(900)
+    seen = []
+    real = fake.write
+
+    def write(cmd, timeout=None):
+        seen.append((cmd, record()[1]["phase"] if record()[0] == selfcal.OK else record()[0]))
+        real(cmd, timeout)
+
+    fake.write = write
+    out = s.self_cal_finish()
+    assert seen[0] == ("*IDN?", "asking") and out["finished"] is True and record()[0] == selfcal.ABSENT
+
+
+@pytest.mark.parametrize("exc", [KeyboardInterrupt, SystemExit])
+def test_a_close_out_cut_off_after_its_idn_is_never_followed_by_a_second_idn(exc):
+    """Interrupted (or killed: the record on disk is the same) in the patient read. The next finish, in any process, sends nothing:
+    the person at the instrument looks at the screen, and the record can be cleared only after the calibration's deadline."""
+    fake, s = mk(selfcal_s=math.inf)  # still busy: nothing is answered
+    s.self_cal_start(**GO)
+    fake.advance(900)
+
+    def read_patient(timeout, clock=None):
+        raise exc()
+
+    real_patient = fake.read_patient
+    fake.read_patient = read_patient
+    with pytest.raises(exc):
+        s.self_cal_finish()
+    fake.read_patient = real_patient
+    assert record()[1]["phase"] == "asking" and s.out_of_step
+    other = Scope(fake, sleep=fake.advance, wallclock=fake.now, monoclock=fake.now, liveness_timeout=0.01)
+    with pytest.raises(ScopeError, match="cut off .* no second `\\*IDN\\?` is sent") as info:
+        other.self_cal_finish()
+    assert "person at the instrument" in str(info.value)
+    assert [c for _, c, _ in fake.selfcal_log] == ["*IDN?"]  # still just the one
+    with pytest.raises(ScopeError, match="cut off"):
+        selfcal.gate()  # every other tool keeps refusing, before any USB access
+    with pytest.raises(ScopeError, match="cut off"):
+        selfcal.precheck_finish(fake.now(), fake.now())  # and a finishing session is refused before it opens USB
+    with pytest.raises(NotAllowed, match="owner_checked_screen"):
+        selfcal.clear_record(False, fake.now(), fake.now())
+    with pytest.raises(NotAllowed, match="may still be running"):
+        selfcal.clear_record(True, fake.now(), fake.now())  # before the deadline: the calibration may still be running
+    fake.advance(1000)
+    assert selfcal.clear_record(True, fake.now(), fake.now())["cleared"] is True and record()[0] == selfcal.ABSENT
+
+
+def test_if_asking_cannot_be_recorded_the_close_out_idn_is_not_sent(monkeypatch):
+    fake, s = mk(selfcal_s=10.0)
+    s.self_cal_start(**GO)
+    fake.advance(900)
+    mark = len(fake.selfcal_log) + len(fake.log)
+    real = selfcal.write_record
+    monkeypatch.setattr(selfcal, "write_record", lambda rec, path=None: False if rec.get("phase") == "asking" else real(rec, path))
+    with pytest.raises(ScopeError, match="nothing was sent: the record could not be moved to phase 'asking'"):
+        s.self_cal_finish()
+    assert len(fake.selfcal_log) + len(fake.log) == mark and record()[1]["phase"] == "sent"
+    monkeypatch.setattr(selfcal, "write_record", real)
+    assert s.self_cal_finish()["finished"] is True  # once it can be recorded, the close-out goes ahead
+
+
+def test_a_record_left_in_sending_still_reports_the_command_as_unknown_after_the_asking_step():
+    fake, s = mk(selfcal_s=10.0)
+    s.self_cal_start(**GO)
+    assert selfcal.write_record({**record()[1], "phase": "sending"})
+    fake.advance(900)
+    out = s.self_cal_finish()
+    assert out["finished"] is False and out["command_sent"] == "unknown"
+
+
+# ------------------------------------------------------------------------------------------ round 22: the scope ANSWERED
+@pytest.mark.parametrize("how", ["lost reply", "interrupt", "unlink fails"])
+def test_a_close_out_whose_idn_was_answered_can_be_run_again_when_what_follows_fails(how, monkeypatch):
+    """R22-1. The scope answered `*IDN?` with its identity: the calibration is over and the question is no longer open. A failure
+    AFTER that (the error-queue read, an interrupt there, the removal of the record) must leave a record that a second finish closes
+    out, as before the `asking` phase existed; it must not lock every tool out until the deadline with an untrue "cut off"."""
+    fake, s = mk(selfcal_s=10.0)
+    s.self_cal_start(**GO)
+    fake.advance(900)
+    state = {"n": 0}
+    real = fake.write
+
+    def write(cmd, timeout=None):
+        real(cmd, timeout)
+        if cmd == ":SYST:ERR?" and state["n"] == 0:
+            state["n"] = 1
+            if how == "lost reply":
+                fake.replies.clear()  # one lost reply; the scope is alive
+            elif how == "interrupt":
+                raise KeyboardInterrupt()
+
+    fake.write = write
+    if how == "unlink fails":
+        real_unlink = selfcal.os.unlink
+
+        def unlink(p, *a, **k):
+            if str(p).endswith(".selfcal") and state["n"] < 2:
+                state["n"] = 2
+                raise PermissionError(1, "Operation not permitted")
+            return real_unlink(p, *a, **k)
+
+        monkeypatch.setattr(selfcal.os, "unlink", unlink)
+    with pytest.raises(BaseException) as info:
+        s.self_cal_finish()
+    fake.write = real
+    assert record()[1]["phase"] == "sent"  # not `asking`: the scope had answered
+    if how == "lost reply":
+        assert "call sds_self_cal_finish again" in " ".join(info.value.__notes__)
+    again = Scope(fake, sleep=fake.advance, wallclock=fake.now, monoclock=fake.now, liveness_timeout=0.01)  # a new session
+    fake.replies.clear()
+    out = again.self_cal_finish()
+    assert out["finished"] is True and record()[0] == selfcal.ABSENT
+    selfcal.gate()  # open again
+
+
+def test_a_close_out_that_cannot_move_the_record_back_says_so_and_stays_closed(monkeypatch):
+    """The fail-closed corner of R22-1: the answer came, the record could not leave `asking`, and then the error-queue read failed."""
+    fake, s = mk(selfcal_s=10.0)
+    s.self_cal_start(**GO)
+    fake.advance(900)
+    real_write = selfcal.write_record
+    monkeypatch.setattr(selfcal, "write_record", lambda rec, path=None: False if rec.get("phase") == "sent" else real_write(rec, path))
+    real = fake.write
+
+    def write(cmd, timeout=None):
+        real(cmd, timeout)
+        if cmd == ":SYST:ERR?":
+            fake.replies.clear()
+
+    fake.write = write
+    with pytest.raises(Exception) as info:
+        s.self_cal_finish()
+    assert record()[1]["phase"] == "asking" and "could not be moved back from 'asking'" in " ".join(info.value.__notes__)

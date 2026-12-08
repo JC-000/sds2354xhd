@@ -590,7 +590,7 @@ def test_after_an_interrupt_in_the_wait_that_follows_a_missed_reply_the_person_i
     hook(fake, on_write)
     with pytest.raises(KeyboardInterrupt) as info:
         s.fetch_waveform("C1", points=100, max_chunk=40)
-    assert s.dead is None and s._missed_reply == ":WAV:DATA?"
+    assert s.dead is None and s._missed_reply == "':WAV:DATA?'"
     for told in (notes_of(info), s.out_of_step):
         assert "HAD NOT ANSWERED ':WAV:DATA?'" in told and "may be hung" in told and "screen and front panel BEFORE" in told
         assert "send nothing (no sync()" in told
@@ -625,7 +625,7 @@ def test_a_successful_sync_forgets_the_missed_reply():
     hook(fake, on_write)
     with pytest.raises(KeyboardInterrupt):
         s.query(":ACQ:MDEP?")
-    assert s._missed_reply == ":ACQ:MDEP?" and "HAD NOT ANSWERED" in s.out_of_step
+    assert s._missed_reply == "':ACQ:MDEP?'" and "HAD NOT ANSWERED" in s.out_of_step
     assert s.sync() == "ese"  # the person looked: it is alive
     assert s._missed_reply is None and s.out_of_step is None and s.query(":ACQ:MDEP?") == "20M"
 
@@ -839,3 +839,356 @@ def test_measure_does_not_write_a_source_back_that_it_never_changed():
     with pytest.raises(ValueError):
         s2.measure("C1", ["NOSUCH"], enable=True)
     assert not any(c.startswith(":MEAS") for c in fake2.commands())
+
+
+# ============================================================================== round 21
+def test_a_check_that_ends_in_an_ordinary_error_does_not_leave_a_missed_reply_behind():
+    """R21-1. The check after a missed reply dies on a transport error (no interrupt, no verdict). A LATER, unrelated interrupt on a
+    healthy scope must not be reported as 'THE SCOPE HAD NOT ANSWERED <the old command>'."""
+    from siglent_sds2354xhd.errors import TransportError
+
+    fake, s = mk()
+    s.sync_mode = "idn"
+    s.sync()
+    state = {"lost": False, "failed": False}
+    real = fake.write
+
+    def write(cmd, timeout=None):
+        if cmd == "*IDN?" and state["lost"] and not state["failed"]:
+            state["failed"] = True
+            raise TransportError("USB write failed: injected")
+        real(cmd, timeout)
+        if cmd == ":ACQ:MDEP?" and not state["lost"]:
+            state["lost"] = True
+            fake.replies.clear()
+
+    fake.write = write
+    with pytest.raises(TransportError):
+        s.query(":ACQ:MDEP?")
+    fake.write = real
+    assert s._missed_reply is None and s.out_of_step is None and s.query(":TRIG:MODE?") == "AUTO"
+    interrupt_a_query(fake, s, ":TRIG:STAT?")
+    assert "HAD NOT ANSWERED" not in s.out_of_step
+
+
+def test_a_missed_error_queue_read_is_named_as_such():
+    """The nit: it was the `:SYST:ERR?` after the write that went unanswered, not the write."""
+    fake, s = mk()
+    s.sync()
+    state = {"n": 0}
+
+    def on_write(text):
+        if text == ":SYST:ERR?" and state["n"] == 0:
+            state["n"] = 1
+            fake.replies.clear()
+        elif text == "*ESE?" and state["n"] == 1:
+            state["n"] = 2
+            raise KeyboardInterrupt()
+
+    hook(fake, on_write)
+    with pytest.raises(KeyboardInterrupt):
+        s.write(":TRIG:RUN")
+    assert "HAD NOT ANSWERED the error-queue read (':SYST:ERR?') after ':TRIG:RUN'" in s.out_of_step
+
+
+def test_an_interrupted_health_check_of_a_latched_scope_keeps_the_latch():
+    """R21-2. `health()` lifts the latch for its fresh look; a Ctrl-C in its patient wait is not a verdict."""
+    from siglent_sds2354xhd.errors import InstrumentUnresponsive
+
+    fake, s = mk()
+    s.sync()
+    fake.wedged = True
+    with pytest.raises(InstrumentUnresponsive):
+        s.trigger_status()
+    latch = s.dead
+    assert latch
+
+    def on_write(text):
+        if text == "*IDN?":
+            raise KeyboardInterrupt()  # the person gives up during the patient wait
+
+    real = hook(fake, on_write)
+    with pytest.raises(KeyboardInterrupt):
+        s.health()
+    fake.write = real
+    assert s.dead == latch and s.out_of_step
+    with pytest.raises(InstrumentUnresponsive):
+        s.trigger_status()  # the latch speaks first
+
+
+def test_a_health_check_that_ends_in_an_ordinary_error_keeps_the_latch_too():
+    from siglent_sds2354xhd.errors import InstrumentUnresponsive, TransportError
+
+    fake, s = mk()
+    s.sync()
+    fake.wedged = True
+    with pytest.raises(InstrumentUnresponsive):
+        s.trigger_status()
+    latch = s.dead
+
+    def boom(cmd, timeout=None):
+        raise TransportError("USB write failed: injected")
+
+    fake.write = boom
+    with pytest.raises(TransportError):
+        s.health()
+    assert s.dead == latch
+
+
+@pytest.mark.parametrize("call", ["health", "sync"])
+def test_an_interrupt_in_a_sentinel_wait_that_went_unanswered_says_the_scope_may_be_hung(call):
+    """R21-2. No query went unanswered before these two waits; the sentinel itself did."""
+    fake, s = mk()
+    s.sync()
+    if call == "sync":
+        interrupt_a_query(fake, s)
+        assert "HAD NOT ANSWERED" not in s.out_of_step
+    fake.wedged = True
+    fake.replies.clear()
+    state = {"n": 0}
+
+    def on_write(text):
+        if text == "*IDN?":
+            state["n"] += 1
+            if state["n"] == 2:  # the first try has timed out; the second, patient one is interrupted
+                raise KeyboardInterrupt()
+
+    hook(fake, on_write)
+    with pytest.raises(KeyboardInterrupt):
+        getattr(s, call)()
+    assert "HAD NOT ANSWERED '*IDN?'" in s.out_of_step and "may be hung" in s.out_of_step and s.dead is None
+
+
+def test_a_sentinel_wait_that_is_answered_or_that_latches_leaves_no_missed_reply_behind():
+    from siglent_sds2354xhd.errors import InstrumentUnresponsive
+
+    fake, s = mk()
+    s.sync()
+    assert s.health()["alive"] and s._missed_reply is None
+    fake.wedged = True
+    with pytest.raises(InstrumentUnresponsive):
+        s.health()
+    assert s._missed_reply is None and s.dead
+
+
+def test_an_object_that_is_both_latched_and_marked_has_a_way_back_through_the_health_check():
+    """R21-3. Marked by an interrupt; the advised sync() finds the scope silent and latches it. After the owner's power cycle the
+    two refusals used to point at each other."""
+    from siglent_sds2354xhd.errors import InstrumentUnresponsive
+
+    fake, s = mk()
+    s.sync()
+    interrupt_a_query(fake, s)
+    fake.wedged = True
+    with pytest.raises(InstrumentUnresponsive):
+        s.sync()
+    assert s.dead and s.out_of_step
+    with pytest.raises(InstrumentUnresponsive):
+        s.health()  # still silent: the latch stays, and so does the mark
+    assert s.dead and s.out_of_step
+    fake.reset_wedge()  # the owner power-cycles the scope: it answers again
+    with pytest.raises(InstrumentUnresponsive):
+        s.sync()  # sync still refuses a latched object: the health check is the way back
+    assert s.health()["alive"] is True and s.dead is None and s.out_of_step is None
+    assert s.trigger_status()
+
+
+def test_a_marked_object_that_is_not_latched_is_still_refused_by_the_health_check():
+    fake, s = mk()
+    s.sync()
+    mark = interrupt_a_query(fake, s)
+    with pytest.raises(ScopeError, match="interrupted"):
+        s.health()
+    assert fake.commands()[mark:] == []
+
+
+# ------------------------------------------------------------------------------ the structure, over the whole package
+def _package_trees():
+    import ast
+    import pathlib
+
+    root = pathlib.Path(scope_mod.__file__).parent
+    return {p.name: ast.parse(p.read_text(), filename=str(p)) for p in sorted(root.glob("*.py"))}
+
+
+def test_no_code_in_the_package_reaches_the_transport_outside_the_marked_methods():
+    """By syntax tree, over every module: an attribute named `transport` may appear only (a) inside one of the decorated methods of
+    scope.py, (b) as `<x>.transport.name`, or (c) as the first argument of `getattr(<x>.transport, "holds_lock", ...)`. Any other use
+    (a call through it, an alias such as `link = self.transport`, a `getattr(x, "transport")`, a helper outside the class) fails
+    here, whether or not the function is a method of Scope."""
+    import ast
+
+    bad = []
+    for module, tree in _package_trees().items():
+        parents = {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
+
+        def function_of(node):
+            while node in parents:
+                node = parents[node]
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    return node
+            return None
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Constant) and node.value == "transport" and isinstance(parents.get(node), ast.Call):
+                bad.append(f"{module}:{node.lineno} the string 'transport' passed to a call")
+            if not (isinstance(node, ast.Attribute) and node.attr == "transport"):
+                continue
+            parent = parents.get(node)
+            fn = function_of(node)
+            if isinstance(parent, ast.Attribute) and parent.attr == "name":
+                continue
+            if (isinstance(parent, ast.Call) and isinstance(parent.func, ast.Name) and parent.func.id == "getattr"
+                    and parent.args and parent.args[0] is node and isinstance(parent.args[1], ast.Constant)
+                    and parent.args[1].value == "holds_lock"):
+                continue
+            decorated = fn is not None and any(isinstance(d, ast.Name) and d.id == "_in_flight" for d in fn.decorator_list)
+            if module == "scope.py" and decorated and fn.name in DECORATED:
+                continue
+            bad.append(f"{module}:{node.lineno} in {fn.name if fn else 'module level'}")
+    assert bad == []
+
+
+def test_the_decorated_methods_are_exactly_the_ones_that_use_the_transport():
+    import ast
+
+    tree = _package_trees()["scope.py"]
+    decorated = {n.name for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)
+                 and any(isinstance(d, ast.Name) and d.id == "_in_flight" for d in n.decorator_list)}
+    using = {n.name for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)
+             and any(isinstance(a, ast.Attribute) and a.attr == "transport" and isinstance(getattr(a, "ctx", None), ast.Load)
+                     for a in ast.walk(n)) and n.name in DECORATED}
+    assert decorated == set(DECORATED) == using
+
+
+def _guess(name):
+    table = {"n": 1, "channel": 1, "source": "C1", "src": "C1", "items": ["PKPK"], "command": ":TRIG:MODE?", "confirm": True,
+             "frame": 1, "slot": 1, "bus": 1, "name": "x", "timeout": 1.0, "poll": 0.0, "inputs_disconnected": True,
+             "enabled": True, "scale": 1e-3, "level": 0.1, "mode": "AUTO", "memory_depth": "2M", "type": "NORMal", "item": 1,
+             "x_margin": 0.1, "y_margin": 0.1, "function": 1, "which": 1, "index": 1, "text": "x", "value": 1,
+             "area": "trigger", "settings": {}, "protocol": "UART", "kind": "EDGE", "trigger_status": "Stop", "clean": True}
+    return table.get(name, 1)
+
+
+def test_nothing_on_the_public_surface_sends_anything_on_an_out_of_step_scope():
+    """Not a fixed list: every public callable and property that Scope and its mixins expose, found by enumeration and called with
+    guessed arguments (the required ones, then all of them). Only sync() is exempt. A new public method is in this test the day it
+    is written."""
+    import inspect
+
+    fake, s = mk()
+    s.sync()
+    mark = interrupt_a_query(fake, s)
+    names = [n for n in dir(Scope) if not n.startswith("_") and n != "sync"
+             and (isinstance(inspect.getattr_static(Scope, n), property) or callable(getattr(Scope, n, None)))]
+    assert len(names) > 60
+    sent = []
+    for name in names:
+        if isinstance(inspect.getattr_static(Scope, name), property):
+            calls = [lambda name=name: getattr(s, name)]
+        else:
+            fn = getattr(s, name)
+            try:
+                params = [p for p in inspect.signature(fn).parameters.values() if p.kind in (p.POSITIONAL_OR_KEYWORD, p.KEYWORD_ONLY)]
+            except (TypeError, ValueError):
+                params = []
+            required = {p.name: _guess(p.name) for p in params if p.default is p.empty}
+            everything = {p.name: _guess(p.name) for p in params}
+            calls = [lambda fn=fn, kw=required: fn(**kw), lambda fn=fn, kw=everything: fn(**kw)]
+        for call in calls:
+            try:
+                call()
+            except Exception:  # noqa: BLE001  (the refusal, or argument validation before it: either way nothing may be sent)
+                pass
+            if fake.commands()[mark:]:
+                sent.append((name, fake.commands()[mark:]))
+                del fake.log[mark:]
+    assert sent == [] and s.out_of_step
+
+
+# ------------------------------------------------------------------------------ round 22: other holders of the transport
+def test_the_other_holders_of_the_transport_are_pinned_by_name():
+    """The syntax-tree test above follows the attribute `transport`. Three other routes exist, each legitimate and pinned here so a
+    new use of any of them fails:
+    - the local name `transport` in `scope.connect()`: it may only be bound, handed to `RecordingTransport(...)`, `Scope(...)` and
+      `Bracket(...)`, and closed (`transport.close()`);
+    - `Bracket.rec` (panel.py), the recorder the debug bracket holds: only `.rec.sent` is ever read;
+    - `RecordingTransport.inner` (panel.py), a transport wrapper: used only inside that class.
+    And nowhere in the package (transport.py apart) may the string "transport" appear except as a dictionary key, nor `vars(...)` or
+    `__dict__`: `vars(self)["transport"]` and `getattr(self, "transport")` are both refused."""
+    import ast
+
+    bad = []
+    for module, tree in _package_trees().items():
+        if module == "transport.py":
+            continue
+        parents = {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
+
+        def inside(node, kinds):
+            names = []
+            while node in parents:
+                node = parents[node]
+                if isinstance(node, kinds):
+                    names.append(node.name)
+            return names
+
+        for node in ast.walk(tree):
+            where = f"{module}:{getattr(node, 'lineno', 0)}"
+            parent = parents.get(node)
+            if isinstance(node, ast.Constant) and node.value == "transport" and not (isinstance(parent, ast.Dict) and node in parent.keys):
+                bad.append(f"{where} the string 'transport' used as something other than a dictionary key")
+            if isinstance(node, ast.Name) and node.id == "vars" or isinstance(node, ast.Attribute) and node.attr == "__dict__":
+                bad.append(f"{where} vars() / __dict__")
+            if isinstance(node, ast.Name) and node.id == "transport" and isinstance(node.ctx, ast.Load):
+                ok = module == "scope.py" and "connect" in inside(node, (ast.FunctionDef,)) and (
+                    (isinstance(parent, ast.Call) and node in parent.args and isinstance(parent.func, ast.Name)
+                     and parent.func.id in ("RecordingTransport", "Scope", "Bracket"))
+                    or (isinstance(parent, ast.Attribute) and parent.attr == "close" and isinstance(parents.get(parent), ast.Call)))
+                if not ok:
+                    bad.append(f"{where} the name `transport` used outside its pinned uses in connect()")
+            if isinstance(node, ast.Attribute) and node.attr == "rec" and isinstance(node.ctx, ast.Load):
+                if not (module == "panel.py" and isinstance(parent, ast.Attribute) and parent.attr == "sent"):
+                    bad.append(f"{where} `.rec` used for something other than `.rec.sent`")
+            if isinstance(node, ast.Attribute) and node.attr == "inner":
+                if not (module == "panel.py" and "RecordingTransport" in inside(node, (ast.ClassDef,))):
+                    bad.append(f"{where} `.inner` outside RecordingTransport")
+    assert bad == []
+
+
+def test_the_methods_whose_guessed_arguments_fail_validation_are_refused_with_valid_ones():
+    """The enumerated sweep above passes vacuously for methods that stop at their own argument check. Here they get valid arguments
+    (every settings area, the references, storage, the self-calibration calls with a record present) and must reach the refusal."""
+    from siglent_sds2354xhd import surface
+
+    fake, s = mk()
+    s.sync()
+    fake.selfcal_s = 10.0
+    s.self_cal_start(confirm=True, inputs_disconnected=True)  # a record exists, so finish gets past its own checks
+    fake.advance(900)
+    at = interrupt_a_query(fake, s, "*OPC?")
+    base = len(fake.selfcal_log)
+    calls = {f"area_config({a})": (lambda a=a: s.area_config(a)) for a in surface.AREAS}
+    calls.update({f"reference_config({r})": (lambda r=r: s.reference_config(r)) for r in ("REFA", "A", "RA", "REF1", "1", "R1")})
+    calls.update({
+        "save_waveform": lambda: s.save_waveform("C1", "abc", confirm=True),
+        "save_setup": lambda: s.save_setup(1, confirm=True),
+        "recall_setup": lambda: s.recall_setup(1, confirm=True),
+        "self_cal_finish": s.self_cal_finish,
+        "self_calibrate": lambda: s.self_calibrate(confirm=True, inputs_disconnected=True),
+        "self_cal_start": lambda: s.self_cal_start(confirm=True, inputs_disconnected=True),
+    })
+    seen = {}
+    for name, call in calls.items():
+        try:
+            call()
+            seen[name] = "returned"
+        except ScopeError as e:
+            seen[name] = "refused" if "interrupted" in str(e) else f"ScopeError: {str(e)[:60]}"
+        except Exception as e:  # noqa: BLE001
+            seen[name] = f"{type(e).__name__}: {str(e)[:60]}"
+        assert fake.commands()[at:] == [] and len(fake.selfcal_log) == base, name
+    for name in ("save_waveform", "save_setup", "recall_setup", "self_cal_finish"):
+        assert seen[name] == "refused", (name, seen[name])
+    assert sum(v == "refused" for k, v in seen.items() if k.startswith("area_config")) >= len(surface.AREAS) - 2, seen
+    assert any(v == "refused" for k, v in seen.items() if k.startswith("reference_config")), seen
+    assert s.out_of_step
