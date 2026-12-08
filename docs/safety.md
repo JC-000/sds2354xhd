@@ -196,3 +196,14 @@ only a forced power-off recovered it; (b) front panel alive, USB writes time out
 setter): the USB interface was stuck; unplugging and replugging the USB cable at the scope (no power-cycle) recovered it once,
 waiting alone did not (one observation; the single place to update is `errors.USB_STUCK_RECOVERY`). Both messages tell the model and the user to stop and not retry; the first USB write timeout
 inside a session already carries that text.
+
+## The settle state
+
+A measurement made soon after a setting change can return the previous range's values, so the driver records every change it makes in a
+small state file next to the scope lock (`<lock path>.state`) and waits out a settle time. The file is advisory and fail-safe: a missing
+file means no known change; an unusable one (not a regular file of yours, corrupt, oversized, future-dated), an unwritable location or a
+failed write all count as "a change may have just happened", so no measurement is reported `settled` until it is fixed. The lock path
+is normalised in one place, so a relative `SDS2354XHD_LOCK` pairs the lock with its state file. A failed write is retried, stamped in place
+when the file exists, remembered per state path and cleared by the next successful write; to recover from a permanent problem fix the
+location (or remove the file) and **restart the MCP server**. Changes made at the front panel are invisible to the driver. Details in
+docs/mcp-tools.md.

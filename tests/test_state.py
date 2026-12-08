@@ -111,14 +111,34 @@ def test_a_change_that_cannot_be_recorded_is_still_recent_in_this_process(tmp_pa
     assert fake.now() - t0 >= 1.5 and "no setting change" not in out["evidence"]
 
 
-def test_an_empty_or_relative_lock_path_never_puts_the_state_in_the_current_directory(monkeypatch, tmp_path):
+def test_lock_and_state_are_always_paired_whatever_the_lock_setting(monkeypatch, tmp_path):
+    """One normalisation (state.lock_path) serves the lock and the state file: a relative or empty setting can no longer give a
+    cwd-relative lock next to a /tmp state file."""
+    from siglent_sds2354xhd.transport import _FileLock
+
     monkeypatch.chdir(tmp_path)
-    for value in ("", "lock", "./x.lock", "../x"):
+    for value, want in (("", state_mod.DEFAULT_LOCK), ("lock", str(tmp_path / "lock")), ("./x.lock", str(tmp_path / "x.lock")),
+                        ("../x", str(tmp_path.parent / "x")), ("/var/tmp/custom.lock", "/var/tmp/custom.lock")):
         monkeypatch.setenv("SDS2354XHD_LOCK", value)
-        assert default_path() == state_mod.DEFAULT_LOCK + ".state"
-    monkeypatch.setenv("SDS2354XHD_LOCK", "/var/tmp/custom.lock")
-    assert default_path() == "/var/tmp/custom.lock.state"
-    assert os.listdir(tmp_path) == []
+        assert str(_FileLock(1.0).path) == want and default_path() == want + ".state" and state_mod.lock_path() == want
+    monkeypatch.delenv("SDS2354XHD_LOCK")
+    assert str(_FileLock(1.0).path) == state_mod.DEFAULT_LOCK and default_path() == state_mod.DEFAULT_LOCK + ".state"
+
+
+def test_two_processes_with_the_same_relative_lock_setting_in_one_directory_share_lock_and_state(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("SDS2354XHD_LOCK", "rel.lock")
+    from siglent_sds2354xhd.transport import _FileLock
+
+    lk = _FileLock(0.2)
+    lk.acquire()
+    try:
+        with pytest.raises(Exception, match="in use"):
+            _FileLock(0.1).acquire()  # the relative setting really locks (the same absolute file)
+        assert SharedState().update(changed_at=3.0) and (tmp_path / "rel.lock.state").exists()
+    finally:
+        lk.release()
+    assert not (tmp_path.parent / "sds2354xhd.lock.state").exists()
 
 
 # ----------------------------------------------------------------- every write path marks a change
@@ -296,3 +316,114 @@ def test_a_legitimately_off_screen_value_is_returned_as_read_and_flagged():
     fake.measure_values["PKPK"] = 0.017
     out = s.measure("C1", ["PKPK"], enable=True)
     assert out["values"]["PKPK"] == 0.017 and out["raw"]["PKPK"] and "PKPK" in out["off_screen_or_stale"]
+
+
+# ------------------------------------------------------------------------- failure and recovery (round 16)
+def break_replace(monkeypatch, times):
+    real = os.replace
+    left = {"n": times}
+
+    def replace(a, b, *args, **kw):
+        if left["n"] > 0:
+            left["n"] -= 1
+            raise OSError(28, "No space left on device")
+        return real(a, b, *args, **kw)
+
+    monkeypatch.setattr(os, "replace", replace)
+    return left
+
+
+def test_a_transient_write_failure_clears_itself_with_the_next_successful_write(monkeypatch, tmp_path):
+    path = str(tmp_path / "t.state")
+    st = SharedState(path)
+    state_mod.PROCESS["changed_at"] = 100.0
+    left = break_replace(monkeypatch, 99)
+    assert st.update(changed_at=100.0) is False
+    assert "No space" in st.write_failure() and "No space" in st.problem()
+    left["n"] = 0  # the location is healthy again
+    assert st.update(changed_at=101.0) is True
+    assert st.write_failure() is None and st.problem() is None and st.read() == ("ok", {"changed_at": 101.0})
+
+
+def test_a_later_write_that_does_not_carry_the_lost_change_does_not_clear_the_failure(monkeypatch, tmp_path):
+    st = SharedState(str(tmp_path / "t.state"))
+    state_mod.PROCESS["changed_at"] = 100.0
+    break_replace(monkeypatch, 3)
+    assert st.update(changed_at=100.0) is False
+    assert st.update(run_at=1.0) is True  # an unrelated key: the lost change is still missing from the file
+    assert st.write_failure() is not None
+    assert st.heal() is True and st.write_failure() is None and st.read()[1]["changed_at"] == 100.0
+
+
+def test_scope_heals_after_a_transient_failure_and_measurements_settle_again(monkeypatch, tmp_path):
+    fake, s = vmk(state_path=str(tmp_path / "t.state"))
+    left = break_replace(monkeypatch, 99)
+    s.set_channel(1, scale=0.5)  # the write of the change fails (in memory only)
+    assert state_mod.PROCESS["write_failed"] and s._recently_changed()
+    left["n"] = 0  # the location is healthy again
+    out = s.measure("C1", ["PKPK"], enable=True)  # the measurement itself heals the state first
+    assert SharedState(str(tmp_path / "t.state")).read()[0] == "ok" and not state_mod.PROCESS["write_failed"]
+    assert "cannot be relied on" not in " ".join(out["notes"])
+    fake.advance(60)
+    out = s.measure("C1", ["PKPK"], enable=True)  # long after the change: a clean single read, settled
+    assert out["settled"] is True and "no setting change" not in out["evidence"] and "s since the last setting change" in out["evidence"]
+
+
+def test_the_failure_flag_is_per_state_path(monkeypatch, tmp_path):
+    bad = SharedState(str(tmp_path / "no" / "such" / "dir" / "x.state"))
+    good = SharedState(str(tmp_path / "good.state"))
+    assert bad.update(changed_at=1.0) is False
+    assert bad.problem() and good.problem() is None and good.write_failure() is None
+    assert good.update(changed_at=2.0) is True  # a good path's success does not clear the other path's failure
+    assert bad.write_failure() is not None
+
+
+def test_a_failing_atomic_write_is_retried_and_then_stamped_in_place(monkeypatch, tmp_path):
+    path = tmp_path / "t.state"
+    st = SharedState(str(path))
+    st.update(changed_at=1.0)
+    left = break_replace(monkeypatch, 2)  # two failures, the third try works
+    assert st.update(changed_at=5.0) is True and st.read() == ("ok", {"changed_at": 5.0}) and left["n"] == 0
+    break_replace(monkeypatch, 99)  # the atomic write never works: the existing file is stamped in place
+    assert st.update(changed_at=9.0) is True
+    assert st.read() == ("ok", {"changed_at": 9.0}) and st.write_failure() is None
+    assert [n for n in os.listdir(tmp_path) if n.startswith(".sds2354xhd-state-")] == []
+
+
+def test_in_place_stamping_never_follows_a_symlink_or_touches_another_users_file(monkeypatch, tmp_path):
+    target = tmp_path / "target"
+    target.write_text("keep")
+    link = tmp_path / "t.state"
+    link.symlink_to(target)
+    st = SharedState(str(link))
+    break_replace(monkeypatch, 99)
+    assert st.update(changed_at=1.0) is False and target.read_text() == "keep"
+
+
+def test_changed_at_never_moves_backwards(tmp_path):
+    st = SharedState(str(tmp_path / "t.state"))
+    st.update(changed_at=50.0)
+    st.update(changed_at=10.0)  # an older value (a healing write) must not hide a newer change by another process
+    assert st.read()[1]["changed_at"] == 50.0
+
+
+def test_the_recovery_text_says_to_restart_the_server():
+    assert "restart the MCP server" in state_mod.RECOVERY
+
+
+def test_the_real_transport_lock_is_what_allows_the_state_to_be_written(tmp_path):
+    """No patched connect: a real UsbtmcTransport (fake USB device behind it) holds the real flock."""
+    from fake_usb import FakeUsbDevice
+    from siglent_sds2354xhd.errors import ScopeError
+    from siglent_sds2354xhd.transport import UsbtmcTransport
+
+    fake = FakeScope()
+    t = UsbtmcTransport(device=FakeUsbDevice(fake.respond), timeout=0.05)
+    assert t.holds_lock is True
+    s = Scope(t, sleep=fake.advance, wallclock=fake.now, liveness_timeout=0.05)
+    s.set_channel(1, scale=0.5)
+    assert SharedState().read()[0] == "ok" and "changed_at" in SharedState().read()[1]
+    t.close()
+    assert t.holds_lock is False
+    with pytest.raises(ScopeError, match="lock is held"):
+        s._mark_changed()  # after close, the guard refuses

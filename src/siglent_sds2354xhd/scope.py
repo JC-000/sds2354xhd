@@ -741,6 +741,13 @@ class Scope(ExtrasMixin):
         _PROCESS_STATE["changed_at"] = now  # module level: shared by every Scope of this process
         self._state().update(changed_at=now)
 
+    def _state_problem(self) -> str | None:
+        """`SharedState.problem()` after letting a failed write heal itself (while the lock is held)."""
+        st = self._state()
+        if st.write_failure() and getattr(self.transport, "holds_lock", True):
+            st.heal()
+        return st.problem()
+
     def _change_age(self) -> float | None:
         """Seconds since the last change known to the driver. None: none on record (the state file is absent and this object made
         no change). 0.0: the state cannot be trusted (unreadable, wrong owner, not a regular file, corrupt, NaN, future-dated):
@@ -750,7 +757,7 @@ class Scope(ExtrasMixin):
         if _PROCESS_STATE["changed_at"] is not None:
             ages.append(abs(now - _PROCESS_STATE["changed_at"]))
         status, data = self._state().read()
-        if status == "bad" or self._state().problem():
+        if status == "bad" or self._state_problem():
             ages.append(0.0)  # an unusable or unwritable state: changes may be going unrecorded
         elif status == "ok" and "changed_at" in data:
             ca = data["changed_at"]
@@ -1144,7 +1151,7 @@ class Scope(ExtrasMixin):
                 self.write(f":MEAS:SIMP:ITEM {name},ON", mark=False)
                 switched.append(name)
             age = self._change_age()
-            problem = self._state().problem()
+            problem = self._state_problem()
             if age is None or age >= MEASURE_LAG_WINDOW_S:
                 values, raw, invalid = self._read_items(names)
                 evidence = ("no setting change by this driver is on record" if age is None else

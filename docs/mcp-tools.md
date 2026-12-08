@@ -147,10 +147,11 @@ ignored while decode is off and were not verified with decode on). Decode and ma
 ## Measurements after a change, acquisition settling, and other fixes from the function check
 
 - **Settle state is shared and fail-safe.** Every tool call and CLI run opens its own session, so "a setting was changed moments ago" is kept in a small state file next to the
-  lock (`<lock path>.state`; an empty or relative `SDS2354XHD_LOCK` falls back to the default path). It is written (mkstemp, fsync, atomic rename) and read (non-blocking, no
+  lock (`<lock path>.state`). The lock path is normalised in one place and used by both the lock and the state file: a relative `SDS2354XHD_LOCK` becomes an absolute path (relative to the directory the process runs in), an empty one means the default. It is written (mkstemp, fsync, atomic rename) and read (non-blocking, no
   symlinks, regular files owned by the user, size-capped) only while a session holds the lock. A MISSING file means "no known change"; anything else wrong with it (unreadable,
   not a regular file, wrong owner, corrupt, NaN, future-dated, oversized) counts as "a change may have just happened", and a change that could not be written is still
-  remembered by the process that made it. **Changes made at the front panel are invisible to the driver:** `settled` reflects only changes made through this driver.
+  remembered by the process that made it (the write is retried three times, then stamped into an existing state file in place so other processes still see it; if nothing can be written
+  the change stays in that process's memory only: that is the one case where another process can under-wait, and the writing process itself heals it at its next measurement or change). **Changes made at the front panel are invisible to the driver:** `settled` reflects only changes made through this driver.
   Every driver write marks a change (one choke point), except `*CLS`, the waveform readout pointers and the driver's own measurement plumbing.
 - `sds_measure` returns `invalid`, `implausible`, `settled`, `evidence` and `notes`. Within 10 s of the last known change it waits out a 1.5 s settle time, reads twice 0.4 s apart and
   reports `settled: true` only if the values changed between the reads and at least 1.5 s have passed since the change; 10 s or more after the last known change, or with no change on
@@ -167,7 +168,7 @@ ignored while decode is off and were not verified with decode on). Decode and ma
 
 The settle state (`<lock path>.state`) is advisory. If it cannot be relied on (a write failed earlier in this process, its directory is not writable, or the file is not a regular
 file of yours, for example owned by another user, corrupt, oversized or future-dated) no measurement is called `settled`: the result says why and how to recover. **To recover:**
-remove the state file if you own its directory, or set `SDS2354XHD_LOCK` to a lock file in a directory you own (the state file lives next to it). With the CLI (one process per
+remove the state file if you own its directory, or set `SDS2354XHD_LOCK` to a lock file in a directory you own (the state file lives next to it), **then restart the MCP server** (a running process cannot have its environment changed from outside). A transient failure (a briefly read-only directory, a full disk) clears itself: the failure is remembered per state path and dropped by the next successful write to that path, and the driver retries the lost write itself while it holds the lock. With the CLI (one process per
 call) an unwritable location means every measurement is unsettled for that reason. The settle memory is process-wide (shared by every session in a process). The state is only
 updated while the scope lock is held (the driver asserts it): that is why updates need no further locking, and a lost update between two processes cannot happen while one holds the
 lock. `sds_measure` also returns `off_screen_or_stale`: voltage values that do not fit the current screen range, which may be legitimately off screen or stale after a range change;

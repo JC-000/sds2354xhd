@@ -478,7 +478,7 @@ About 6 400 driver operations, no hang. Facts that changed the driver (details a
 - **Simple measurements lag a setting change.** After a vertical-scale change the first `measure()` call returned the previous range's values in 12 of 12 cases;
   `:MEAS:SIMP:VAL?` also answers error text instead of a number (`The number of measurements is zero`), and in the lag experiment the same values
   (`5.208E-02`, `6.1078E-03`) came back unchanged for 8 s while the acquisition was running. The acquisition counter is no evidence of freshness (stale values were seen
-  0.3 s after two new acquisitions). The driver marks every change it makes in a state file shared by all sessions and processes; a measurement within 10 s of a change waits
+  0.3 s after two new acquisitions). The driver marks every change it makes in a state file shared by all sessions and processes (next to the lock; the lock path is normalised once, so a relative `SDS2354XHD_LOCK` pairs lock and state; a failed write is retried, stamped in place, remembered per path and healed by the next successful write); a measurement within 10 s of a change waits
   1.5 s, reads twice 0.4 s apart and reports `settled: true` only when the values changed between the reads, otherwise `settled: false` with the note that the readout can lag
   for several seconds; error text is returned as `invalid` (value null).
 - **`:ACQ:SRAT?` and `:ACQ:POIN?` are stale for about 1-1.5 s after a memory-depth change even after `*OPC?`** (38 of 48 accepted changes). Settled values satisfy

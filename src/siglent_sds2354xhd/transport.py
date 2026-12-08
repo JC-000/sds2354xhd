@@ -24,6 +24,7 @@ from pathlib import Path
 
 from .blocks import parse_block
 from .errors import WriteTimeout, NoReply, TransportError
+from .state import lock_path
 
 __all__ = ["Transport", "UsbtmcTransport", "UsbDevice", "NoReply", "TransportError",
            "list_usb", "open_transport", "select_device"]
@@ -106,7 +107,7 @@ class _FileLock:
     exclude each other."""
 
     def __init__(self, timeout: float):
-        self.path = Path(os.environ.get("SDS2354XHD_LOCK") or "/tmp/sds2354xhd.lock")
+        self.path = Path(lock_path())  # one normalisation, shared with the settle state (state.py)
         self.timeout = timeout
         self._fd: int | None = None
 
