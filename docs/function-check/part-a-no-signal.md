@@ -6,6 +6,12 @@ inputs and all outputs open. Part B (a signal is needed) is planned at the end.
 
 This file is the summary. The full per-range tables are in the appendix.
 
+Two runs are reported. The main text and the first appendix describe the run of
+2026-12-07, before any self-calibration. The unit was self-calibrated that
+evening, and the analog checks were repeated on 2026-12-08: see "Re-run after
+self-calibration" and the second appendix. Statements in the main text that the
+re-run changes carry a note pointing there.
+
 ## Method
 
 - Everything went through the typed driver methods, one operation at a time,
@@ -40,6 +46,8 @@ setting, channel combination, acquisition type and trigger test.
   offset-accuracy limit.
 - The offset DAC is linear with the right sign: all 16 fitted slopes are
   0.998-1.005, and the largest error at any step is 0.37 of the limit.
+  (Before calibration. After it the slopes at 5 V/div are 0.991-1.003 and the
+  largest error is 0.62 of the limit: see "Re-run after self-calibration".)
 - No missing or stuck codes, clipping or spikes in 112 records. The only tonal
   feature is a small interleaving spur at fs/4, the same on all channels.
 - The instrument never hung, timed out or queued an unexpected error.
@@ -48,12 +56,21 @@ Weak points, none disqualifying:
 
 - CH2 has a larger repeatable DC offset at 5 and 10 V/div (about +33 mV, and
   +58 to +100 mV), inside the +/-201 and +/-401 mV limits. CH4 shows it less.
+  (After calibration CH2 reads +21 to +29 mV and +44 to +52 mV, and CH1 reads
+  more than CH2 at 10 V/div, +54 to +81 mV: CH2 is no longer the outlier.)
 - CH1 and CH2 are noisier than CH3 and CH4 at the top ranges: (CH1+CH2)/(CH3+CH4)
   is +13 to +19 % at 2 V/div (+16 % mean of the passes), +6 to +15 % at 5 V/div
   (+10 %) and +19 to +21 % at 10 V/div (+20 %); at 1 V/div and below the
   per-pass figure runs from -12.2 % (100 mV/div, pass B) to +3.5 %, and the means of the
   passes are within +/-7 %. The pairing matches the ADC sharing. There is no spec to judge it
-  against.
+  against. (Still there after the calibration: +13 % at 2 V/div, +7 % at
+  5 V/div and +19 % at 10 V/div as means of the passes.)
+- Found only after the self-calibration: at 5 V/div the trace moves less than
+  the offset setting asks for, by about 0.25 % on CH1, 0.55 % on CH3 and
+  0.85 % on CH4 (CH2: 0.3 % more).
+  The largest resulting error is 0.62 of the limit (CH4 at -20 V offset), so
+  it is in spec, but it was not there the day before. The cause is not
+  established: see "Re-run after self-calibration".
 
 **This part cannot show the front end is undamaged where a shipping injury
 matters most: gain, attenuator accuracy, bandwidth, input impedance,
@@ -159,6 +176,171 @@ DC readings are near 0 on every channel (largest 10.4 mV, CH3 at 1 V/div, limit
 +/-41 mV). DVM, simple measurements and waveform statistics agree as far as
 different records of a noisy signal can. The counter reads below range.
 
+## Re-run after self-calibration (2026-12-08)
+
+### What happened between the two runs
+
+- The first run ended with the unit at factory default. About 25 minutes
+  after its last record the unit stopped acquiring (time from the session
+  notes): no trace, yet every status the driver read looked normal.
+  `docs/protocol-notes.md`, "Dead acquisition (observed)", has the symptoms.
+  The records of the first run were all taken before that.
+- The self-calibration was run remotely that evening
+  (`docs/protocol-notes.md`, "Self-calibration (observed)"). **The unit was
+  still in the dead-acquisition state when it calibrated.** Whether a
+  calibration done in that state is valid is not known.
+- The dead state survived `*RST` and a factory-default recall. A hard power
+  cycle the next morning cleared it (session notes; `docs/protocol-notes.md`
+  does not record the cure yet).
+- The health check just before the re-run found factory defaults, trigger
+  status `Auto`, the panel lock off, and `:ACQ:NUMACq?` at 9644 on ten
+  consecutive reads while the screen showed a live trace. So this counter does
+  sit flat at a non-zero value on a healthy unit, which
+  `docs/protocol-notes.md` lists as suspected and unchecked.
+
+### Conditions
+
+- Nothing connected, same settings and same analysis as the first run (see
+  Method). The check scripts are those of the first run with a trace guard
+  added; the other script differences between the runs were not audited for
+  this report.
+- Driver commit `ee61d71`. Every record came from a fresh acquisition that the
+  driver stopped before reading it (stop-first fetch), then set running again.
+  The driver commit of the first run is not recorded in its data; its records
+  also show the trigger status `Stop` after each fetch.
+- **The unit was cold.** The re-run started a few minutes after the power
+  cycle and lasted 17 minutes. The first run was made on a unit that had been
+  on for more than three hours (session notes). How long the unit was off is
+  not recorded.
+- Re-measured: the two 14-step noise and offset sweeps (pass B straight after
+  pass A this time), the offset steps at 2 mV, 50 mV, 1 V and 5 V/div, the
+  bandwidth-limit, coupling and invert checks, and the trigger level sweep at
+  0.5 mV/div. The 5 V/div offset steps were then run twice more.
+- About 3 950 driver operations were logged. No operation raised an error,
+  the stop rule for a hang never triggered, the error queue was empty at every
+  check and `*ESR?` read 0 at the end.
+- A screenshot guard counted trace pixels during the run. It stopped the run
+  once, on a count of 0 in the screenshot taken straight after CH4 was
+  switched to GND coupling at 2 mV/div. A second screenshot showed the trace
+  (5 579 pixels) and the run was resumed. The trace was present at the start
+  and at the end (2 454 and 2 583 pixels).
+- The run ended with a factory-default recall. The two extra offset runs came
+  after it, and the log ends with CH4 as the only channel on at 1 V/div and
+  5 us/div. Whether the default was restored afterwards is not recorded.
+
+### Unchanged within the scatter
+
+- **Noise.** The mean of the two passes changed by -10.1 % to +9.4 % over the
+  56 channel and range combinations (both extremes at 50 mV/div), while the
+  same channel differs between two passes of one run by up to 14.5 % before
+  and 17.5 % after. No change is resolved. At 0.5-5 mV/div the single passes
+  read 62.5-69.9 uV (62.4-72.2 uV before).
+- 10 V/div is the one range where all four channels rose by more than 3 %
+  (+6.5, +3.9, +5.7 and +5.4 %). The pass-to-pass difference there is up to
+  5.3 % before and 7.3 % after, so this is not established as a change.
+- **CH1/CH2 against CH3/CH4.** The gap at the top ranges is still there (table
+  below). At 1 V/div and below the means of the passes are within +/-8 %.
+- **Integrity** of the 112 records: no samples at either rail, no missing
+  codes within +/-2 sigma, no odd/even imbalance, largest excursion
+  6.0 sigma, every low nibble zero.
+- **Bandwidth limit, coupling, invert.** At 2 mV/div the 20 MHz limit gives
+  0.43-0.47 of the full-bandwidth noise, the 200 MHz limit 0.76-0.78 and GND
+  coupling 0.35-0.39. At 100 mV and 1 V/div the 20 MHz limit gives 0.83-0.95,
+  and the 200 MHz limit is again 3-11 % above full bandwidth on all eight
+  combinations. Offset read-back equalled the setting at every step.
+- **Trigger level sweep.** Every channel again triggers over one band of
+  levels and not outside it. The lower edges are at 0.12-0.18 mV (0.14-0.20 mV
+  before) and the upper edges at 0.35-0.45 mV (0.40-0.45 mV before).
+
+| V/div | Noise change CH1 / CH2 / CH3 / CH4 (%) | (CH1+CH2)/(CH3+CH4) before | after |
+|---|---|---|---|
+| 2 V | -0.3 / -7.9 / -2.0 / -2.3 | +15.8 % | +13.4 % |
+| 5 V | +0.9 / -4.4 / -0.5 / +2.8 | +10.4 % | +6.8 % |
+| 10 V | +6.5 / +3.9 / +5.7 / +5.4 | +19.6 % | +19.3 % |
+
+### Zero-offset readings moved, all in spec
+
+Mean offset at zero offset setting, mean of both passes, in mV:
+
+| V/div | CH1 | CH2 | CH3 | CH4 | limit |
+|---|---|---|---|---|---|
+| 2 V | +15.0 -> +9.6 | +15.4 -> +14.5 | +0.4 -> -13.6 | +10.4 -> -15.9 | ±81 |
+| 5 V | +1.4 -> +23.9 | +33.4 -> +24.9 | -3.8 -> -18.4 | +23.4 -> +0.1 | ±201 |
+| 10 V | +1.4 -> +67.7 | +79.2 -> +48.0 | -1.2 -> -28.1 | +9.2 -> +1.7 | ±401 |
+
+- The largest single-pass reading is 0.29 of the limit (CH2 at 1 V/div,
+  +11.8 mV against ±41 mV); it was 0.32 before (CH4 at 200 mV/div).
+- From 20 mV/div up, the means moved by 0.2 to 6.7 LSB; at 5 and 10 V/div by
+  0.4 to 3.2 LSB. At 10 mV/div and below they moved by at most 0.23 mV
+  (limits ±1.0 to ±1.4 mV).
+- The CH2 offset at the top ranges shrank and CH1 grew. At 10 V/div CH1 now
+  reads +81 and +54 mV in the two passes (0.20 of the limit at most), more
+  than CH2 (+52 and +44 mV).
+- These shifts are a few LSB, and two passes of one run differ by up to
+  4.4 LSB above 20 mV/div. Most shifts are within that. The largest are CH3
+  at 50 and 500 mV/div and CH4 at 2 V/div (6.2 to 6.7 LSB).
+
+### New: the offset-step slope at 5 V/div changed
+
+The offset steps move the trace by -4 to +4 divisions and fit the trace
+position against the setting. A slope of 1 means the trace moves exactly as
+far as the offset setting says.
+
+| Channel | Slope before | After, run 1 | run 2 | run 3 | Largest error after (mV) | Error / limit |
+|---|---|---|---|---|---|---|
+| CH1 | 1.0017 | 0.9974 | 0.9972 | 0.9978 | +80.9 at -20 V | 0.27 |
+| CH2 | 1.0010 | 1.0030 | 1.0028 | 1.0031 | +97.7 at +20 V | 0.33 |
+| CH3 | 1.0009 | 0.9947 | 0.9946 | 0.9944 | -119.3 at +20 V | 0.41 |
+| CH4 | 0.9998 | 0.9917 | 0.9917 | 0.9914 | +187.5 at -20 V | 0.62 |
+
+"Largest error" is the largest reported voltage of the open input in any of
+the three runs; "error / limit" is the largest ratio in any of the three runs
+(for CH2 and CH3 that is at +15 V, where the limit is ±276 mV).
+
+- Before the calibration all four slopes at 5 V/div were within 0.2 % of 1.
+  After it CH1, CH3 and CH4 are low by 0.25, 0.55 and 0.85 %, and CH2 is high
+  by 0.3 %.
+- It repeats. Three runs over 12 minutes agree within 0.0006 in slope on every
+  channel, and the largest error on CH4 was +182, +186 and +188 mV.
+- It is in spec. The limit at ±20 V offset is ±301 mV (0.5 % of the offset
+  plus 0.5 % of full scale plus 1 mV), so the worst case uses 0.62 of it.
+  CH4's slope error alone is about 170 mV at 20 V, more than the 100 mV that
+  the 0.5 %-of-offset term allows by itself: the fixed terms are what keep it
+  inside.
+- Zero offset setting is not affected (the readings at 0 V in these runs are
+  -39 to +39 mV).
+- The other three ranges did not change: the 12 slopes at 2 mV, 50 mV and
+  1 V/div are 1.0001-1.0043 after, 0.9980-1.0047 before, and their largest
+  error is 0.39 of the limit (0.37 before).
+- What it means in use: at 5 V/div with a large offset dialled in, a DC
+  reading is off by up to about 0.9 % of the offset setting.
+
+The cause is not established. The two runs differ in three ways at once: the
+self-calibration, the fact that it ran while the acquisition was dead, and a
+cold unit against a warm one. Nothing here separates them.
+
+### Not re-measured
+
+- Offset steps at 10 V/div and at 2 V/div. They were not part of the first run
+  either, so there is no before or after for the two ranges next to the one
+  that changed.
+- Channel combinations and memory depths, acquisition types, full-record
+  fetches, the timebase table, trigger modes and sources, DVM, counter and
+  simple measurements, and the 200 ms records.
+- The fs/4 spur amplitudes were not recomputed for the new records.
+- The self-test was not run, and the calibration status query
+  `:SYSTem:SELFCal?` was never sent.
+
+### Open follow-ups
+
+1. Repeat the 5 V/div offset steps on the unit after at least 30 minutes of
+   warm-up. This costs nothing and tells a warm-up effect from a calibration
+   effect.
+2. Measure the offset steps at 2 V/div and 10 V/div.
+3. Consider a second self-calibration on the healthy, warmed-up unit, then
+   repeat the offset steps to see whether the slope moves.
+4. Part B remains the real test of the 5 V/div range: DC gain with a signal.
+
 ## Anomalies
 
 Classification: (likely hardware), (likely firmware or driver), (expected).
@@ -166,7 +348,10 @@ Classification: (likely hardware), (likely firmware or driver), (expected).
 1. **CH2 offset and noise outliers at the top ranges; CH1/CH2 noisier than
    CH3/CH4** (likely hardware, tolerance level). All inside the datasheet
    offset limits (largest 0.25 of the limit). Whether this is shipping damage
-   or ordinary unit variation cannot be told without part B.
+   or ordinary unit variation cannot be told without part B. After the
+   self-calibration the offsets were redistributed (CH1 is now the largest at
+   10 V/div, 0.20 of the limit) and the noise gap between the pairs is
+   unchanged.
 2. **Interleaving spur at fs/4 on all channels** (expected).
 3. **Simple measurements return stale values and error text** (likely
    firmware, with a driver gap). After a range change the first `measure()`
@@ -192,8 +377,21 @@ Classification: (likely hardware), (likely firmware or driver), (expected).
     the command-error bit has no queued error.
 12. **Utility menu pane left open after a factory-default recall** (expected,
     cosmetic).
+13. **Offset-step slope at 5 V/div changed after the self-calibration**
+    (cause not established: the calibration, the dead-acquisition state it
+    ran in, or the cold unit). Up to 0.85 % low (CH4), repeatable in three
+    runs, largest error 0.62 of the limit. See "Re-run after
+    self-calibration".
+14. **Acquisition stopped between the two runs and stayed dead until a hard
+    power cycle** (likely firmware; cause unknown). Not a finding of this
+    check: recorded in `docs/protocol-notes.md`, "Dead acquisition
+    (observed)".
 
 ## Driver findings
+
+These are the findings of the first run. The driver has changed since
+(`docs/protocol-notes.md`, "Live check of the function-check fixes"); the
+re-run did not test these calls again.
 
 No needed call was refused. Calls that misbehaved:
 
@@ -220,7 +418,9 @@ With nothing connected, nothing here exercises the signal path. Not shown:
 - timebase accuracy and drift;
 - channel-to-channel skew and triggering on real edges, the other trigger
   types, the external trigger input and the probe-compensation output;
-- whether calibration is current (self-calibration and self-test not run);
+- whether calibration is correct (a self-calibration has since been run, see
+  "Re-run after self-calibration"; the self-test has not, and no external
+  reference has been applied);
 - the front panel, touch screen, knobs, fan, display and the other ports.
 
 A fault that appears only with a signal (a cracked attenuator relay contact,
@@ -272,7 +472,7 @@ with the channel; trigger source on each channel in turn.
 Order that minimises cable changes: B1 on CH1, CH2, CH3, CH4 (three moves),
 B3 (one change plus one swap), B2 only if needed. About six physical changes.
 
-## Appendix: full tables
+## Appendix: full tables (first run, before self-calibration)
 
 Generated by a script from the saved analysis (`tables.json`); no number is copied by hand. Pass A and pass B are the two complete 14-step sweeps per channel.
 
@@ -544,4 +744,221 @@ C4 1 V/div: wave mean +2.2446 mV std 5.5687 mV pkpk 47.917 mV rms 6.0041 mV max 
    measure#2: {'MEAN': '2.1976E-03', 'RMS': '6.6660E-03', 'PKPK': '5.000E-02', 'STDEV': '6.2933E-03', 'MAX': '2.708E-02', 'MIN': '-2.292E-02', 'FREQ': '****'} []
    dvm: {'DCavg': [0.005, -0.00229, -0.00141, -0.00141], 'DCRMs': [-0.00141, 0.00474, 0.00452, 0.00451], 'ACRMs': [0.00451, 0.00446, 0.00447, 0.00447], 'PKPK': [0.00447, 0.00447, 0.0479, 0.0479], 'AMPLitude': [0.0479, 0.0479, 0.0479, 0.0479]}
    counter: [1.0, 1.0, 1.0, 1.0, 1.0] FREQuency
+```
+
+## Appendix: post-calibration tables (2026-12-08)
+
+Generated by a script from the saved analysis of the pre-calibration and post-calibration records; no number is copied by hand. "Pre" is the run of 2026-12-07 tabulated above, "post" the re-run after the self-calibration. Pass A and pass B are the two complete 14-step sweeps of each run. Same conditions as the tables above.
+
+### Noise rms (uV), mean of both passes: pre -> post (change)
+
+| V/div | CH1 | CH2 | CH3 | CH4 |
+|---|---|---|---|---|
+| 0.5 mV | 63.9 -> 63.1 (-1.3 %) | 65.9 -> 66.6 (+1.1 %) | 65.1 -> 63.2 (-2.9 %) | 63.7 -> 62.9 (-1.3 %) |
+| 1 mV | 65.7 -> 63.2 (-3.7 %) | 65.8 -> 64.2 (-2.4 %) | 65.4 -> 64.6 (-1.3 %) | 67.0 -> 64.3 (-4.0 %) |
+| 2 mV | 65.6 -> 63.9 (-2.6 %) | 64.6 -> 65.2 (+1.0 %) | 63.6 -> 65.3 (+2.8 %) | 64.1 -> 64.1 (-0.1 %) |
+| 5 mV | 66.5 -> 69.0 (+3.8 %) | 67.8 -> 68.6 (+1.1 %) | 68.4 -> 66.2 (-3.2 %) | 70.9 -> 69.3 (-2.3 %) |
+| 10 mV | 115.0 -> 111.2 (-3.3 %) | 114.4 -> 114.2 (-0.1 %) | 112.8 -> 111.7 (-1.0 %) | 118.7 -> 113.3 (-4.5 %) |
+| 20 mV | 143.8 -> 149.4 (+3.8 %) | 143.6 -> 148.5 (+3.4 %) | 143.7 -> 147.1 (+2.4 %) | 153.0 -> 153.5 (+0.4 %) |
+| 50 mV | 273.6 -> 299.2 (+9.4 %) | 319.5 -> 287.3 (-10.1 %) | 276.8 -> 276.5 (-0.1 %) | 314.7 -> 301.0 (-4.3 %) |
+| 100 mV | 530.9 -> 543.2 (+2.3 %) | 549.1 -> 573.2 (+4.4 %) | 536.6 -> 550.2 (+2.5 %) | 600.9 -> 561.4 (-6.6 %) |
+| 200 mV | 1472.9 -> 1423.8 (-3.3 %) | 1406.6 -> 1513.1 (+7.6 %) | 1436.9 -> 1499.1 (+4.3 %) | 1532.0 -> 1577.8 (+3.0 %) |
+| 500 mV | 2728.1 -> 2675.6 (-1.9 %) | 2898.2 -> 2858.4 (-1.4 %) | 2701.6 -> 2888.4 (+6.9 %) | 2945.3 -> 3126.8 (+6.2 %) |
+| 1 V | 5036.9 -> 5499.3 (+9.2 %) | 5481.7 -> 5410.3 (-1.3 %) | 5374.8 -> 5208.2 (-3.1 %) | 5925.2 -> 5660.6 (-4.5 %) |
+| 2 V | 14977.4 -> 14930.2 (-0.3 %) | 16212.6 -> 14937.9 (-7.9 %) | 13219.5 -> 12955.4 (-2.0 %) | 13713.7 -> 13391.9 (-2.3 %) |
+| 5 V | 24356.0 -> 24574.4 (+0.9 %) | 30840.4 -> 29488.7 (-4.4 %) | 23665.9 -> 23544.6 (-0.5 %) | 26324.0 -> 27071.9 (+2.8 %) |
+| 10 V | 52991.8 -> 56451.3 (+6.5 %) | 54279.7 -> 56398.3 (+3.9 %) | 44173.1 -> 46669.3 (+5.7 %) | 45509.3 -> 47953.5 (+5.4 %) |
+
+### Noise rms (uV) after calibration, pass A / pass B
+
+| V/div | CH1 | CH2 | CH3 | CH4 |
+|---|---|---|---|---|
+| 0.5 mV | 63.0 / 63.2 | 66.5 / 66.8 | 63.6 / 62.8 | 63.2 / 62.5 |
+| 1 mV | 63.4 / 63.1 | 64.1 / 64.4 | 65.0 / 64.2 | 63.9 / 64.7 |
+| 2 mV | 65.0 / 62.9 | 66.6 / 63.9 | 67.8 / 62.9 | 64.0 / 64.2 |
+| 5 mV | 69.8 / 68.3 | 68.4 / 68.8 | 66.6 / 65.8 | 68.6 / 69.9 |
+| 10 mV | 110.6 / 111.8 | 112.9 / 115.6 | 112.9 / 110.4 | 114.0 / 112.6 |
+| 20 mV | 149.5 / 149.3 | 146.7 / 150.2 | 144.9 / 149.2 | 151.6 / 155.4 |
+| 50 mV | 293.2 / 305.3 | 290.6 / 284.1 | 298.8 / 254.2 | 294.5 / 307.6 |
+| 100 mV | 522.1 / 564.3 | 536.1 / 610.3 | 573.5 / 526.9 | 554.3 / 568.5 |
+| 200 mV | 1422.8 / 1424.9 | 1527.6 / 1498.5 | 1442.5 / 1555.8 | 1639.9 / 1515.7 |
+| 500 mV | 2673.8 / 2677.5 | 3000.1 / 2716.7 | 2894.3 / 2882.5 | 3121.6 / 3132.0 |
+| 1 V | 5399.5 / 5599.1 | 5421.0 / 5399.6 | 5221.0 / 5195.3 | 5826.2 / 5495.0 |
+| 2 V | 14996.8 / 14863.7 | 15031.8 / 14844.1 | 12960.8 / 12950.0 | 13370.0 / 13413.9 |
+| 5 V | 24649.8 / 24499.0 | 29921.4 / 29056.0 | 23378.7 / 23710.5 | 25761.8 / 28381.9 |
+| 10 V | 54327.3 / 58575.4 | 56485.4 / 56311.1 | 46672.0 / 46666.6 | 47498.9 / 48408.2 |
+
+### Largest pass A to pass B difference of the noise rms of one channel (%), per range
+
+| V/div | pre | post |
+|---|---|---|
+| 0.5 mV | 3.3 | 1.3 |
+| 1 mV | 6.0 | 1.3 |
+| 2 mV | 3.8 | 7.9 |
+| 5 mV | 3.7 | 2.2 |
+| 10 mV | 4.4 | 2.3 |
+| 20 mV | 3.7 | 2.9 |
+| 50 mV | 8.0 | 17.5 |
+| 100 mV | 14.5 | 12.2 |
+| 200 mV | 5.8 | 8.2 |
+| 500 mV | 5.3 | 10.4 |
+| 1 V | 13.8 | 6.0 |
+| 2 V | 4.3 | 1.3 |
+| 5 V | 4.8 | 9.2 |
+| 10 V | 5.3 | 7.3 |
+
+### Noise of CH1 and CH2 against CH3 and CH4: (CH1+CH2)/(CH3+CH4) - 1, mean of the passes (pass A, pass B)
+
+| V/div | pre | post |
+|---|---|---|
+| 0.5 mV | +0.8 % (+2.8, -1.1) | +2.8 % (+2.1, +3.6) |
+| 1 mV | -0.7 % (-1.9, +0.5) | -1.1 % (-1.1, -1.1) |
+| 2 mV | +2.0 % (+0.5, +3.5) | -0.2 % (-0.2, -0.2) |
+| 5 mV | -3.6 % (-5.3, -1.7) | +1.6 % (+2.2, +1.0) |
+| 10 mV | -0.9 % (-2.2, +0.4) | +0.2 % (-1.5, +2.0) |
+| 20 mV | -3.1 % (-3.4, -2.9) | -0.9 % (-0.1, -1.7) |
+| 50 mV | +0.3 % (-2.5, +3.1) | +1.6 % (-1.6, +4.9) |
+| 100 mV | -5.1 % (+3.1, -12.2) | +0.4 % (-6.2, +7.2) |
+| 200 mV | -3.0 % (-5.6, -0.3) | -4.6 % (-4.3, -4.8) |
+| 500 mV | -0.4 % (+0.4, -1.1) | -8.0 % (-5.7, -10.3) |
+| 1 V | -6.9 % (-3.7, -9.8) | +0.4 % (-2.1, +2.9) |
+| 2 V | +15.8 % (+18.6, +13.1) | +13.4 % (+14.0, +12.7) |
+| 5 V | +10.4 % (+6.4, +14.6) | +6.8 % (+11.1, +2.8) |
+| 10 V | +19.6 % (+20.8, +18.5) | +19.3 % (+17.7, +20.8) |
+
+### Mean offset (mV) at zero offset setting after calibration, pass A / pass B, with the datasheet offset-accuracy limit
+
+| V/div | CH1 | CH2 | CH3 | CH4 | spec limit at 0 V offset |
+|---|---|---|---|---|---|
+| 0.5 mV | -0.04 / -0.02 | +0.05 / +0.01 | +0.03 / +0.04 | +0.10 / +0.07 | ±1.0 |
+| 1 mV | -0.03 / -0.03 | -0.04 / +0.01 | +0.03 / +0.04 | +0.08 / +0.08 | ±1.0 |
+| 2 mV | -0.01 / -0.02 | +0.02 / +0.04 | +0.00 / -0.04 | +0.09 / +0.06 | ±1.1 |
+| 5 mV | -0.05 / -0.06 | -0.01 / +0.01 | -0.02 / -0.05 | +0.08 / +0.10 | ±1.2 |
+| 10 mV | +0.18 / +0.10 | +0.11 / +0.05 | -0.02 / +0.01 | -0.04 / -0.08 | ±1.4 |
+| 20 mV | +0.11 / +0.09 | -0.01 / +0.07 | +0.15 / +0.04 | +0.08 / +0.04 | ±1.8 |
+| 50 mV | +0.38 / +0.44 | +0.28 / +0.49 | -0.14 / +0.05 | +0.49 / +0.39 | ±3.0 |
+| 100 mV | +0.56 / +0.77 | +1.05 / +1.09 | -0.08 / -0.23 | +0.31 / +0.51 | ±5.0 |
+| 200 mV | +1.17 / +1.95 | +0.63 / +1.61 | +1.02 / +0.83 | +1.00 / +1.21 | ±9.0 |
+| 500 mV | +0.92 / +5.44 | +2.92 / +2.87 | -1.61 / -1.42 | +3.91 / +3.19 | ±21.0 |
+| 1 V | +6.66 / +5.80 | +10.14 / +11.76 | -1.35 / -2.68 | +4.70 / +5.92 | ±41.0 |
+| 2 V | +8.59 / +10.64 | +12.79 / +16.27 | -12.92 / -14.23 | -15.32 / -16.46 | ±81.0 |
+| 5 V | +23.65 / +24.11 | +28.52 / +21.26 | -22.31 / -14.58 | +4.85 / -4.69 | ±201.0 |
+| 10 V | +81.43 / +54.04 | +51.62 / +44.35 | -36.97 / -19.23 | -6.03 / +9.39 | ±401.0 |
+
+### Mean offset (mV) at zero offset setting, mean of both passes: pre -> post (change in 12-bit LSB)
+
+| V/div | CH1 | CH2 | CH3 | CH4 | 1 LSB (mV) |
+|---|---|---|---|---|---|
+| 0.5 mV | +0.02 -> -0.03 (-48.0) | +0.02 -> +0.03 (+5.2) | +0.08 -> +0.03 (-48.6) | +0.09 -> +0.08 (-5.6) | 0.001042 |
+| 1 mV | +0.04 -> -0.03 (-32.7) | +0.03 -> -0.02 (-24.2) | +0.06 -> +0.03 (-11.2) | +0.09 -> +0.08 (-5.2) | 0.002083 |
+| 2 mV | +0.05 -> -0.02 (-16.5) | +0.05 -> +0.03 (-4.8) | +0.05 -> -0.02 (-17.1) | +0.09 -> +0.07 (-5.3) | 0.004167 |
+| 5 mV | +0.08 -> -0.06 (-13.0) | +0.06 -> -0.00 (-6.2) | +0.05 -> -0.03 (-8.3) | +0.09 -> +0.09 (-0.6) | 0.01042 |
+| 10 mV | +0.02 -> +0.14 (+5.6) | +0.10 -> +0.08 (-1.2) | +0.03 -> -0.00 (-1.6) | +0.17 -> -0.06 (-11.0) | 0.02083 |
+| 20 mV | +0.21 -> +0.10 (-2.6) | +0.24 -> +0.03 (-5.0) | +0.26 -> +0.10 (-3.8) | +0.17 -> +0.06 (-2.7) | 0.04167 |
+| 50 mV | +0.59 -> +0.41 (-1.7) | +0.29 -> +0.38 (+0.9) | +0.65 -> -0.05 (-6.7) | +0.04 -> +0.44 (+3.8) | 0.1042 |
+| 100 mV | +0.14 -> +0.66 (+2.5) | +0.73 -> +1.07 (+1.6) | +0.79 -> -0.16 (-4.5) | +0.26 -> +0.41 (+0.7) | 0.2083 |
+| 200 mV | +2.24 -> +1.56 (-1.6) | +2.77 -> +1.12 (-4.0) | +1.31 -> +0.92 (-0.9) | +1.95 -> +1.11 (-2.0) | 0.4167 |
+| 500 mV | +5.21 -> +3.18 (-1.9) | +3.06 -> +2.89 (-0.2) | +4.97 -> -1.51 (-6.2) | +0.25 -> +3.55 (+3.2) | 1.042 |
+| 1 V | -1.83 -> +6.23 (+3.9) | +9.15 -> +10.95 (+0.9) | +4.18 -> -2.02 (-3.0) | +1.55 -> +5.31 (+1.8) | 2.083 |
+| 2 V | +15.04 -> +9.62 (-1.3) | +15.36 -> +14.53 (-0.2) | +0.41 -> -13.58 (-3.4) | +10.36 -> -15.89 (-6.3) | 4.167 |
+| 5 V | +1.36 -> +23.88 (+2.2) | +33.40 -> +24.89 (-0.8) | -3.76 -> -18.45 (-1.4) | +23.36 -> +0.08 (-2.2) | 10.42 |
+| 10 V | +1.41 -> +67.74 (+3.2) | +79.15 -> +47.98 (-1.5) | -1.19 -> -28.10 (-1.3) | +9.24 -> +1.68 (-0.4) | 20.83 |
+
+### Offset-DAC linearity after calibration (run 1): fits of reported voltage against offset setting (-4 to +4 divisions)
+
+Same columns as the pre-calibration table above, with the pre-calibration slope repeated for comparison.
+
+| V/div | Channel | slope pre | slope post | intercept (mV) | max residual (div) | largest reported error (mV) | spec limit there (mV) | error / limit |
+|---|---|---|---|---|---|---|---|---|
+| 2 mV | CH1 | 1.0047 | 1.0043 | +0.016 | 0.0148 | +0.06 | 1.1 | 0.05 |
+| 2 mV | CH2 | 0.9980 | 1.0030 | +0.061 | 0.0141 | +0.10 | 1.1 | 0.09 |
+| 2 mV | CH3 | 1.0018 | 1.0033 | -0.015 | 0.0183 | -0.06 | 1.1 | 0.05 |
+| 2 mV | CH4 | 1.0016 | 1.0021 | +0.072 | 0.0285 | +0.11 | 1.1 | 0.10 |
+| 50 mV | CH1 | 1.0037 | 1.0035 | +0.507 | 0.0052 | +1.38 | 4.0 | 0.35 |
+| 50 mV | CH2 | 1.0011 | 1.0028 | +0.470 | 0.0082 | +1.44 | 4.0 | 0.36 |
+| 50 mV | CH3 | 1.0033 | 1.0012 | -0.093 | 0.0058 | +0.44 | 4.0 | 0.11 |
+| 50 mV | CH4 | 1.0014 | 1.0001 | +0.433 | 0.0013 | +0.47 | 3.0 | 0.16 |
+| 1 V | CH1 | 1.0031 | 1.0033 | +5.718 | 0.0043 | +18.02 | 61.0 | 0.30 |
+| 1 V | CH2 | 1.0012 | 1.0033 | +10.585 | 0.0033 | +23.65 | 61.0 | 0.39 |
+| 1 V | CH3 | 1.0017 | 1.0008 | -1.175 | 0.0047 | -6.66 | 46.0 | 0.14 |
+| 1 V | CH4 | 1.0003 | 1.0005 | +3.228 | 0.0042 | +7.74 | 61.0 | 0.13 |
+| 5 V | CH1 | 1.0017 | 0.9974 | +19.690 | 0.0016 | +78.93 | 301.0 | 0.26 |
+| 5 V | CH2 | 1.0010 | 1.0030 | +37.289 | 0.0018 | +97.69 | 301.0 | 0.32 |
+| 5 V | CH3 | 1.0009 | 0.9947 | -18.125 | 0.0028 | -114.39 | 301.0 | 0.38 |
+| 5 V | CH4 | 0.9998 | 0.9917 | -0.686 | 0.0037 | +182.29 | 301.0 | 0.61 |
+
+### Offset steps at 5 V/div: reported voltage of the open input (mV) at each offset setting, before and in three runs after calibration
+
+Spec limit: ±201 mV at 0 V, ±226 mV at ±5 V, ±276 mV at ±15 V, ±301 mV at ±20 V. "Largest error / limit" is the largest ratio over the seven steps of that run.
+
+| Channel | Run | slope | -20 V | -15 V | -5 V | 0 V | +5 V | +15 V | +20 V | largest error / limit |
+|---|---|---|---|---|---|---|---|---|---|---|
+| CH1 | pre | 1.0017 | -20.3 | -35.2 | -11.9 | -10.1 | -5.4 | +22.9 | +46.0 | 0.15 |
+| CH1 | post, run 1 | 0.9974 | +78.9 | +51.8 | +37.2 | +11.6 | +2.8 | -20.0 | -24.5 | 0.26 |
+| CH1 | post, run 2 | 0.9972 | +80.9 | +57.8 | +31.4 | +9.6 | -2.4 | -31.3 | -23.5 | 0.27 |
+| CH1 | post, run 3 | 0.9978 | +73.1 | +56.1 | +20.6 | +23.0 | +4.6 | -19.9 | -9.1 | 0.24 |
+| CH2 | pre | 1.0010 | +7.4 | +7.7 | +5.4 | +20.8 | +32.5 | +29.6 | +49.8 | 0.17 |
+| CH2 | post, run 1 | 1.0030 | -17.3 | -10.7 | +13.5 | +31.9 | +61.5 | +84.3 | +97.7 | 0.32 |
+| CH2 | post, run 2 | 1.0028 | -19.9 | -6.7 | +15.0 | +38.5 | +47.2 | +68.5 | +94.8 | 0.31 |
+| CH2 | post, run 3 | 1.0031 | -15.4 | -13.5 | +15.4 | +24.8 | +59.1 | +91.5 | +95.4 | 0.33 |
+| CH3 | pre | 1.0009 | -1.0 | -23.0 | -11.6 | -1.0 | +7.8 | +17.2 | +25.1 | 0.08 |
+| CH3 | post, run 1 | 0.9947 | +101.5 | +50.0 | +2.2 | -18.7 | -42.6 | -104.8 | -114.4 | 0.38 |
+| CH3 | post, run 2 | 0.9946 | +102.1 | +52.1 | +1.1 | -39.4 | -35.7 | -112.3 | -113.8 | 0.41 |
+| CH3 | post, run 3 | 0.9944 | +104.3 | +71.8 | +5.8 | -25.0 | -22.5 | -107.7 | -119.3 | 0.40 |
+| CH4 | pre | 0.9998 | +49.4 | +21.8 | +22.9 | +11.4 | +23.1 | +28.5 | +29.6 | 0.16 |
+| CH4 | post, run 1 | 0.9917 | +182.3 | +104.8 | +37.4 | +1.2 | -44.4 | -119.9 | -166.1 | 0.61 |
+| CH4 | post, run 2 | 0.9917 | +185.7 | +123.3 | +47.4 | +5.3 | -34.6 | -116.3 | -156.6 | 0.62 |
+| CH4 | post, run 3 | 0.9914 | +187.5 | +118.6 | +48.0 | +0.2 | -42.1 | -125.9 | -167.1 | 0.62 |
+
+### Bandwidth limit and GND coupling at 2 mV/div after calibration (mean of three, range of the three ratios)
+
+| Channel | FULL (µV) | 20M (µV) | 20M / FULL | 200M (µV) | 200M / FULL | GND (µV) | GND / FULL |
+|---|---|---|---|---|---|---|---|
+| CH1 | 62.4 | 29.0 | 0.464 (0.434-0.525) | 47.7 | 0.765 (0.750-0.784) | 22.9 | 0.367 (0.350-0.395) |
+| CH2 | 64.9 | 30.0 | 0.462 (0.410-0.526) | 49.7 | 0.766 (0.744-0.797) | 23.0 | 0.354 (0.345-0.370) |
+| CH3 | 64.3 | 27.9 | 0.434 (0.402-0.470) | 50.0 | 0.779 (0.750-0.821) | 22.9 | 0.355 (0.343-0.374) |
+| CH4 | 63.7 | 29.8 | 0.468 (0.441-0.499) | 49.5 | 0.777 (0.750-0.798) | 24.6 | 0.386 (0.366-0.396) |
+
+### Bandwidth limit, AC and GND coupling at 100 mV/div and 1 V/div after calibration
+
+| V/div | Channel | FULL (µV) | 20M / FULL | 200M / FULL | AC / FULL | GND / FULL |
+|---|---|---|---|---|---|---|
+| 100 mV | CH1 | 567 | 0.835 | 1.030 | 0.955 | 0.883 |
+| 100 mV | CH2 | 551 | 0.895 | 1.063 | 1.028 | 0.895 |
+| 100 mV | CH3 | 526 | 0.901 | 1.107 | 1.060 | 0.864 |
+| 100 mV | CH4 | 568 | 0.950 | 1.087 | 1.023 | 0.986 |
+| 1 V | CH1 | 5704 | 0.854 | 1.053 | 0.952 | 0.859 |
+| 1 V | CH2 | 5332 | 0.919 | 1.032 | 1.012 | 0.885 |
+| 1 V | CH3 | 5753 | 0.845 | 1.026 | 0.989 | 0.836 |
+| 1 V | CH4 | 5343 | 0.922 | 1.107 | 1.012 | 0.941 |
+
+### Coupling, invert and offset position at 2 mV/div after calibration (mean in mV; position in divisions)
+
+| Channel | DC | AC | GND | invert, offset 0 | invert, offset +1 div (position, div) | no invert, offset +1 div (position, div) |
+|---|---|---|---|---|---|---|
+| CH1 | +0.012 | -0.019 | -0.014 | +0.041 | +1.017 | +1.001 |
+| CH2 | +0.046 | -0.046 | +0.035 | -0.046 | +0.995 | +1.039 |
+| CH3 | -0.019 | -0.050 | -0.022 | +0.015 | +1.011 | +1.011 |
+| CH4 | +0.036 | +0.025 | +0.040 | -0.048 | +0.986 | +1.043 |
+
+### Coupling, invert and offset position at 1 V/div after calibration (mean in mV; position in divisions)
+
+| Channel | DC | AC | GND | invert, offset 0 | invert, offset +1 div (position, div) | no invert, offset +1 div (position, div) |
+|---|---|---|---|---|---|---|
+| CH1 | +6.19 | +4.36 | +5.09 | -7.18 | +0.996 | +1.009 |
+| CH2 | +8.77 | +9.96 | +9.50 | -11.22 | +0.989 | +1.014 |
+| CH3 | -0.85 | -0.16 | +0.05 | -0.01 | +0.999 | +1.001 |
+| CH4 | +4.27 | +6.24 | +7.90 | -8.72 | +0.993 | +1.005 |
+
+### Trigger level windows after calibration (NORMAL, rising edge, 0.5 mV/div): status per level, R = Ready, T = Trig'd, A = Auto
+
+```
+C1 @0.0005 V/div: wave min/mean/max -0.313/-0.011/+0.310 mV; levels with status other than Ready: [0.12, 0.14, 0.16, 0.18, 0.2, 0.25, 0.3, 0.35]
+    {0.1: 'R', 0.12: 'RT', 0.14: 'T', 0.16: 'T', 0.18: 'T', 0.2: 'T', 0.25: 'AT', 0.3: 'T', 0.35: 'T', 0.4: 'R', 0.45: 'R', 0.5: 'R', 0.55: 'R'}
+C2 @0.0005 V/div: wave min/mean/max -0.345/-0.028/+0.277 mV; levels with status other than Ready: [0.12, 0.14, 0.16, 0.18, 0.2, 0.25, 0.3, 0.35, 0.4]
+    {0.1: 'R', 0.12: 'T', 0.14: 'T', 0.16: 'T', 0.18: 'T', 0.2: 'T', 0.25: 'T', 0.3: 'AT', 0.35: 'T', 0.4: 'RT', 0.45: 'R', 0.5: 'R', 0.55: 'R'}
+C3 @0.0005 V/div: wave min/mean/max -0.288/+0.049/+0.317 mV; levels with status other than Ready: [0.16, 0.18, 0.2, 0.25, 0.3, 0.35, 0.4, 0.45]
+    {0.1: 'R', 0.12: 'R', 0.14: 'R', 0.16: 'RT', 0.18: 'T', 0.2: 'T', 0.25: 'T', 0.3: 'T', 0.35: 'T', 0.4: 'T', 0.45: 'RT', 0.5: 'R', 0.55: 'R'}
+C4 @0.0005 V/div: wave min/mean/max -0.240/+0.062/+0.349 mV; levels with status other than Ready: [0.18, 0.2, 0.25, 0.3, 0.35, 0.4]
+    {0.1: 'R', 0.12: 'R', 0.14: 'R', 0.16: 'R', 0.18: 'T', 0.2: 'T', 0.25: 'T', 0.3: 'T', 0.35: 'T', 0.4: 'T', 0.45: 'R', 0.5: 'R', 0.55: 'R'}
 ```
