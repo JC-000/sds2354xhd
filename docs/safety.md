@@ -206,7 +206,9 @@ self-calibration status query `:SYSTem:SELFCal?` were never exercised on this un
     finish, in any process, reads it like `unanswered`: **no second `*IDN?`** to a scope that may still be calibrating, the person at the
     instrument looks at the screen, and `clear` is refused until the deadline has passed. The cost: a finish killed between the record
     and the write also needs the owner, because whether the question went out cannot be known. **As soon as the scope has answered with
-    its identity the record leaves `asking` again** (back to `sent`), before the error queue is read: a lost error-queue reply, an
+    its identity the record leaves `asking` again** (back to `sent`), before the error queue is read; **an ordinary USB error on the
+    `*IDN?` write or in the patient read is recorded as `unanswered`, not left as `asking`** (it is not a cut-off close-out: the text
+    says what failed, no second `*IDN?` is sent, and the owner's clear is not held back to the deadline): a lost error-queue reply, an
     interrupt or a failed removal after the answer leaves a record that the next finish simply closes out, and the error says so. (TODO-VERIFY: exercised on the fake
     only; a real calibration was not run for it.)
   - **A record whose phase is still `sending`** means the process that started it ended before it could note that the command went
@@ -284,7 +286,8 @@ history read's stop and run follow the same rule, without the trigger-mode condi
 
 What the driver knows it left changed is kept across sessions and processes in `<lock path>.leftover` (leftover.py), because a call that
 is interrupted, a process that is killed in mid-command and an MCP server that dies in mid-call can tell the next session nothing from
-memory. In this version it holds three entries, and **everything it does is report: nothing is sent to the scope because of it.**
+memory. It holds six entries. Four are report only (`stop`, `session`, `previous_session`, `measure`): nothing is sent to the scope
+because of them. Two (`ese`, `wav`) make the next sync or the next waveform read put an original back, under the rule below.
 
 - **`stop`: the driver stopped the acquisition and has not confirmed a run since.** Written BEFORE `:TRIG:STOP` goes out for a
   multi-page waveform read or a history read; removed after the confirmed `:TRIG:RUN`. A later `sds_status`, `sds_identify` or CLI
@@ -296,8 +299,9 @@ memory. In this version it holds three entries, and **everything it does is repo
     `Auto` (and `Arm` after a stop and run) with nothing acquired, and whether it is really acquiring is what `acquiring` says.
     TODO-VERIFY: the full vocabulary of `:TRIG:STAT?` was not collected on the unit;
   - on an explicit `run` once it is confirmed (never before), and on an explicit `stop`, `single` or `stop_first` through the driver,
-    the raw path's `:TRIG:RUN` / `:TRIG:STOP` included: the run state is then the caller's choice. A stop that went out but whose
-    error-queue check failed counts too; one that was refused before sending does not.
+    the raw path's `:TRIG:RUN` / `:TRIG:STOP` included, and on `force_trigger()` and a SINGle or FTRIG mode set through
+    `set_trigger` (AUTO and NORMal change no run state and keep it): the run state is then the caller's choice. A stop, typed or raw,
+    that went out but whose error-queue check failed counts too; one that was refused before sending does not.
   **The driver cannot see the front panel.** Run and then Stop pressed there, with no status call in between, leave an entry that says
   the driver stopped it when the person did; the report says so. An entry recorded for another instrument (the identity hash differs;
   the serial itself is never stored) is reported as such, not judged by this unit's status, and not dropped by this unit's run or stop.
@@ -310,6 +314,68 @@ memory. In this version it holds three entries, and **everything it does is repo
   of the session that first shows it. A call whose result nobody reads still counts as showing it (an `sds_identify` at client
   start-up, the snapshots returned by autoset, reset and recall). It names the operation only if that session had recorded a stop;
   it is not updated per command.
+- **The entries that lead to a write hold the value the driver LEFT as well as the original**, and are acted on only while the scope
+  still reads the left value. The host cannot see a scope power cycle or a change at the front panel, so a recorded original is never
+  written over a state the driver did not leave. No confirmation is asked for these two: they are writes the driver makes anyway.
+  - **`ese`: the original `*ESE` and the sentinel token**, written BEFORE the token goes out (the session sync, and the check after a
+    missed reply), removed after the original has been written back. The next sync by the `*ESE` route, in ANY session or process, that
+    reads EXACTLY a recorded token writes the recorded original back; if it reads anything else (a power cycle, another client, a
+    person: a token-shaped value too) that value is taken as found and the entry is dropped, with a note in `sync_info`. First writer
+    wins for the original: an exchange that finds the entry still applying keeps its original and keeps the earlier token in the entry
+    beside its own (up to eight), because until the new token has been written the register still holds the earlier one; two exchanges
+    cut off in a row do not lose the original. A sync by the `*IDN?` route never reads or writes `*ESE`: it reports the entry
+    (`sync_info`, and `leftover.ese_left` in status) and leaves it. The one value that is overwritten wrongly: someone setting `*ESE`
+    to exactly a recorded token (one value in 256).
+  - **`wav`: the `:WAV:` readout pointers as found, and exactly what the read sets them to**, written BEFORE the first `:WAV:` write of
+    a waveform read, removed after the restore is confirmed (every write out, the error queue empty). Before each page's `:WAV:STAR` /
+    `:WAV:POIN` write the entry learns the value about to be written, so the later match is against the values the driver really set,
+    not against a range.
+    - **The safety property: nothing that is not a valid pointer value is ever recorded or written** (`leftover.wav_value`, one
+      function, used on every reply before it can be recorded, on every value read from the record, and again at the last moment
+      before each restore write). Source: a channel `C1`..`C4` only, the one form the driver itself sets (a math or digital source
+      found selected is NOT written back; it used to be). Width `BYTE`/`WORD`, byte order `LSB`/`MSB`. Start, points, interval: a
+      non-negative whole number (interval at least 1), written in plain decimal digits whatever form the reply had. A reply that fails
+      is left alone, with a note in the result: that pointer is not restored after the read and not recorded as an "original". A
+      record holding such a value is odd (unreadable), never acted on. This unit has hung on malformed set commands; a stray or
+      garbled reply must never become one, in this session or a later one. **Do NOT test this on the unit by sending a malformed
+      pointer value**: what the scope does with one is exactly what must not be found out live.
+    - The next waveform read restores to the RECORDED originals, not to what it finds, if each pointer reads either exactly what the
+      driver set or its recorded original (a read can be cut off after any of its pointer writes); otherwise the pointers are taken as
+      found and the entry is dropped, with a note in the result. If a pointer reply cannot be read as a pointer value the question
+      cannot be decided: the entry is kept untouched and that read neither uses nor replaces it.
+    - **An entry whose restore the scope REJECTED** (an error queued for it) is dropped, and the result says so with the error codes:
+      it is not tried again by every later read. A restore whose confirmation got no reply keeps the entry for the next read.
+    - A second read while the entry still applies keeps the first originals in the entry, but renews the "left" values to its own
+      only. So a second CUT-OFF read keeps the first originals only once it has written its own last pointer. Cut off after only
+      some of its pointer writes, it leaves the scope holding values of the first read that are no longer in the entry (where the
+      two reads set different values): the next read then finds pointers that match neither, drops the entry and takes the
+      pointers as found. The first originals are lost, and the note's reason (a power cycle, another client or the front panel)
+      is then not the real one. That is the outcome every cut-off read had before this record existed; nothing unsafe is written.
+      The rule that an off channel is never selected as the source applies to the
+      recorded source at every restore. Nothing is sent at session start for it; meanwhile only a client that reads `:WAV:DATA?`
+      without setting the pointers itself is affected (`leftover.wav_pointers_left`). A read with `restore=False` records nothing.
+    - **Known limit:** a later change by someone else to exactly a value the driver had set (the same start, say) cannot be told from
+      the leftover, and is replaced by the recorded originals at the next read.
+- **Two instruments on one lock path** (not this bench; stated so that nothing is lost silently). The `stop`, `wav` and `measure`
+  entries carry the identity hash. Another instrument's `stop` entry is reported as such and not dropped by this one's run or stop.
+  Another instrument's `wav` entry is never matched, replaced, updated or dropped: a read on this instrument then goes ahead WITHOUT
+  recording its own pointers (there is one slot), and says so in its warnings. The `ese` entry carries NO identity (it is written
+  before the identity is known): a sync on the other instrument reads its own `*ESE`, which is not the token, and drops the entry,
+  saying in its sync notes that it may have been the other instrument's; that instrument then keeps the token in `*ESE` (cosmetic:
+  0 was the original on this unit). The `measure` entry is merged regardless of the instrument (report only). Use one lock path per
+  instrument.
+- **`measure`: what a measurement attempted to switch** (the items, the simple-measurement source and what it was, whether measurement
+  was switched on), written BEFORE the first write that changes anything, removed after a restore that reported no problem (with
+  `leave_on` too: the items then stay on by the caller's choice). **Report only** (`leftover.measure_left`): items cannot be read back,
+  so nothing is repaired from it. An older entry is merged, never replaced; a later measurement that ends cleanly takes the items it
+  dealt with off the entry, but not the earlier call's source or enable, which it did not repair. Those go with the clear.
+- **TODO-VERIFY, and where the answer lands** (docs/protocol-notes.md): what a scope power cycle does to `*ESE`, the pointers and the
+  measurement items; whether `:WAV:STAR?` / `:WAV:POIN?` read back a non-zero page start and a page-sized points value as written (the reply forms
+  of the six pointer queries are measured); whether `:MEAS:SIMP:ITEM <x>,OFF` for an item that is
+  already off queues an error. Each changes a constant or one documented branch (the forms `leftover.wav_value` accepts, the
+  comparison in `Scope._wav_still_ours`, the token match in `_sync_ese`, the item list in `_restore_measure`), not the design: an
+  entry that does not match what the scope reads is dropped and the state is taken as found; a reply in a form the validator does
+  not accept is not written back at all (the pointer is then left as the read set it, with a note).
 - **The rules** (the self-calibration record's, not the settle state's): record before send; only under the scope lock; the whole file
   replaced atomically, fsync-ed and read back, never merged or stamped in place; read without following a symlink and without blocking;
   only a small regular file of this user with one link and well-formed entries counts. The CODE never deletes an entry for its age or
@@ -324,14 +390,25 @@ memory. In this version it holds three entries, and **everything it does is repo
   an entry never sees its own entry that way (it reads the record with a clock no earlier than its own last write, so it can still
   remove its marker at a clean close). An entry that stays on disk across the step (a stop) is odd for LATER sessions until the clock has
   caught up with it, at most the size of the step; then it reads normally again. Nothing is lost and nothing needs clearing; meanwhile
-  the tier below applies.
+  the tier below applies. (The object that was open across the step reads an entry dated ahead by less than the step as ok, where a
+  fresh one reads it as odd: harmless.)
 - **Fail closed: only a file that does not exist means "nothing is recorded".** A file that is there but not clean (corrupt, hard-linked,
   a symlink, a directory, oversized, another user's, dated more than 5 s ahead of the clock) is `record: "odd"`: leftovers are UNKNOWN, nothing is concluded from it, and no session replaces, merges or repairs it. What
   that does, by harm:
   - the driver **does not stop a running acquisition by itself**: a multi-page waveform read and a history read of a running acquisition
     are refused, with the way out (`stop_first=true`, or stop it yourself); the same when the record cannot be written (an unwritable
     directory, a write that does not read back). No record, no automatic stop;
-  - everything else works: single-page reads, `stop_first` reads, measurements, settings, explicit run and stop;
+  - the session sync and the check after a missed reply **keep the `*ESE` sentinel and go ahead**: the token is a reply nothing else
+    can produce, and giving up the stronger sync to protect the value of `*ESE` would trade the session's integrity for a cosmetic
+    guarantee. What is lost is said in `sync_info` AND in status (`leftover.ese_not_recorded`): had that exchange been cut off,
+    `*ESE` would have stayed at the token with no record to put it back from. So a session always opens, whatever
+    `SDS2354XHD_SYNC` says, and the clear below can always be reached;
+  - a waveform read and a measurement **go ahead**, with a warning in the result that the pointers, or what the measurement switched,
+    could not be recorded (if that call is then cut off, a later session cannot be told);
+  - the driver never makes the record unreadable itself: what it is about to write is checked with the reader's own rules and for
+    size BEFORE the file is replaced, and a reply that does not fit an entry (too long, not a valid value) is simply not recorded,
+    the call following its tier above;
+  - everything else works: single-page reads, `stop_first` reads, settings, explicit run and stop;
   - the session still opens (its marker is then not written, and status says so under `leftover.problem`).
 - **Clearing is the person's explicit act:** `sds_status(clear_leftover=true)` or `status --clear-leftover` removes the entries (an
   unreadable record included) before the snapshot is taken, and returns what they said (`leftover.cleared.removed`: operation, age,
@@ -342,8 +419,9 @@ memory. In this version it holds three entries, and **everything it does is repo
   a directory in its place) is said so with the two ways out: remove that file yourself if you may, or point `SDS2354XHD_LOCK` at a
   lock file in a directory you own and restart the server. On a shared host any local user can put the automatic stop out of action
   this way (the same class as the self-calibration record there); on a single-user bench it does not arise.
-- Not in this version: the `:WAV:` pointers, the `*ESE` original and the `measure` leftovers are not recorded yet, and
-  `sds_health_check` does not report the record (it stays the minimal latch-recovery path).
+- The format stays `"v": 1`: the later entries are new keys, which a process running the first version of the record reads past
+  and writes back untouched (it does not call the record odd, and its clear does not remove them).
+- `sds_health_check` does not report the record (it stays the minimal latch-recovery path).
 
 ## Interrupts (Ctrl-C, `SystemExit`)
 
@@ -362,7 +440,8 @@ silence, more strictly:
   token (a value from 32 to 61) if the interrupt fell inside a sentinel exchange, which includes the patient wait after a missed reply. The
   interrupt carries a note listing them. A `KeyboardInterrupt` that reaches the top shows it in the traceback; a `SystemExit` or a killed
   process shows nothing. Durable (the leftover record, above): that the driver stopped the acquisition, and that a session did not end
-  cleanly; the next status call says both. Not durable yet: the pointers, `*ESE` and the measurement leftovers.
+  cleanly, the pointers, `*ESE` and what a measurement switched. The next status call reports them; the next sync and the next
+  waveform read put `*ESE` and the pointers back while the scope still reads what the driver left.
 - **The same `Scope` object refuses every further command** (`ScopeError`: "interrupted ... call sync()") until an explicit `sync()` that
   SUCCEEDS, because the unread reply would answer the next query (wrong values, silently). Every method refuses, `health()` included; nothing
   syncs implicitly (one exception, below: `health()` on an object that is also latched); a `sync()` that fails (a transport error, a failing sentinel with the fallback forbidden, a bad `SDS2354XHD_SYNC`)
@@ -381,9 +460,9 @@ silence, more strictly:
   if the check ends without a verdict (an interrupt, an error). An object that is BOTH latched and out of step is the one case where
   `health()` runs the `sync()` itself: `sync()` refuses a latched object and `health()` would refuse a marked one, so after the owner
   has recovered the scope the health check is the way back (library use; the MCP server and the CLI open a new object per call).
-- `sync()` discards the unread reply and, if this object's exchange left a token in `*ESE`, puts
-  the original back. A new session syncs anyway, but it reads a leftover token as the original and keeps it: the original is then lost (it was 0
-  on this unit; `*RST` does not reset `*ESE`).
+- `sync()` discards the unread reply and, if `*ESE` still reads the token that the leftover record holds, puts the recorded original
+  back. That holds for this object, for a new session and for another process alike (the original used to be remembered only in
+  the interrupted object, and a new session then kept the token for good).
 - The MCP server runs the driver in a worker thread, where no interrupt is delivered; this is about the CLI and library use.
 
 ## The remote lock (front panel and touch screen)

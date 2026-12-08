@@ -182,6 +182,11 @@ async def sds_status(channels: list[int] | None = None, check_acquisition: bool 
     means the driver stopped the acquisition for a multi-page read or a history read and never set it running again (an
     interrupted or killed call): tell the user, and use sds_control run only if they want it running; nothing is restarted
     automatically. `previous_session` means an earlier session was killed or interrupted in mid-command (shown once).
+    `wav_pointers_left` and `ese_left` mean a cut-off read or sync left the `:WAV:` readout pointers or `*ESE` changed: the next
+    waveform read or session sync puts the recorded originals back by itself if the scope still reads what was left, nothing to do.
+    `measure_left` lists measurement items, the source and the enable that a cut-off sds_measure MAY have left on (report only: tell
+    the user; an sds_measure of the same items switches them off again). `ese_not_recorded` means the record could not be written
+    when this session synced: the sync went ahead, but had it been cut off `*ESE` could not have been put back (see `problem`/`note`).
     `record: "odd"` means the record is unreadable and leftovers are unknown: until it is cleared the driver refuses to stop a
     running acquisition by itself. The driver cannot see the front panel: a Run and Stop pressed there since make `stopped_by_driver`
     out of date. The record lives next to the scope lock (by default in the system temp directory, which the OS empties): an absent

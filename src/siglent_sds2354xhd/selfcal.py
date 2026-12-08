@@ -215,7 +215,8 @@ def refusal(status: str, rec: dict[str, Any] | None, el: float = 0.0) -> str:
                 "still be calibrating. " + OWNER + " Then sds_self_cal_finish(clear=true, owner_checked_screen=true) (refused until "
                 "the calibration's deadline has passed); sds_health_check afterwards.")
     if rec["phase"] == UNANSWERED:
-        return ("self-calibration was started but the scope did not answer by the deadline (or its reply was not this unit's). "
+        return ("self-calibration was started but its close-out got no usable answer (silence to the deadline, a reply that was not "
+                "this unit's, or a USB error during the close-out). "
                 + OWNER + " Then sds_self_cal_finish(clear=true, owner_checked_screen=true); sds_health_check afterwards.")
     wait = max(0.0, rec["quiet_s"] - el)
     when = f"the earliest check is in {wait:.0f} s" if wait > 0 else "the quiet period is over: call sds_self_cal_finish"
@@ -246,6 +247,10 @@ def precheck_finish(wall: float, mono: float) -> None:
 
 
 NOTHING = "no self-calibration is in progress, so there is nothing to finish (the record is not set)"
+USB_ERROR_NOTE = ("the self-calibration close-out failed with a USB error {what}: it is recorded as UNANSWERED (not as cut off), so no "
+                  "second `*IDN?` is sent and every tool keeps refusing. " + OWNER + " Then "
+                  "sds_self_cal_finish(clear=true, owner_checked_screen=true), which is not held back to the deadline for this "
+                  "state; sds_health_check afterwards.")
 
 
 def clear_record(owner_checked_screen: bool = False, wall: float | None = None, mono: float | None = None) -> dict[str, Any]:
@@ -398,9 +403,23 @@ class SelfCalMixin:
                 "that is the hang-class-2 signature. The person at the instrument should look at the screen; a USB cable replug may be "
                 "needed. After that: sds_self_cal_finish(clear=true, owner_checked_screen=true) works even while the server is "
                 "latched, then sds_health_check.)") from None
+        except Exception as e:
+            # an ORDINARY error on the write (a USB error that is not a timeout): like the timeout it is not a cut-off close-out.
+            # `unanswered`, which the owner can clear at once, with a text that says what happened; `asking` stays for interrupts
+            # and kills only.
+            kept = self._unanswered(rec)
+            e.add_note(USB_ERROR_NOTE.format(what="while the close-out `*IDN?` was being written (it may not have gone out)")
+                       + ("" if kept else " (The record could not be rewritten as 'unanswered': it stays 'asking'.)"))
+            raise
         wall2, mono2 = self._clocks()
         left2 = max(1.0, window - (wall2 - wall))
-        data = self._read_patient(left2)  # through the driver: an interrupt in this read marks the object out of step
+        try:
+            data = self._read_patient(left2)  # through the driver: an interrupt in this read marks the object out of step
+        except Exception as e:
+            kept = self._unanswered(rec)  # an ordinary error in the read: as above, not an interrupt
+            e.add_note(USB_ERROR_NOTE.format(what="while the answer to the close-out `*IDN?` was being read")
+                       + ("" if kept else " (The record could not be rewritten as 'unanswered': it stays 'asking'.)"))
+            raise
         waited = elapsed(rec, *self._clocks())
         if data is None:
             kept = self._unanswered(rec)

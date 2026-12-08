@@ -263,8 +263,7 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
     _session_marked: bool = field(default=False, init=False, repr=False)
     _session_wanted: bool = field(default=False, init=False, repr=False)
     _leftover_latest: float = field(default=-math.inf, init=False, repr=False)
-    # The original `*ESE` when an interrupt stopped a sentinel exchange before the original was written back (the unit may hold the token)
-    _ese_unrestored: int | None = field(default=None, init=False, repr=False)
+    _ese_unrecorded: str | None = field(default=None, init=False, repr=False)  # why this session's `*ESE` original is not in the record
     sync_method: str | None = field(default=None, init=False)  # "ese", "idn" or None (not yet synced)
     _ese_original: int | None = field(default=None, init=False, repr=False)
     _idn_text: str | None = field(default=None, init=False, repr=False)
@@ -459,20 +458,57 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
     @_in_flight
     def _put_ese_back(self, notes: list[str] | None = None) -> bool:
         """Write the original `*ESE` back, best effort: a failure is noted, never raised. NOT after an interrupt (`out_of_step`): nothing
-        is written then, `*ESE` may be left at the token, and the original is kept in `_ese_unrestored` for this object's next `sync()`."""
+        is written then and `*ESE` may be left at the token. The original and the token are in the leftover record (written before
+        the token went out, `_ese_record`), and the entry is removed only here, after the put-back was written: whatever stops it
+        (an interrupt, a kill, a USB error), the next sync of ANY session that reads exactly that token puts the original back."""
         if self._ese_original is None:
             return False
-        self._ese_unrestored = self._ese_original  # BEFORE the write: an interrupt in the write itself is remembered too
         if self.out_of_step:
             return False
         try:
             self.transport.write(f"*ESE {self._ese_original}", self.timeout)
-            self._ese_unrestored = None
+            self._leftover_update(lambda d: d.pop(_leftover.ESE, None))  # best effort: a stale entry is dropped by the next sync
             return True
         except SdsError as e:
             msg = f"could not put *ESE back to {self._ese_original}: {e}"
             (notes if notes is not None else self.sync_info.setdefault("notes", [])).append(msg)
             return False
+
+    def _ese_record(self, original: int, token: int, keep: bool, what: str) -> None:
+        """RECORD BEFORE SEND: the original `*ESE` and the token about to be written, in the leftover record.
+
+        `keep`: an entry that is already there still applies (the register read one of its tokens, or it is this session's own):
+        FIRST WRITER WINS for the original, and the earlier token stays in the entry (`also`) beside the new one, because until
+        the new token has really been written the register still holds the earlier one. A second exchange cut off before its
+        token went out therefore does not lose the original.
+
+        The tier when the record is unreadable or cannot be written: the exchange GOES AHEAD (the `*ESE` sentinel is the stronger
+        sync: its token is a reply nothing else can produce, and giving it up to protect the value of `*ESE` would trade the session's
+        integrity for a cosmetic guarantee). What is lost is said in `sync_info` and in the status report (`ese_not_recorded`): if
+        THIS exchange is cut off, `*ESE` stays at the token and no later session can put the original back."""
+        now, mono = self._leftover_now(), self.monoclock()
+
+        def change(d: dict) -> None:
+            old = d.get(_leftover.ESE)
+            new = _leftover.entry(now, mono, original=int(original), token=int(token))
+            if keep and old is not None:
+                new["original"] = old["original"]
+                new["also"] = list(dict.fromkeys([old["token"], *(old.get("also") or [])]))[:8]
+                new["at"], new["mono"], new["boot"] = old["at"], old.get("mono"), old.get("boot")
+            d[_leftover.ESE] = new
+
+        why = self._leftover_update(change)
+        self._ese_unrecorded = None
+        if why:
+            self._ese_unrecorded = (f"the `*ESE` original ({original}) could not be recorded before the sentinel token was written "
+                                    f"({what}): the exchange went ahead, but had it been cut off `*ESE` would have stayed at the token "
+                                    f"with no record to put it back from. Reason: {why}")
+            self.sync_info.setdefault("notes", []).append(self._ese_unrecorded)
+
+    def _ese_recorded(self) -> dict | None:
+        """The `*ESE` entry of the leftover record, or None (also when the record is absent or unreadable)."""
+        status, data = _leftover.read(self._leftover_now())
+        return data.get(_leftover.ESE) if status == _leftover.OK else None
 
     def _disable_ese(self, why: str) -> None:
         Scope._ese_disabled = why
@@ -490,7 +526,9 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
         488.2 device implements, read `*ESE?` discarding every reply until the token
         returns (strays are queued ahead of it and nothing else the scope says looks
         like it), then put the original back (also on any ordinary failure; NOT after an
-        interrupt, see `_put_ese_back`). Any problem with
+        interrupt, see `_put_ese_back`). The original and the token are written to the
+        leftover record before the token goes out; if they cannot be, the exchange goes
+        ahead all the same and `sync_info` and the status report say so. Any problem with
         it (rejection, an error-queue entry, a token that does not read back, an
         unexpected shape, silence) disables the method for the rest of the process and
         falls back to "idn": it NEVER declares the scope hung by itself.
@@ -500,7 +538,8 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
         original restored, no errors); `auto` therefore uses it.
 
         This is also the way back after an interrupt (`out_of_step`): the unread reply is discarded with the other strays, an `*ESE`
-        the interrupt left at the token is put back to the original this object still remembers, and the mark is cleared ONLY IF the
+        left at a token (by this object, an earlier session or a killed process) is put back to the original in the leftover record
+        if `*ESE?` still reads exactly the recorded token, and the mark is cleared ONLY IF the
         sync succeeds. A sync that fails (a transport error, a sentinel that fails with the fallback forbidden, a bad mode, a second
         interrupt) leaves the object marked."""
         if self.dead:
@@ -544,8 +583,11 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
             self._drain(self.timeout)  # entries left by the *ESE attempt, if any
         except (NoReply, SdsError, ValueError):
             pass
-        if self._ese_unrestored is not None:
-            self._put_ese_back()  # the stream is in step again: finish the put-back an interrupt prevented (noted if it fails)
+        left = self._ese_recorded()
+        if left is not None:  # this route never touches `*ESE`: reported, and left for a sync by the `*ESE` route
+            self.sync_info["notes"].append(
+                f"the leftover record says an earlier sentinel exchange may have left *ESE at the token {left['token']} (it was "
+                f"{left['original']}); this sync used the *IDN? route, which does not read or write *ESE: the entry is kept")
         return "idn"
 
     @_in_flight
@@ -564,18 +606,32 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
         if original is None:
             self._disable_ese(f"*ESE? answered {text.strip()[:30]!r}, which is not an NR1 value in 0..255")
             return False
-        if self._ese_unrestored is not None and original in self._token_values():
-            # an interrupt stopped an earlier sentinel exchange of THIS object before the original was written back
-            notes.append(f"*ESE read {original}, the token an interrupted sentinel exchange left behind: the original "
-                         f"{self._ese_unrestored} is put back")
-            original = self._ese_unrestored
+        found = original
+        left = self._ese_recorded()
+        matched = left is not None and found in (left["token"], *(left.get("also") or []))
+        if matched:
+            # an earlier exchange (this object's, another session's, a killed process's) wrote this token and never put the original
+            # back: the scope STILL READS A VALUE THE DRIVER LEFT, so the recorded original is the one to restore. (`also`: the token
+            # of an exchange before that one, still in the register because the later exchange was cut off before it wrote its own.)
+            original = left["original"]
+            notes.append(f"*ESE read {found}, the token an interrupted sentinel exchange left behind (leftover record): the original "
+                         f"{original} is put back")
+        elif left is not None:
+            # not a value the driver left (someone set it, the scope was power-cycled, or the entry belongs to ANOTHER instrument
+            # on the same lock path: the entry carries no identity, which is not known yet at this point): taken as found
+            notes.append(f"the leftover record held an *ESE original ({left['original']}) for the token {left['token']}, but *ESE reads "
+                         f"{found}: not the value the driver left, so it is taken as found and the entry is dropped. (If another "
+                         "instrument uses this lock path the entry may have been its: that instrument then keeps the token in *ESE.)")
         self._ese_original = original
         self.sync_info["ese_original"] = original
-        if original in {t for t in self._token_values()} and original:
+        if left is None and original in {t for t in self._token_values()} and original:
             notes.append(f"*ESE was {original}, a value the sentinel could have left behind: restored as found")
+        token = self._token()
+        # BEFORE the token is written. A matched entry is kept (its original, and its token beside the new one); a dropped one is
+        # replaced. If the record cannot be written the exchange goes ahead all the same (see `_ese_record`).
+        self._ese_record(original, token, keep=matched, what="the session sync")
         ok = False
         try:
-            token = self._token()
             self.transport.write(f"*ESE {token}", self.timeout)
             try:
                 got = self.transport.query("*ESE?", self.liveness_timeout)
@@ -680,6 +736,9 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
         """True if the `*ESE` sentinel came back (stream in step, scope answering). False on
         anything else, with the method disabled for the process: the caller falls back to `*IDN?`."""
         token = self._token()
+        if self._ese_original is None:  # the original is not known: no token is written, the `*IDN?` check decides
+            return False
+        self._ese_record(self._ese_original, token, keep=True, what=f"the check after {what!r}")  # goes ahead if it cannot be recorded
         ok = False
         try:
             self.transport.write(f"*ESE {token}", self.timeout)
@@ -847,6 +906,7 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
         scope does not revert it) and the status goes Ready, then FStop about a second later."""
         before = self._k(":TRIG:MODE?", TRIGGER_MODES)
         self.write(":TRIG:MODE FTRIG")
+        self._clear_stop()  # an explicit run-state act: a stop the driver had recorded as its own is no longer the reason
         after = self._k(":TRIG:MODE?", TRIGGER_MODES)
         restored = False
         if before in ("AUTO", "NORMal") and after != before:
@@ -901,11 +961,13 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
         record that cannot be written means for them (the stop bracket refuses; the session marker is reported)."""
         if not getattr(self.transport, "holds_lock", True):
             return "internal error: the leftover record is only written while the scope lock is held"
+        wrote: list = []
         try:
-            why = _leftover.update(change, self._leftover_now())
+            why = _leftover.update(change, self._leftover_now(), wrote=wrote)
         except Exception as e:  # noqa: BLE001  (an odd clock, a full disk, anything: the record is then simply not written)
             why = f"the leftover record could not be updated ({type(e).__name__}: {e})"
-        self._leftover_problem = why
+        if why is not None or wrote:  # a call that had nothing to change proves nothing: the last known problem stays
+            self._leftover_problem = why
         return why
 
     def _leftover_now(self) -> float:
@@ -925,7 +987,8 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
         now, mono = self.wallclock(), self.monoclock()
 
         def change(d: dict) -> None:
-            d[_leftover.STOP] = _leftover.entry(now, mono, op=op, mode=mode, idn=self._idn_sha())  # an older entry is stale: it was running
+            # (an older entry is stale: the acquisition was running. The mode is a reply: cut to what the record takes.)
+            d[_leftover.STOP] = _leftover.entry(now, mono, op=op, mode=mode[:32] if mode else None, idn=self._idn_sha())
             if _leftover.SESSION in d:
                 d[_leftover.SESSION]["op"] = op
 
@@ -946,6 +1009,122 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
             there = (d.get(_leftover.STOP) or {}).get("idn")
             if there is None or mine is None or there == mine:  # an entry recorded for another instrument is not this one's to drop
                 d.pop(_leftover.STOP, None)
+
+        self._leftover_update(change)
+
+    # ---- the `:WAV:` pointers and the `measure` leftovers in the record
+    def _wav_mine(self, entry: dict | None) -> bool:
+        """Is this pointer entry this instrument's (or of unknown identity)? Another instrument's entry (two scopes on one lock
+        path) is never matched, replaced, updated or dropped by this one."""
+        if entry is None:
+            return False
+        there, mine = entry.get("idn"), self._idn_sha()
+        return not there or mine is None or there == mine
+
+    def _wav_record(self, originals: dict[str, str], left: dict, keep: bool) -> str | None:
+        """RECORD BEFORE SEND: the pointers as found (only values that passed `leftover.wav_value`) and what the driver is about to
+        set them to. None if on disk; otherwise why not (the read then goes ahead with a warning: the tier for the pointers).
+        `keep`: an entry of this instrument that still applies keeps ITS originals (first writer wins); only `left` is renewed, to
+        this read's values alone. LIMIT: if this read is then cut off after only some of its pointer writes, the scope still holds
+        values the earlier read left that are no longer in the entry (where the two reads set different values): the next read
+        matches neither, drops the entry and takes the pointers as found, so the first originals are lost (as with any cut-off
+        read before this record existed; nothing unsafe is written). They survive only once this read has written its last pointer.
+        Another instrument's entry is never replaced: this read is then not recorded, and says so."""
+        now, mono = self._leftover_now(), self.monoclock()
+        refused: list[str] = []
+
+        def change(d: dict) -> None:
+            old = d.get(_leftover.WAV)
+            if old is not None and not self._wav_mine(old):
+                refused.append("the pointer entry of the leftover record belongs to another instrument on this lock path and is "
+                               "not replaced")
+                return
+            new = _leftover.entry(now, mono, saved=dict(originals), left=left, idn=self._idn_sha())
+            if keep and old is not None:
+                new["saved"], new["at"], new["mono"], new["boot"] = dict(old["saved"]), old["at"], old.get("mono"), old.get("boot")
+            d[_leftover.WAV] = new
+
+        why = self._leftover_update(change)
+        return why or (refused[0] if refused else None)
+
+    def _wav_left(self, star: list[int] | None, poin: list[int] | None) -> None:
+        """BEFORE a page's `:WAV:STAR` / `:WAV:POIN` write: the exact values the pointer can now read (the one it has and the one
+        about to be written), so that the later match is against what the driver really set and not against a range. Best effort:
+        if this cannot be written the entry simply stops matching and is dropped later (pointers taken as found)."""
+        def change(d: dict) -> None:
+            e = d.get(_leftover.WAV)
+            if e is None or not self._wav_mine(e):
+                return
+            if star is not None:
+                e["left"]["STAR"] = sorted(set(star))
+            if poin is not None:
+                e["left"]["POIN"] = sorted(set(poin))
+
+        self._leftover_update(change)
+
+    @staticmethod
+    def _wav_still_ours(found: dict[str, str | None], entry: dict) -> bool | None:
+        """Does the scope still read what the driver left? `found` holds the six replies as `leftover.wav_value` gave them back (None:
+        the reply was not a valid pointer value). For each pointer the value found must be EITHER exactly what the driver set (the
+        values it wrote are in the entry: source, width, interval, byte order, and for start and points the value before and after
+        the last write) OR the recorded original (a read cut off before that pointer was written, or one that had already restored
+        it). Anything else (a power cycle, another client, the front panel) is not the driver's leftover: False, and the recorded
+        originals are NOT written. None: a reply could not be read as a pointer value, so nothing can be decided now (the entry is
+        kept, and this read neither uses nor replaces it).
+
+        KNOWN LIMIT: a later change by someone else to exactly a value the driver had set cannot be told from the leftover, and is
+        then replaced by the recorded originals. The six queries read back what was set in every logged case on this unit;
+        TODO-VERIFY a page-sized points value and a non-zero page start, and the forms after a power cycle (docs/protocol-notes.md)."""
+        left, saved = entry["left"], entry["saved"]
+        for key in _leftover.WAV_KEYS:
+            got = found.get(key)
+            if got is None:
+                return None
+            if key in saved and got == saved[key]:
+                continue
+            if key in ("STAR", "POIN"):
+                if int(got) not in left[key]:
+                    return False
+            elif got != left["exact"].get(key):
+                return False
+        return True
+
+    def _measure_record(self, names: list[str], src: str, source_was: str | None, enable: bool) -> tuple[str | None, bool]:
+        """RECORD BEFORE SEND: what `measure` is about to attempt. An entry that is already there (an earlier measure that never
+        confirmed its restore) is MERGED, never replaced: its items stay, and its source and enable (the originals) win. Returns
+        (why it could not be recorded or None, whether an older entry was there)."""
+        now, mono = self._leftover_now(), self.monoclock()
+        seen = {"old": False}
+
+        def change(d: dict) -> None:
+            old = d.get(_leftover.MEASURE)
+            seen["old"] = old is not None
+            new = _leftover.entry(now, mono, items=list(names), source=src if source_was else None, source_was=source_was,
+                                  enable=bool(enable), idn=self._idn_sha())
+            if old is not None:
+                new["at"], new["mono"], new["boot"] = old["at"], old.get("mono"), old.get("boot")  # first writer wins: its age
+                new["items"] = list(dict.fromkeys(list(old["items"]) + list(names)))
+                new["enable"] = bool(old["enable"] or enable)
+                if old.get("source_was"):
+                    new["source"], new["source_was"] = old.get("source"), old["source_was"]
+            d[_leftover.MEASURE] = new
+
+        return self._leftover_update(change), seen["old"]
+
+    def _measure_done(self, names: list[str], had_old: bool) -> None:
+        """After a restore that reported no problem (or with `leave_on`: the items stay on by the caller's choice). An entry that
+        came from this call alone is removed. If an OLDER entry was merged in, only the items this call has just dealt with leave
+        it: its source and its enable are the earlier call's leftovers, which this call did not repair."""
+        def change(d: dict) -> None:
+            e = d.get(_leftover.MEASURE)
+            if e is None:
+                return
+            if not had_old:
+                d.pop(_leftover.MEASURE)
+                return
+            e["items"] = [i for i in e["items"] if i not in names]
+            if not e["items"] and not e.get("source_was") and not e["enable"]:
+                d.pop(_leftover.MEASURE)
 
         self._leftover_update(change)
 
@@ -983,7 +1162,9 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
     def leftover_report(self, trigger_status: str | None = None) -> dict:
         """What earlier sessions (or this one) are known to have left changed, for `sds_status`, `sds_identify` and the CLI status.
         Report only: nothing is restarted or repaired from it. A stop entry is checked against the trigger status first (read here
-        if it was not passed in) and dropped when the acquisition is running; `previous_session` is shown once and then dropped."""
+        if it was not passed in) and dropped only when that status is positively a running one; `previous_session` is marked shown
+        here and dropped when the next session opens. The `*ESE`, pointer and measure entries are shown as they are: the first two
+        are acted on by the next sync and the next waveform read, the third is report only."""
         now, mono = self._leftover_now(), self.monoclock()
         status, data = _leftover.read(now)
         out: dict[str, Any] = {"record": status}
@@ -991,6 +1172,8 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
             out["note"] = (_leftover.odd_text() + ". Until it is cleared a multi-page waveform read or a history read of a RUNNING "
                            "acquisition is refused (the driver does not stop an acquisition it cannot record). To clear it: "
                            + _leftover.CLEAR_HOW + ".")
+            if self._ese_unrecorded:
+                out["ese_not_recorded"] = self._ese_unrecorded
             return out
         drop: list[str] = []
         shown = False
@@ -1026,6 +1209,36 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
                              + ("" if trigger_status is None or trigger_status.strip().lower() in ("stop", "fstop") else
                                 f" (The trigger status read {trigger_status.strip()!r}, which is not a status the driver knows: the "
                                 "record is kept.)"))}
+        ese = data.get(_leftover.ESE)
+        if self._ese_unrecorded:
+            out["ese_not_recorded"] = self._ese_unrecorded
+        if ese is not None:  # only when this session's sync did not use the `*ESE` route (it would have settled it)
+            out["ese_left"] = {
+                "token": ese["token"], "original": ese["original"], "age_s": round(_leftover.age(ese, now, mono), 1),
+                "note": (f"an earlier sentinel exchange may have left `*ESE` at the token {ese['token']} (it was {ese['original']}). "
+                         "The next session sync by the `*ESE` route puts the original back if `*ESE?` still reads exactly that "
+                         "token, and drops this entry otherwise; this session synced by the `*IDN?` route, which does not touch "
+                         "`*ESE`.")}
+        wav = data.get(_leftover.WAV)
+        if wav is not None:
+            out["wav_pointers_left"] = {
+                "originals": dict(wav["saved"]), "age_s": round(_leftover.age(wav, now, mono), 1),
+                "note": ("a waveform read was cut off before it restored the `:WAV:` readout pointers. The next waveform read puts "
+                         "the recorded originals back if the scope still reads what that read left, and drops this entry "
+                         "otherwise (a power cycle, another client). Only clients that read `:WAV:DATA?` without setting the "
+                         "pointers themselves are affected meanwhile.")}
+        meas = data.get(_leftover.MEASURE)
+        if meas is not None:
+            out["measure_left"] = {
+                "items": list(meas["items"]), "source": meas.get("source"), "source_was": meas.get("source_was"),
+                "measurement_switched_on": meas["enable"], "age_s": round(_leftover.age(meas, now, mono), 1),
+                "note": ("a measurement was cut off before it confirmed its restore. These simple-measurement items MAY be left on "
+                         "the display" + (f", the simple-measurement source may be left at {meas.get('source')} (it was "
+                                          f"{meas['source_was']})" if meas.get("source_was") else "")
+                         + (", and measurement may be left switched ON (it was off)" if meas["enable"] else "")
+                         + ". REPORT ONLY: items cannot be read back, so nothing is repaired from this. A measure call of the "
+                         "same items switches them off again; this entry goes when such a call ends cleanly (items) or when it "
+                         "is cleared. The driver cannot see the front panel or a scope power cycle.")}
         prev = data.get(_leftover.PREVIOUS)
         if prev is not None:
             shown = not prev.get("shown")
@@ -1072,12 +1285,15 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
                 self.session_opened()
         else:
             gone = {}
-            for k in (_leftover.STOP, _leftover.PREVIOUS):
+            for k in (_leftover.STOP, _leftover.PREVIOUS, _leftover.ESE, _leftover.WAV, _leftover.MEASURE):
                 if k in data:
                     e = data[k]
                     gone[k] = {"age_s": round(_leftover.age(e, now, mono), 1),
-                               **{name: e[key] for name, key in (("operation", "op"), ("trigger_mode_then", "mode"), ("pid", "pid"),
-                                                                 ("count", "count"), ("end", "end")) if e.get(key) is not None}}
+                               **{name: e[key] for name, key in (
+                                   ("operation", "op"), ("trigger_mode_then", "mode"), ("pid", "pid"), ("count", "count"),
+                                   ("end", "end"), ("original", "original"), ("token", "token"), ("originals", "saved"),
+                                   ("items", "items"), ("source", "source"), ("source_was", "source_was"),
+                                   ("measurement_switched_on", "enable")) if e.get(key) is not None}}
             why = self._leftover_update(lambda d: [d.pop(k, None) for k in gone])
             if why:
                 out["cleared"] = False
@@ -1139,8 +1355,10 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
         between two) and say on the interrupt itself what was left behind. A KeyboardInterrupt that reaches the top shows the note in
         its traceback; a SystemExit shows nothing."""
         self._mark_out_of_step(exc)
-        if self._ese_unrestored is not None:
-            left = left + [f"`*ESE` may be left at a sync token (a value from 32 to 61) instead of {self._ese_unrestored}"]
+        ese = self._ese_recorded()
+        if ese is not None:
+            left = left + [f"`*ESE` may be left at the sync token {ese['token']} instead of {ese['original']} (recorded: the next sync "
+                           "that reads that token puts it back)"]
         exc.add_note(f"interrupted during {what}: nothing more was sent to the scope (a command may have been in flight and its reply "
                      "unread). " + (self._hang_warning() + " " if self._missed_reply else "")
                      + "This Scope refuses further commands until sync(); a new session syncs first."
@@ -1509,6 +1727,10 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
             cmds.append(f":TRIG:MODE {choose(mode, TRIGGER_MODES, 'trigger mode')}")
         for c in cmds:
             self.write(c)
+        if mode is not None and choose(mode, TRIGGER_MODES, "trigger mode") in ("SINGle", "FTRIG"):
+            # arming a single or forcing a trigger is an explicit run-state act (as `single()` and `force_trigger()`): a stop the
+            # driver had recorded as its own is no longer the reason the acquisition is stopped. AUTO and NORMal change no run state.
+            self._clear_stop()
         return self.trigger()
 
     # ---------------------------------------------------------- measurements
@@ -1531,7 +1753,10 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
         be half in flight. The items may then stay on the display, the source may
         stay at `source` and measurement may stay switched on; the interrupt
         carries a note listing them, and this object refuses further commands
-        until `sync()`.
+        until `sync()`. What is attempted is written to the leftover record before
+        it is sent, so a later session's status can list what may be left on
+        (report only: items cannot be read back, nothing is repaired from it); if
+        it cannot be recorded the measurement goes ahead and `notes` says so.
         A value the scope cannot compute comes back as None. Unless `check_acquisition` is false the acquisition counter is checked
         (`acquisition_liveness`): the result carries `acquiring`, and if it is false (the scope is running in AUTO but not
         acquiring) the values are flagged `settled: false` with the reason.
@@ -1554,10 +1779,13 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
             raise ScopeError(f"measurement mode is {mode!r}, not SIMPle; the driver does not change it")
         original = ""
         switched: list[str] = []
+        record_notes: list[str] = []  # why the leftover entry could not be written (the tier: the measurement goes ahead)
+        recorded, had_old = False, False
         touched = {"enable": False, "source": False, "items": []}  # set BEFORE each write goes out: what an interrupt may leave changed
 
         def left_behind() -> list[str]:
-            left = [f"measurement item {n} may be left switched on (on the display)" for n in touched["items"]]
+            left = [f"measurement item {n} may be left switched on (on the display; recorded for the status of a later session)"
+                    for n in touched["items"]]
             if touched["source"]:
                 left.append(f"the simple-measurement source may be left at {src} (it was {original})")
             if touched["enable"]:
@@ -1581,11 +1809,16 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
                     raise ScopeError("measurement is switched off: asking an off measurement for values can hang "
                                      "the scope. Pass enable=True to switch it on for the read (and off again)")
                 touched["enable"] = True
+                why, had_old = self._measure_record(names, src, None, True)  # BEFORE the first write that changes anything
+                record_notes += [why] if why else []
+                recorded = True
                 self.write(":MEAS ON", mark=False)
             original = self.query(":MEAS:SIMP:SOUR?").strip()
         except Exception as e:
             if touched["enable"]:  # `:MEAS ON` went out (or may have): switch it off again, as after an error in the body
                 problems = restore()
+                if not problems:
+                    self._measure_done(names, had_old)
                 if problems:
                     e.add_note("measurement restore incomplete: " + "; ".join(problems))
                 else:
@@ -1599,6 +1832,11 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
         invalid: dict[str, str] = {}
         settled, mnotes, evidence, implausible = True, [], "", {}
         try:
+            # RECORD BEFORE SEND (again, now that the source as found is known): items, source and enable about to be attempted
+            why, older = self._measure_record(names, src, original if original.upper() != src else None, touched["enable"])
+            had_old = had_old or (older and not recorded)
+            if why and why not in record_notes:
+                record_notes.append(why)
             if original.upper() != src:
                 touched["source"] = True
                 self.write(f":MEAS:SIMP:SOUR {src}", mark=False)
@@ -1665,11 +1903,18 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
             problems = restore()
             if problems:
                 e.add_note("measurement restore incomplete: " + "; ".join(problems))
+            else:
+                self._measure_done(names, had_old)
             raise
         except BaseException as e:
             self._interrupted(e, "a measurement", left_behind())
             raise
         problems = restore()
+        if not problems:
+            self._measure_done(names, had_old)  # with `leave_on` too: the items then stay on by the caller's choice
+        for why in record_notes:
+            mnotes.append(f"what this measurement switched could not be recorded before it was sent ({why}): had it been cut off, "
+                          "a later session could not have been told what was left on")
         left_on = [n for n in switched if leave_on or any(f"item {n} " in x for x in problems)]
         if invalid:
             mnotes.append("some items returned error text instead of a measurement: they are in `invalid` and their value is null "
@@ -1839,7 +2084,15 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
         leftover record BEFORE it is sent and removed after the confirmed run, so a
         later session can say that the driver left the acquisition stopped; if the
         record cannot be written or is unreadable the read is refused and nothing is
-        stopped (pass `stop_first=True`, or clear the record). What is NOT put back: after
+        stopped (pass `stop_first=True`, or clear the record). The six pointers as found
+        are recorded there too, before the first `:WAV:` write: a later read restores
+        to the RECORDED originals (not to what it finds) while the scope still reads
+        what the cut-off read left, and says so in `notes`; if they cannot be recorded
+        the read goes ahead with a warning. Every pointer value is validated before
+        it is recorded and again before it is written (`leftover.wav_value`): a reply
+        that is not a valid pointer value, and a source that is not C1..C4, is never
+        written back (a note says which pointer is left as this read set it), and a
+        restore the scope rejects is reported in `warnings`. What is NOT put back: after
         silence (a missed reply, a transport error) no `:TRIG:RUN` is sent, so the
         acquisition is left stopped; once the scope has stopped answering nothing is
         sent at all; and after an interrupt (Ctrl-C, SystemExit) nothing is sent
@@ -1871,18 +2124,24 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
         was_running = False
         can_autostop = False
         stopped_by_us = False
+        wav_keep = wav_undecided = wav_mine = False  # the pointer entry of the leftover record: kept / cannot be judged / written by this read
 
         def left_behind() -> list[str]:
             left = ["the acquisition may be left STOPPED (it was running and was stopped for the fetch: set it running again with "
                     "run; the stop is recorded, and the status of a later session says so)"] if stopped_by_us else []
             if saved:
-                left.append("the :WAV: readout pointers (source, width, start, points, interval, byte order) may be left changed")
+                left.append("the :WAV: readout pointers (source, width, start, points, interval, byte order) may be left changed "
+                            "(recorded: the next waveform read puts them back if the scope still reads what was left)")
             return left
 
         def restore_after_fetch(run_too: bool, problems: list[str]) -> None:
             """The pointers back, then (if the driver stopped the acquisition, and not after silence) `:TRIG:RUN`."""
             try:
-                self._restore_waveform(saved, problems)
+                outcome = self._restore_waveform(saved, problems)
+                if outcome in ("confirmed", "rejected") and (wav_mine or wav_keep):
+                    # confirmed: the pointers are as found again. REJECTED: the scope queued an error for the restore; an entry whose
+                    # restore the scope refuses must not be tried again by every later read, so it goes too (said in the result).
+                    self._leftover_update(lambda d: d.pop(_leftover.WAV, None) if self._wav_mine(d.get(_leftover.WAV)) else None)
                 if run_too and stopped_by_us and not self.dead:
                     try:
                         self.run()  # put it back as it was found
@@ -1912,8 +2171,43 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
                     warnings.append(lv["note"])
         if restore:
             # `:WAV:BYT?` answers (measured on hardware), so byte order is restored too
-            saved = {k: self.query(f":WAV:{k}?").strip() for k in ("SOUR", "WIDT", "STAR", "POIN", "INT", "BYT")}
-            prev = re.fullmatch(r"C([1-4])", saved["SOUR"].upper())
+            replies = {k: self.query(f":WAV:{k}?").strip() for k in _leftover.WAV_KEYS}
+            # EVERY value is validated before it can be recorded or written back (`leftover.wav_value`): a stray or garbled reply
+            # must never become a `:WAV:` set command, now or in any later session. One that fails is left alone: not restored by
+            # this read, not recorded as an "original".
+            found = {k: _leftover.wav_value(k, v) for k, v in replies.items()}
+            saved = {k: v for k, v in found.items() if v is not None}
+            for k, v in found.items():
+                if v is None:
+                    notes.append(f"`:WAV:{k}?` answered {replies[k][:30]!r}, which is not a value the driver may write "
+                                 + ("(it only selects channels C1 to C4 as the source)" if k == "SOUR" else "(not a valid pointer value)")
+                                 + f": that pointer is NOT written back after the read and is left as the read sets it")
+            status, data = _leftover.read(self._leftover_now())
+            recorded = data.get(_leftover.WAV) if status == _leftover.OK else None
+            if recorded is not None and not self._wav_mine(recorded):
+                notes.append("the leftover record holds :WAV: pointer originals recorded for ANOTHER instrument on this lock path: "
+                             "they are left alone and say nothing about this one")
+            elif recorded is not None:
+                ours = self._wav_still_ours(found, recorded)
+                if ours:
+                    wav_keep = True
+                    if any(found[k] != v for k, v in recorded["saved"].items()):
+                        notes.append("an earlier waveform read was cut off before it restored the :WAV: readout pointers and the "
+                                     "scope still reads what it left: they are restored to the values recorded then ("
+                                     + ", ".join(f"{k} {v}" for k, v in recorded["saved"].items()) + "), not to what was found")
+                    saved = dict(recorded["saved"])  # the originals (validated when read): the leftovers never become "as found"
+                elif ours is None:
+                    wav_undecided = True
+                    notes.append("the leftover record holds :WAV: pointer originals from an earlier read, but a pointer reply could "
+                                 "not be read as a pointer value, so it cannot be told whether the scope still reads what that read "
+                                 "left: the entry is kept untouched and this read does not use it")
+                else:
+                    notes.append("the leftover record held :WAV: pointer originals from an earlier read, but the scope no longer "
+                                 "reads what that read left (a power cycle, another client or the front panel): the pointers are "
+                                 "taken as found and the entry is dropped")
+                    self._leftover_update(lambda d: d.pop(_leftover.WAV, None))
+            originals = dict(saved)  # for the record: the off-channel rule below is applied again at every restore
+            prev = re.fullmatch(r"C([1-4])", saved.get("SOUR", ""))
             if prev and not self._channel_on(int(prev.group(1))):
                 # selecting a channel that is off as the source can switch it on (measured on hardware)
                 del saved["SOUR"]
@@ -1952,6 +2246,17 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
                              "(a plain run would not put it back); pages of one record are read as they are")
             elif was_running:
                 notes.append("the acquisition was running: the record may change between the preamble and the data (single page)")
+            if restore and not wav_undecided:
+                # RECORD BEFORE SEND: the originals and exactly what the driver is about to set, before the first `:WAV:` write. The
+                # tier for the pointers: if it cannot be recorded the read goes ahead, with a warning.
+                exact = {"SOUR": src, "WIDT": width, "INT": "1"}
+                if width == "WORD":
+                    exact["BYT"] = "LSB"
+                why = self._wav_record(originals, {"exact": exact, "STAR": [start], "POIN": [chunk]}, keep=wav_keep)
+                wav_mine = why is None
+                if why:
+                    warnings.append(f"the :WAV: readout pointers could not be recorded before they were changed ({why}): if this "
+                                    "read is cut off they are left changed and a later read cannot put them back")
             self.write(f":WAV:SOUR {src}")
             self.write(f":WAV:WIDT {width}")
             self.write(":WAV:INT 1")
@@ -1984,13 +2289,17 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
                 warnings.append(f"the scope reports data interval {interval} although 1 was set")
             data = bytearray()
             got = 0
-            set_poin = chunk
+            set_poin, set_star = chunk, start
             for _ in range(want + 2):  # each pass reads at least one point or raises
                 if got >= want:
                     break
                 n = min(chunk, want - got)
+                if wav_mine and (got or n != set_poin):
+                    # before this page's pointer writes: the entry learns the exact values the pointers can now read
+                    self._wav_left([set_star, start + got] if got else None, [set_poin, n] if n != set_poin else None)
                 if got:
                     self.write(f":WAV:STAR {start + got}")
+                    set_star = start + got
                 if n != set_poin:
                     self.write(f":WAV:POIN {n}")
                     set_poin = n
@@ -2045,23 +2354,41 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
         restore_after_fetch(True, warnings)
         return wf
 
-    def _restore_waveform(self, saved: dict[str, str], notes: list[str]) -> None:
+    def _restore_waveform(self, saved: dict[str, str], notes: list[str]) -> str:
         """Put the waveform pointers back. Skipped once the scope has stopped
         answering (they are then left changed, and the error says so). A restore
         whose confirmation read gets no reply is followed by the sync check, so a
-        late reply cannot stay queued and answer the next query."""
+        late reply cannot stay queued and answer the next query.
+
+        Every value is validated AGAIN here, at the last moment before it is written
+        (`leftover.wav_value`): one that fails is not sent, and a note says so.
+
+        Returns "confirmed" (every write went out and the error queue read empty
+        afterwards), "rejected" (the scope queued an error for the restore: said in
+        `notes`, with the codes), "unknown" (it could not be told), or "nothing"
+        (nothing to restore)."""
         if not saved or self.dead:
-            return
+            return "nothing"
         try:
             for key, value in saved.items():
-                self.write(f":WAV:{key} {value}", check=False)
-            self._drain(self.liveness_timeout)
+                safe = _leftover.wav_value(key, value)
+                if safe is None:
+                    notes.append(f"the waveform pointer {key} was NOT restored: {str(value)[:30]!r} is not a valid value for it")
+                    continue
+                self.write(f":WAV:{key} {safe}", check=False)
+            errors = self._drain(self.liveness_timeout)
+            if errors:
+                notes.append("the scope rejected the restore of the waveform pointers ("
+                             + "; ".join(f"{e.code}: {e.message}" for e in errors) + "): read them back; it is not tried again")
+                return "rejected"
+            return "confirmed"
         except NoReply:
             dead = self._alive_after_miss("the waveform pointer restore", shown="the error-queue read (':SYST:ERR?') after the waveform pointer restore")
             notes.append("the waveform pointers may not all have been restored (no reply to the "
                          "confirmation read); read them back" + ("; the scope has stopped answering" if dead else ""))
         except (SdsError, ValueError) as e:
             notes.append(f"the waveform pointers may not all have been restored ({e})")
+        return "unknown"
 
     # ------------------------------------------------------------ raw access
     def _gate(self, gate: str | None) -> None:
@@ -2099,9 +2426,17 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
         _, is_query, _ = check_raw(command)
         if is_query:
             raise ScopeError("raw_write needs a command, not a query; use raw_query")
-        self.write(command.strip())
         head = command.strip().split(" ")[0].lstrip(":").upper().split(":")
-        if len(head) == 2 and head[0] in ("TRIG", "TRIGGER") and head[1] in ("RUN", "STOP"):
+        run_state = len(head) == 2 and head[0] in ("TRIG", "TRIGGER") and head[1] in ("RUN", "STOP")
+        try:
+            self.write(command.strip())
+        except ScopeError:
+            # as the typed stop(): a raw `:TRIG:STOP` that WENT OUT and only failed its error-queue check was still the caller's
+            # choice. (A raw run is like run(): the entry goes only once the run is confirmed.)
+            if run_state and head[1] == "STOP" and not self.dead and not self.out_of_step:
+                self._clear_stop()
+            raise
+        if run_state:
             self._clear_stop()  # an explicit run or stop by the raw path is the caller's choice of run state too
 
     # --------------------------------------------- dedicated destructive ops

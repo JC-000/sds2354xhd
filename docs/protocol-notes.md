@@ -60,15 +60,19 @@ disagree, the probe wins.
   - **An interrupt (Ctrl-C, `SystemExit`) inside the exchange is the one case where
     the original is NOT written back**: a command may be in flight, so nothing more is
     sent (docs/safety.md, "Interrupts"). `*ESE` then holds the token (32 plus any of
-    1, 4, 8, 16: a value from 32 to 61). The `Scope` object that was interrupted
-    remembers the original (also when the interrupt fell in the put-back write itself)
-    and writes it back in its next `sync()`; a token-shaped value that another client
-    set in between is overwritten by it. A new session
-    cannot know it: it reads the token as the original, notes that it looks like a
-    leftover, and restores the token, so the original is lost from then on (0 on this
-    unit; `*RST` and the factory default do not touch `*ESE`, and whether a power
-    cycle resets it was not checked). The same applies to a process killed inside
-    the exchange. The original is not kept in the shared state file.
+    1, 4, 8, 16: a value from 32 to 61). The original and the token are in the
+    leftover record (docs/safety.md) BEFORE the token is written, so the next sync
+    by this route, in this object, a new session or another process, that reads
+    EXACTLY the recorded token writes the original back; the same after a process
+    killed inside the exchange or a put-back that failed. Any other value read (a
+    token-shaped one included) is taken as found and the entry dropped. If the
+    record cannot be written the exchange goes ahead all the same (the stronger
+    sync is kept) and the sync notes and status say the original was not recorded;
+    an exchange that finds the entry still applying keeps its original and the
+    earlier token beside its own, so two cut-offs in a row do not lose it. (0 is
+    the original on this unit; `*RST` and the factory default do not touch `*ESE`;
+    TODO-VERIFY whether a power cycle resets it: if it does, the token is gone and
+    the entry is dropped, which is the designed outcome.)
   - **"idn"** (the fallback): discard until quiet, then wait for the exact `*IDN?`
     text, then drain the error queue.
   - The `*ESE` method **never declares the scope hung by itself**. A rejection, an
@@ -296,6 +300,23 @@ on C1. Every setter was read back and restored; the final state matched the foun
   been collected. (c) What a scope power cycle does to the run state: the
   host cannot see one, and a stop entry is kept across it until the status is read. (d) The self-calibration `asking` phase: never
   exercised with a real calibration.
+- TODO-VERIFY, the entries that restore (`ese`, `wav`) and the `measure` entry. Each answer changes a constant or one branch:
+  (e) what a scope power cycle does to `*ESE`, to the six `:WAV:` pointers and to the simple-measurement items, source and enable.
+  The code already assumes the worst (it cannot see one) and restores only while the scope reads what the driver left; if a power
+  cycle keeps a value, the entry simply still applies. (f) The reply forms of the six `:WAV:` pointer queries are measured on
+  this unit (earlier session logs): `:WAV:SOUR?` answered `C1`; `:WAV:WIDT?` `BYTE` and `WORD`; `:WAV:STAR?` `0` and `10`;
+  `:WAV:POIN?` `5000000` and `0`; `:WAV:INT?` `1`; `:WAV:BYT?` `LSB` (plain digits, no exponent form, no long form), and a
+  read-back after a set equalled the value written in every logged case. Still TODO-VERIFY: whether a page-sized points value
+  and a non-zero page start read back as written (no log has a read after a page write; if they do not, a cut-off read's entry
+  stops matching and is dropped), and the forms after a scope power cycle. `leftover.wav_value` decides what is a pointer value (C1..C4, BYTE/WORD, LSB/MSB, whole numbers in digits or exponent
+  form) and `Scope._wav_still_ours` compares the validated values with exactly what the driver set. A reply in a form these do not
+  expect is never written to the scope: that pointer is left as the read set it (a note says so), and an entry it cannot be matched
+  against is dropped or kept untouched. What CAN still be wrong is stated in docs/safety.md (a change by someone else to exactly a
+  value the driver set). **Never test this on the unit by sending a malformed pointer value**: this unit has hung on malformed set
+  commands, and what it does with one is exactly what must not be found out live. Only the six QUERIES are to be read. (g) Whether `:MEAS:SIMP:ITEM <x>,OFF` for an item that is already
+  off queues an error: if it does, the `measure` entry must stay report only (it is) and `_restore_measure` must not be given items
+  from a record. (h) Whether leaving `*ESE` at a token changes anything visible (status byte, service request): decides only how
+  loudly `leftover.ese_left` is reported.
 - `*TST?`, `*CAL?` and the self-calibration STATUS query `:SYSTem:SELFCal?` (never sent, by decision; the guide's example text
   blurs the command and the query form, and the same header might start a second calibration). The duration of a calibration is
   unknown (only: less than 900 s).

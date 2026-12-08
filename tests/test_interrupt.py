@@ -131,8 +131,9 @@ def test_nothing_is_sent_after_an_interrupt_in_the_patient_wait_that_follows_a_m
     assert seen["mark"] is not None and fake.commands()[seen["mark"]:] == []
     said = notes_of(info)
     assert "nothing more was sent" in said and "left STOPPED" in said
-    assert "`*ESE` may be left at a sync token" in said and "instead of 0" in said  # the note is truthful about the one thing left altered
-    assert s._ese_unrestored == 0 and s.out_of_step
+    token = s._ese_recorded()["token"]  # (the hung scope did not take it: "may be left" is the honest word)
+    assert f"`*ESE` may be left at the sync token {token} instead of 0" in said  # the note is truthful about the one thing left altered
+    assert s._ese_recorded()["original"] == 0 and token in Scope._token_values() and s.out_of_step
 
 
 def test_an_interrupt_raised_by_the_read_of_a_data_page_sends_nothing():
@@ -197,9 +198,9 @@ def test_the_session_sync_sends_nothing_after_an_interrupt():
     assert fake.ese in Scope._token_values() and fake.ese != 0  # the token is what is left in the register
 
 
-def test_a_new_session_after_an_interrupted_exchange_takes_the_token_for_the_original():
-    """What is NOT recovered (documented, docs/protocol-notes.md): only the interrupted object remembers the original. A new process
-    reads the token, notes that it looks like a leftover, and restores it as found."""
+def test_a_new_session_after_an_interrupted_exchange_puts_the_recorded_original_back():
+    """The original and the token are in the leftover record before the token goes out, so a NEW session (another process) that
+    reads exactly that token writes the original back. (Before the record held it, only the interrupted object could.)"""
     fake, s = mk()
     seen = {"n": 0}
 
@@ -215,8 +216,9 @@ def test_a_new_session_after_an_interrupted_exchange_takes_the_token_for_the_ori
     token = fake.ese
     fake.write = real
     s2 = Scope(fake, sleep=fake.advance, wallclock=fake.now, monoclock=fake.now, liveness_timeout=0.01, health_timeout=0.01)
-    assert s2.sync() == "ese" and fake.ese == token and s2.sync_info["ese_original"] == token
-    assert any("a value the sentinel could have left behind" in n for n in s2.sync_info["notes"])
+    assert token != 0 and s2.sync() == "ese" and fake.ese == 0 and s2.sync_info["ese_original"] == 0
+    assert any("the token an interrupted sentinel exchange left behind" in n for n in s2.sync_info["notes"])
+    assert s2._ese_recorded() is None
 
 
 # ------------------------------------------------------------------------------ R19-7: default deny
@@ -644,9 +646,9 @@ def test_an_interrupt_inside_the_put_back_itself_is_remembered_by_the_object():
     fake.write = write
     with pytest.raises(KeyboardInterrupt):
         s.sync()
-    assert fake.ese in Scope._token_values() and s._ese_unrestored == 24 and s.out_of_step
+    assert fake.ese in Scope._token_values() and s._ese_recorded()["original"] == 24 and s.out_of_step
     fake.write = real
-    assert s.sync() == "ese" and fake.ese == 24 and s._ese_unrestored is None
+    assert s.sync() == "ese" and fake.ese == 24 and s._ese_recorded() is None
 
 
 # ------------------------------------------------------------------------------ R20-5: the self-calibration close-out read

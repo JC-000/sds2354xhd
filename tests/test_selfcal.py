@@ -814,3 +814,58 @@ def test_a_close_out_that_cannot_move_the_record_back_says_so_and_stays_closed(m
     with pytest.raises(Exception) as info:
         s.self_cal_finish()
     assert record()[1]["phase"] == "asking" and "could not be moved back from 'asking'" in " ".join(info.value.__notes__)
+
+
+# ------------------------------------------------------------------------------------------ round 23: an ordinary USB error
+@pytest.mark.parametrize("where", ["write", "read"])
+def test_a_usb_error_in_the_close_out_is_recorded_as_unanswered_not_as_cut_off(where):
+    """R23-1. A plain USB error on the `*IDN?` write or in the patient read is not an interrupt and not a kill: `unanswered` (no
+    second `*IDN?`, clearable by the owner at once), with a text that says what happened; `asking` stays for interrupts and kills."""
+    from siglent_sds2354xhd.errors import TransportError
+
+    fake, s = mk(selfcal_s=math.inf)
+    s.self_cal_start(**GO)
+    fake.advance(900)
+    if where == "write":
+        real = fake.write
+
+        def write(cmd, timeout=None):
+            if cmd == "*IDN?":
+                raise TransportError("USB write failed: injected")
+            real(cmd, timeout)
+
+        fake.write = write
+    else:
+        def read_patient(timeout, clock=None):
+            raise TransportError("USB read failed: injected")
+
+        fake.read_patient = read_patient
+    with pytest.raises(TransportError) as info:
+        s.self_cal_finish()
+    note = " ".join(info.value.__notes__)
+    assert "recorded as UNANSWERED (not as cut off)" in note and "not held back to the deadline" in note
+    assert ("being written" in note) == (where == "write")
+    assert record()[1]["phase"] == "unanswered" and s.out_of_step is None
+    other = Scope(fake, sleep=fake.advance, wallclock=fake.now, monoclock=fake.now, liveness_timeout=0.01)
+    with pytest.raises(ScopeError, match="a USB error during the close-out") as again:
+        other.self_cal_finish()
+    assert "cut off" not in str(again.value)
+    assert len([c for _, c, _ in fake.selfcal_log if c == "*IDN?"]) == (0 if where == "write" else 1)  # never a second one
+    assert selfcal.clear_record(True, fake.now(), fake.now())["cleared"] is True  # at once: not held to the deadline
+
+
+def test_an_interrupt_in_the_close_out_write_still_leaves_asking():
+    fake, s = mk(selfcal_s=math.inf)
+    s.self_cal_start(**GO)
+    fake.advance(900)
+    real = fake.write
+
+    def write(cmd, timeout=None):
+        if cmd == "*IDN?":
+            raise KeyboardInterrupt()
+        real(cmd, timeout)
+
+    fake.write = write
+    with pytest.raises(KeyboardInterrupt):
+        s.self_cal_finish()
+    assert record()[1]["phase"] == "asking"
