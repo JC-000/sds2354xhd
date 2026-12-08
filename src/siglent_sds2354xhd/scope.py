@@ -34,7 +34,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Any, Callable, ClassVar, Iterator
 
 from .blocks import extract_png, parse_block
-from .errors import (WriteTimeout, hang_guidance, BlockError, CommandRejected, InstrumentUnresponsive, NoReply, NotAllowed, NotConfirmed,
+from .errors import (TransportError, WriteTimeout, hang_guidance, BlockError, CommandRejected, InstrumentUnresponsive, NoReply, NotAllowed, NotConfirmed,
                      ScopeError, SdsError)
 from .safety import check_raw
 from .scpi import (MEASURE_ITEMS, ScpiError, canon_reply, choose, fmt_num, onoff, parse_bool, parse_error,
@@ -279,6 +279,8 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
         fails half way still counts as a change. `mark=False` is for the driver's own plumbing (measurement items)."""
         if mark and self._affects_readings(command):
             self._mark_changed()
+        if self._changes_depth(command):
+            self._note_depth_change()  # whoever sends it (typed setter, raw write, channel switch): recorded BEFORE it goes out
         try:
             self.transport.write(command, timeout)
         except WriteTimeout:
@@ -777,6 +779,20 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
         age = self._change_age()
         return age is not None and age < within
 
+    @staticmethod
+    def _changes_depth(command: str) -> bool:
+        """Does this write change (or may it change) the memory depth or what the record looks like? `:ACQ:MDEP`, `:ACQ:MMAN`, a channel
+        switch (the depth set depends on the channels that are on), `*RST` and `:RECall...`. Changes made at the front panel cannot be seen."""
+        head = command.strip().split(" ")[0].lstrip(":").upper()
+        if "?" in head:
+            return False
+        if head.startswith(("*RST", "REC")):
+            return True
+        parts = head.split(":")
+        if len(parts) == 2 and parts[0].startswith("ACQ") and parts[1].startswith(("MDEP", "MMAN")):
+            return True
+        return len(parts) == 2 and parts[0].startswith("CHAN") and parts[1].startswith("SWIT")
+
     def _note_depth_change(self) -> None:
         """Remember (in this process and in the shared state, so the next MCP call or CLI run sees it) that the memory depth is being
         changed now. Recorded BEFORE the change is sent, like every other mark."""
@@ -1060,8 +1076,6 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
         if sequence is not None:
             cmds.append(f":ACQ:SEQ {onoff(sequence)}")
         depth_changed = any(c.startswith(":ACQ:MDEP") for c in cmds)
-        if depth_changed:
-            self._note_depth_change()
         for c in cmds:
             self.slow_write(c) if c in slow else self.write(c)
         settled = self._settle_acquisition() if depth_changed else True
@@ -1425,13 +1439,18 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
         notes: list[str] = []
         acquiring: Any = "unknown"
         was_running = False
+        can_autostop = False
         stopped_by_us = False
+        silent = False  # a missed reply or a transport error: nothing more is written to the scope (no `:TRIG:RUN`)
         if not stop_first:
             was_running = self.trigger_status().strip().lower() not in ("stop", "fstop")
+            # only AUTO and NORMal come back to the state they were in with a plain RUN; SINGle armed (Ready/Arm) would become continuous
+            can_autostop = was_running and self.query(":TRIG:MODE?").strip().upper().startswith(("AUTO", "NORM"))
             age = self._depth_change_age()
             if was_running and age is not None and age < RUNNING_FETCH_AFTER_DEPTH_S:
                 raise ScopeError(
-                    f"refused: the memory depth was changed {age:.1f} s ago and the acquisition is still running. A fetch on a running "
+                    f"refused: the memory depth (or the channel set) was changed {age:.1f} s ago and the acquisition is still running (changes "
+                    "made at the front panel cannot be seen, so this does not cover them). A fetch on a running "
                     f"acquisition within {RUNNING_FETCH_AFTER_DEPTH_S:g} s of a depth change is the leading (unproven) suspect for the "
                     "acquisition that stopped on this unit a few seconds after exactly that sequence. Wait, or pass stop_first=true "
                     "(it stops the acquisition and leaves it stopped).")
@@ -1467,13 +1486,16 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
                 raise ScopeError(f"{want} points requested, more than the limit of {max_points}: "
                                  "ask for fewer points or another format")
             chunk = max(1, min(maxp, max_chunk, want))
-            if was_running and want > chunk:
+            if can_autostop and want > chunk:
                 # each `:WAV:DATA?` page reads whatever record is current: on a running acquisition pages from different acquisitions
                 # would be spliced together. Stop for the fetch and set it running again afterwards.
                 self.stop()
                 stopped_by_us = True
                 notes.append(f"the acquisition was running and the fetch needs {-(-want // chunk)} pages, so it was stopped for the fetch "
                              "and set running again afterwards (pages of a running acquisition can come from different acquisitions)")
+            elif was_running and not can_autostop and want > chunk:
+                notes.append("the trigger mode is not AUTO or NORMal (SINGle or forced): the acquisition was not stopped for this multi-page read "
+                             "(a plain run would not put it back); pages of one record are read as they are")
             elif was_running:
                 notes.append("the acquisition was running: the record may change between the preamble and the data (single page)")
             self.write(f":WAV:SOUR {src}")
@@ -1546,10 +1568,14 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
                             sample_rate_hz=srate / interval, acquiring=acquiring,
                             live_data=True if acquiring is True else (False if acquiring is False else None))
         except InstrumentUnresponsive as e:
+            silent = True
             raise InstrumentUnresponsive(f"{e}. The scope's :WAV: pointers may have been left changed.") from None
+        except TransportError:
+            silent = True
+            raise
         finally:
             self._restore_waveform(saved, warnings)
-            if stopped_by_us and not self.dead:
+            if stopped_by_us and not self.dead and not silent:
                 try:
                     self.run()  # put it back as it was found
                 except SdsError as e:
@@ -1627,7 +1653,6 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
         """`:RECall:FDEFault` (guide EN11D). Measured: 9.0 s, *OPC? waits, no error; it behaves as `*RST` does and also switches the buzzer off."""
         if not confirm:
             raise NotConfirmed("recalling the factory default discards the current setup: pass confirm=True")
-        self._note_depth_change()
         self.slow_write(":RECall:FDEFault")
 
     # --------------------------------------------------------------- summary

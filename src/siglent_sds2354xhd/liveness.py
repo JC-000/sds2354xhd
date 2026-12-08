@@ -88,10 +88,11 @@ class LivenessMixin:
         acq_mode = self.query(":ACQ:MODE?").strip().upper()
         points = depth_points(self.query(":ACQ:MDEP?"))
         math_on = self._b(":FUNC1?")
+        history_on = self._b(":HISTory?")
         first = self._numacq()
         out: dict[str, Any] = {"trigger_status": status, "trigger_mode": mode, "timebase_s_per_div": tdiv, "sequence": seq,
                                "acquisition_type": acq_type, "acquisition_mode": acq_mode, "memory_points": points, "math_f1": math_on,
-                               "numacq": [first]}
+                               "history": history_on, "numacq": [first]}
         s = status.upper()
         if s in ("STOP", "FSTOP"):
             out.update(acquiring="unknown", note="the acquisition is stopped, so a flat counter is expected: nothing to check")
@@ -122,6 +123,8 @@ class LivenessMixin:
             reasons.append(f"{acq_type.split(',')[0].lower()} acquisition (slow to complete)")
         if math_on:
             reasons.append("a math function is on")
+        if history_on:
+            reasons.append("history is on")
         if tdiv >= SLOW_TDIV_S:
             reasons.append(f"a slow timebase ({tdiv:g} s/div)")
         if reasons:

@@ -574,16 +574,17 @@ timebases). So `acquisition_liveness()` reads the counter an interval apart (25 
 - `false` only if it is flat AT ZERO through that wait and a longer second wait (2 s plus 1 s per 5M points of depth, at most 8 s), while running in AUTO at a
   timebase below 20 ms/div, with no legitimate-flat condition: a live unit climbs away from 0, and the dead one read 0;
 - `"unknown"` otherwise: stopped; a setting changed by the driver moments ago; NORMal or SINGle trigger; roll (trigger status or `:ACQ:MODE`); sequence;
-  AVERage, ERES or peak acquisition; math F1 on; a timebase of 20 ms/div or slower; a counter that went down; and a counter flat at a non-zero value ("it may have
+  AVERage, ERES or peak acquisition; math F1 on; history on; a timebase of 20 ms/div or slower; a counter that went down; and a counter flat at a non-zero value ("it may have
   reached its cap").
-The figures are proposals. The verdict (other than `false`) is cached 15 s per lock path until a setting changes. It appears in `sds_status` (`acquiring`,
+The figures are proposals. The verdict (other than `false`) is cached 15 s per lock path until a setting changes: a unit that dies is therefore reported `true` for up to 15 s more (front-panel changes do not invalidate it; another process's driver changes do, through the shared state). It appears in `sds_status` (`acquiring`,
 `acquiring_note`, `acquisition_check`; not in `sds_health_check`, which is the latch-recovery path and stays minimal), in `sds_measure` (`acquiring`; `settled: false`
 when it is false, the numbers are still returned) and at the top level of the `sds_waveform` result (`acquiring`, `live_data`). `check_acquisition=false` (MCP) or
 `--no-acquisition-check` (CLI) skips it. `:ACQ:NUMACq?` is a read-only field of the acquisition settings, so it has no entry in the setter status table. It is
 a detector, not a cure: what to do about a dead acquisition is for the person at the instrument.
 
 Fetch policy that came with it: a multi-page fetch of a RUNNING acquisition stops it for the read and sets it running again (pages of a running acquisition can
-come from different acquisitions); a single-page fetch goes ahead with a note; a fetch of a running acquisition within 5 s of a memory-depth change (recorded in
-the shared state, so it holds across one-shot calls) is refused. The last rule is a precaution, not a finding: the unit was last seen acquiring just before a batch
+come from different acquisitions); a single-page fetch goes ahead with a note; the stop and the later run happen only in AUTO and NORMal trigger mode (a SINGle trigger would turn into continuous running), and `:TRIG:RUN` is never sent after a missed reply or a transport error; a fetch of a running acquisition within 5 s of a memory-depth change (recorded in
+the shared state, so it holds across one-shot calls) is refused. The change is recorded in the driver's one write choke point for `:ACQ:MDEP`, `:ACQ:MMANagement`, a channel switch
+(the depth set depends on the channels that are on), `*RST` and `:RECall...`, whoever sends it (typed setter or raw write); a change made at the FRONT PANEL cannot be seen, so the rule does not cover it. The last rule is a precaution, not a finding: the unit was last seen acquiring just before a batch
 (timebase, depth 2M, a 100-point fetch while running, depth 20M, another fetch, timebase) and was found not acquiring seconds later. The cause is unknown; revise the
 rule when it is (`RUNNING_FETCH_AFTER_DEPTH_S` in scope.py).

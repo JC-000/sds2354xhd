@@ -259,7 +259,7 @@ def test_a_running_fetch_right_after_a_depth_change_is_refused_with_the_reason_a
     fake, s, _ = mk()
     s.set_acquisition(memory_depth="2M")
     n = len(fake.commands())
-    with pytest.raises(ScopeError, match="depth was changed .* ago.*leading \\(unproven\\) suspect.*stop_first"):
+    with pytest.raises(ScopeError, match="was changed .* ago.*front panel.*leading \\(unproven\\) suspect.*stop_first"):
         s.fetch_waveform("C1", points=100)
     assert not any(c.startswith(":WAV:") for c in fake.commands()[n:])
 
@@ -269,7 +269,7 @@ def test_the_depth_change_is_remembered_across_scope_objects_like_one_shot_mcp_c
     s.set_acquisition(memory_depth="2M")
     fake.advance(2)
     other = Scope(fake, sleep=fake.advance, wallclock=fake.now, monoclock=fake.now, liveness_timeout=0.01)  # a new call, a new Scope
-    with pytest.raises(ScopeError, match="depth was changed"):
+    with pytest.raises(ScopeError, match="was changed"):
         other.fetch_waveform("C1", points=100)
 
 
@@ -279,7 +279,7 @@ def test_the_refusal_ends_after_five_seconds_and_does_not_apply_to_a_stopped_acq
     s.stop()
     assert s.fetch_waveform("C1", points=100).count == 100  # stopped: fine at once
     s.run()
-    with pytest.raises(ScopeError, match="depth was changed"):
+    with pytest.raises(ScopeError, match="was changed"):
         s.fetch_waveform("C1", points=100)
     assert s.fetch_waveform("C1", points=100, stop_first=True).count == 100  # stop_first: fine
     s.run()
@@ -291,7 +291,7 @@ def test_the_refusal_ends_after_five_seconds_and_does_not_apply_to_a_stopped_acq
 def test_a_reset_or_factory_default_counts_as_a_depth_change(op):
     fake, s, _ = mk()
     getattr(s, op)(confirm=True)
-    with pytest.raises(ScopeError, match="depth was changed"):
+    with pytest.raises(ScopeError, match="was changed"):
         s.fetch_waveform("C1", points=100)
 
 
@@ -339,3 +339,97 @@ def test_the_cli_has_the_flag():
     assert _build_parser().parse_args(["status", "--no-acquisition-check"]).no_acquisition_check
     assert _build_parser().parse_args(["waveform", "C1", "--no-acquisition-check"]).no_acquisition_check
     assert not _build_parser().parse_args(["status"]).no_acquisition_check
+
+
+# ------------------------------------------------------------------------------------------ round 18b
+@pytest.mark.parametrize("make", [
+    lambda s: s.write(":ACQ:MDEP 2M"),  # what sds_raw_write does
+    lambda s: s.write(":ACQ:MMAN FMDepth"),
+    lambda s: s.set_channel(2, enabled=True),  # the depth set depends on the channels that are on
+    lambda s: s.set_channel(2, enabled=True) or s.set_channel(2, enabled=False),
+])
+def test_every_route_to_a_depth_or_channel_set_change_arms_the_refusal(make):
+    fake, s, _ = mk()
+    make(s)
+    other = Scope(fake, sleep=fake.advance, wallclock=fake.now, monoclock=fake.now, liveness_timeout=0.01)  # another call
+    with pytest.raises(ScopeError, match="was changed .* ago"):
+        other.fetch_waveform("C1", points=100)
+
+
+def test_a_query_or_an_unrelated_write_does_not_arm_it():
+    fake, s, _ = mk()
+    s.query(":ACQ:MDEP?")
+    s.write(":TIM:SCAL 1e-6")
+    s.set_channel(1, scale=0.5)
+    assert s._depth_change_age() is None
+    fake.advance(10)
+    assert s.fetch_waveform("C1", points=100).count == 100
+
+
+@pytest.mark.parametrize("head,expected", [
+    (":ACQ:MDEP 20M", True), (":ACQuire:MDEPth 2M", True), (":ACQ:MMAN AUTO", True), (":CHAN3:SWIT ON", True), (":CHANnel1:SWITch OFF", True),
+    ("*RST", True), (":RECall:FDEFault", True), (":REC:SET INT,1", True), (":ACQ:MDEP?", False), (":ACQ:SRAT?", False),
+    (":TIM:SCAL 1e-3", False), (":CHAN1:SCAL 1", False), (":TRIG:RUN", False), ("*CLS", False)])
+def test_which_writes_count_as_a_depth_change(head, expected):
+    assert Scope._changes_depth(head) is expected
+
+
+def test_no_run_is_sent_after_silence_during_a_multi_page_fetch(monkeypatch):
+    from siglent_sds2354xhd.errors import NoReply
+
+    fake, s, _ = mk()
+    real = Scope._query_bytes
+
+    def silent_data(self, command, timeout):
+        if command == ":WAV:DATA?":
+            raise NoReply("no reply from the scope (timed out)")
+        return real(self, command, timeout)
+
+    monkeypatch.setattr(Scope, "_query_bytes", silent_data)
+    with pytest.raises(NoReply):
+        s.fetch_waveform("C1", points=100, max_chunk=40)
+    assert ":TRIG:STOP" in fake.commands()  # it had stopped the acquisition for the fetch ...
+    assert ":TRIG:RUN" not in fake.commands()  # ... and does NOT write to the scope after the missed reply
+
+
+def test_run_is_restored_after_a_plain_error_that_is_not_silence():
+    fake, s, _ = mk()
+    with pytest.raises(ValueError):
+        s.fetch_waveform("C1", points=0)  # refused before anything is stopped
+    assert ":TRIG:STOP" not in fake.commands()
+
+
+def test_normal_mode_is_stopped_for_a_multi_page_fetch_and_run_again():
+    fake, s, _ = mk(**{"TRIGger__MODE": "NORMal"})
+    s.fetch_waveform("C1", points=100, max_chunk=40)
+    assert fake.commands().count(":TRIG:STOP") == 1 and fake.commands().count(":TRIG:RUN") == 1
+
+
+def test_a_single_trigger_is_never_turned_into_continuous_running():
+    fake, s, _ = mk(**{"TRIGger__MODE": "SINGle"})
+    fake.trigger_status = "Stop"  # triggered and frozen: nothing to stop
+    s.fetch_waveform("C1", points=100, max_chunk=40)
+    assert ":TRIG:STOP" not in fake.commands() and ":TRIG:RUN" not in fake.commands()
+    fake2, s2, _ = mk(**{"TRIGger__MODE": "SINGle"})
+    fake2.stop_after_polls = 100
+    fake2.trigger_status = "Ready"  # armed, waiting for a trigger
+    with pytest.raises(ScopeError, match="armed and waiting"):
+        s2.fetch_waveform("C1", points=100, max_chunk=40, check_acquisition=False)
+    assert ":TRIG:STOP" not in fake2.commands() and ":TRIG:RUN" not in fake2.commands()
+
+
+def test_history_on_is_a_legitimate_flat_reason():
+    fake, s, _ = mk(dead=True)
+    fake.generic[(("HISTORY", ""),)] = "ON"
+    out = s.acquisition_liveness()
+    assert out["acquiring"] == "unknown" and "history is on" in out["note"]
+
+
+def test_the_cache_can_serve_a_true_for_up_to_its_age_after_the_unit_dies_and_is_rechecked_after():
+    fake, s, slept = mk()
+    assert s.acquisition_liveness()["acquiring"] is True
+    fake.acq_dead = True
+    fake.advance(10)
+    assert s.acquisition_liveness()["cached"] is True  # the documented bound: up to CACHE_S seconds stale
+    fake.advance(liveness.CACHE_S)
+    assert s.acquisition_liveness()["acquiring"] is False
