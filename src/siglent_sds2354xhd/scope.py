@@ -41,6 +41,7 @@ from .scpi import (MEASURE_ITEMS, ScpiError, canon_reply, choose, fmt_num, onoff
                    parse_float, parse_float_or_none, parse_int, quote, unquote)
 
 from .extras import ExtrasMixin
+from .panel import Bracket, PanelMixin, RecordingTransport, debug_target
 from .selfcal import SelfCalMixin, record as _selfcal_record, refusal as _selfcal_refusal
 from .state import PROCESS as _PROCESS_STATE, RECOVERY, SharedState
 from .transport import Transport, open_transport
@@ -214,7 +215,7 @@ class TriggerState:
 
 
 @dataclass
-class Scope(SelfCalMixin, ExtrasMixin):
+class Scope(PanelMixin, SelfCalMixin, ExtrasMixin):
     """One scope behind one transport. Not thread-safe: one command in flight."""
 
     transport: Transport
@@ -1567,6 +1568,7 @@ class Scope(SelfCalMixin, ExtrasMixin):
             "measure_mode": self.query(":MEAS:MODE?"),
             "dvm_enabled": self._b(":DVM?"),
             "counter_enabled": self._b(":COUN?"),
+            "panel": self.remote_state(),
         }
 
     def health(self) -> dict:
@@ -1604,6 +1606,11 @@ def connect(serial: str | None = None, lock_timeout: float = 10.0,
     if selfcal == "refuse":
         _selfcal_gate()
     transport = open_transport(serial, lock_timeout=lock_timeout, timeout=timeout)
+    debug = debug_target() is not None and selfcal == "refuse"  # the opt-in remote-lock bracket (docs/safety.md)
+    if debug:
+        transport = RecordingTransport(transport)
+    bracket = None
+    ok = False
     try:
         if selfcal == "refuse":
             _selfcal_gate()  # again, now that the lock is held (another process may have started one meanwhile)
@@ -1614,6 +1621,15 @@ def connect(serial: str | None = None, lock_timeout: float = 10.0,
                 scope.verify_identity()
             except WriteTimeout as e:
                 raise WriteTimeout(f"the scope is not accepting commands: {e}. {hang_guidance()}") from None
+        if debug:
+            bracket = Bracket(scope, transport)
+            bracket.opened()
         yield scope
+        ok = True
     finally:
-        transport.close()
+        try:
+            if bracket is not None:
+                st, data = SharedState().read()
+                bracket.closing(ok, calibrating=st == "ok" and _selfcal_record(data) is not None)
+        finally:
+            transport.close()

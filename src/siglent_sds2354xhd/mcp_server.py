@@ -137,10 +137,11 @@ async def _run(fn: Callable[[Scope], Any]) -> Any:
 @mcp.tool(annotations=READ_ONLY)
 async def sds_identify() -> dict[str, Any]:
     """Identify the scope: manufacturer, model, serial, firmware, installed
-    options (the raw `*OPT?` slots and the non-zero ones) and the transport in use."""
+    options (the raw `*OPT?` slots and the non-zero ones), the transport in use, and `panel`: the remote lock and the
+    touch setting (when the remote lock is ON the front panel and touch screen are locked; see sds_release_panel)."""
     def act(s: Scope):
         return {**s.identify().to_dict(), "options": s.options(), "transport": s.transport.name,
-                "sync": {**s.sync_info, "method": s.sync_method}}
+                "sync": {**s.sync_info, "method": s.sync_method}, "panel": s.remote_state()}
     return await _run(act)
 
 
@@ -612,6 +613,15 @@ async def sds_set_clock() -> dict[str, Any]:
     front-panel setting only): the tool writes the date (`:SYSTem:DATE`) and the time (`:SYSTem:TIME`) exactly as
     given, so the result is this computer's wall-clock time. Returns the time before and after."""
     return await _run(lambda s: s.set_clock())
+
+
+@mcp.tool(annotations=SAFE_CHANGE)
+async def sds_release_panel() -> dict[str, Any]:
+    """Give the front panel and touch screen back if the remote lock is ON (a red 'Remote' label; `sds_status` and `sds_identify`
+    show it under `panel`). Sends `:SYSTem:REMote OFF` only when the lock reads ON, reads it back and reports. It never sends
+    REMote ON or any touch setting. Why the lock comes on is unknown (it was on for hours with no client ever setting it); nothing
+    releases it automatically."""
+    return await _run(lambda s: s.release_panel())
 
 
 @mcp.tool(annotations=DESTRUCTIVE)

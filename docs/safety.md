@@ -195,6 +195,7 @@ self-calibration status query `:SYSTem:SELFCal?` were never exercised on this un
     status query was not used.
   - **The status query `:SYSTem:SELFCal?` is never sent by any tool or raw path**, even in live-test mode (status `withheld`): the
     guide's example blurs the command and query forms and the same header might start a second calibration.
+  - After the close-out the remote lock is read; if it is ON it is released (OFF) and the result says the finished dialog needs a touch.
   - The CLI form `self-cal` does both halves in one process (holds the lock for 15+ minutes, sleeping without traffic);
     `self-cal-finish [--clear]` recovers after a killed run.
 - **The generator is read-only:** every `sds_wavegen` set command, output OFF included, is refused until the generator
@@ -205,7 +206,7 @@ self-calibration status query `:SYSTem:SELFCal?` were never exercised on this un
 
 `:SYSTem:REBoot`, `:SHUTdown`, `:PON`, `:EDUMode`, `:NSTorage` (and CONNect/DISConnect), `:REMote`, `:TOUCh`, `:CLOCk`,
 `:LANGuage` and `:COMMunicate` (network) are refused by the raw path in every spelling and are not settings of any tool
-(the system tool offers only the buzzer and the screen saver). Reasons: a reboot or shutdown ends the session and may need
+(the system tool offers only the buzzer and the screen saver). The exception is the read-only `:REMote?` / `:TOUCh?` queries and `:REMote OFF` through `sds_release_panel` (see below). Reasons: a reboot or shutdown ends the session and may need
 the owner at the bench; `:REMote` and `:TOUCh` lock the front panel; `:NSTorage` and `:COMMunicate` can lock this link out or
 reconfigure the network; `:CLOCk` changes the clock source; `:EDUMode` changes the instrument mode; `:PON` the power-on
 behaviour; `:LANGuage` the owner's interface language. Tests: `tests/test_safety.py` (raw, long and short forms, with
@@ -229,3 +230,15 @@ is normalised in one place, so a relative `SDS2354XHD_LOCK` pairs the lock with 
 when the file exists, remembered per state path and cleared by the next successful write; to recover from a permanent problem fix the
 location (or remove the file) and **restart the MCP server**. Changes made at the front panel are invisible to the driver. Details in
 docs/mcp-tools.md.
+
+## The remote lock (front panel and touch screen)
+
+`:SYSTem:REMote?` and `:SYSTem:TOUCh?` are read-only queries that answer, and they appear in `sds_identify` / `sds_status` under `panel`
+(with a plain note when the lock is ON: the front panel and touch screen are locked). The only set the driver ever sends is
+`:SYSTem:REMote OFF`, through `sds_release_panel` / `release-panel` (and the self-calibration close-out), and only when the lock reads ON; it
+reads the value back. `REMote ON` and every `TOUCh` set are refused everywhere, raw paths and live-test mode included.
+
+The lock is NOT released automatically at session close: why it comes on is unknown (see docs/protocol-notes.md). To collect the data,
+set `SDS2354XHD_DEBUG_REMOTE=1` (stderr) or to a file path: every session then logs one line `remote-bracket session=<n> open=<state>
+close=<state> sent=[<headers>]` (the lock read at open and at close, and the headers sent in between; no serial). It adds two
+`:SYSTem:REMote?` queries per session and is skipped while a self-calibration is recorded and in the close-out session.

@@ -50,6 +50,7 @@ setup or can do anything.
 | `sds_save_setup` / `sds_recall_setup` | destructive | Internal setup slots 1-10; `confirm=true` |
 | `sds_save_waveform` | destructive | Save a channel to `local/<name>.<bin|csv|ref>` in internal storage only; `confirm=true` |
 | `sds_clock` / `sds_set_clock` | RO / change | Read the scope clock; set it to this computer's local time |
+| `sds_release_panel` | change | If the remote lock reads ON (front panel and touch screen dead, red "Remote" label), send `:SYSTem:REMote OFF`, read it back, report. Never sends REMote ON or a touch setting. `sds_identify` and `sds_status` show the state under `panel` |
 | `sds_self_cal_start` | destructive | START self-calibration and return at once; `confirm=true` and `inputs_disconnected=true`; every channel must read 1 MOhm and the error queue be empty; records "in progress" so every other tool refuses until it is closed out |
 | `sds_self_cal_finish` | action | After the quiet period (default 900 s): one `*IDN?`, one patient read, the error queue, then removes the record; `clear=true` removes the record with no USB traffic after the owner has checked the screen. Completion is inferred, the status query is never used |
 | `sds_clear_sweeps` | action | Clear persistence and averaging |

@@ -191,6 +191,8 @@ _ENTRIES += [
     ("SYSTem:TIME", "000000", "str", True),
     ("SYSTem:LANGuage", "ENGLish", "str", True),
     ("SYSTem:BUZZer", True, "bool", True),
+    ("SYSTem:REMote", False, "bool", True),  # measured: read ON while the panel was dead; `OFF` was accepted
+    ("SYSTem:TOUCh", True, "bool", False),
     ("WAVeform:SOURce", "C1", _OFF_ON_CH, True),
     ("WAVeform:WIDTh", "BYTE", ("BYTE", "WORD"), True),
     ("WAVeform:BYTeorder", "LSB", ("LSB", "MSB"), True),

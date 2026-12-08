@@ -18,7 +18,7 @@ DENIED = [
     # system: reboot, network, clock, touch, lock
     ":SYSTem:REBoot", "SYST:REB", ":syst:reboot", ":SYST:REBO", ":SYST:SHUT", ":SYSTem:SHUTdown",
     ":SYST:SELFC", ":SYSTem:SELFCal", ":SYST:SELFC?", ":SYST:PON LAST", ":SYST:NST:ENAB ON",
-    ":SYST:REM ON", ":SYST:REM?", ":SYST:TOUC OFF", ":SYSTem:TOUCh OFF", ":SYST:CLOC EXT", ":SYSTem:CLOCk:SOURce EXT",
+    ":SYST:REM ON", ":SYST:REM OFF", ":SYSTem:REMote OFF", ":SYST:TOUC OFF", ":SYST:TOUC ON", ":SYSTem:TOUCh OFF", ":SYST:CLOC EXT", ":SYSTem:CLOCk:SOURce EXT",
     ":SYST:EDUM ON", ":SYST:BOARD?", ":SYST:SET?", ":SYST:SET #10", ":SYST:DATE 20200101", ":SYST:TIME 120000",
     ":SYST:COMM:LAN:IPAD \"1.2.3.4\"", ":SYSTem:COMMunicate:LAN:GATeway \"x\"", ":SYST:COMM:LAN:SMAS \"x\"",
     ":SYST:LANG GERM", ":SYST:MENU OFF",
@@ -70,7 +70,7 @@ def test_denied(cmd):
 
 ALLOWED = [
     "*IDN?", "*OPC?", "*OPT?", "*ESR?", "*STB?", "*CLS",
-    ":SYST:ERR?", "SYST:ERR?", ":SYST:VERS?", ":SYST:DATE?", ":SYST:TIME?", ":SYST:LANG?", ":SYST:BUZZ?",
+    ":SYST:ERR?", "SYST:ERR?", ":SYST:VERS?", ":SYST:DATE?", ":SYST:TIME?", ":SYST:LANG?", ":SYST:BUZZ?", ":SYST:REM?", ":SYSTem:REMote?", ":SYST:TOUC?", ":SYSTem:TOUCh?",
     ":SYST:COMM:LAN:IPAD?", ":SYST:COMM:LAN:MAC?", ":SYSTem:BUZZer ON",
     ":ACQ:TYPE?", ":ACQ:SRAT?", ":ACQ:MDEP?", ":ACQ:POIN?", ":ACQ:RES?", ":ACQ:SEQ?", ":ACQ:INT?", ":ACQ:TYPE PEAK",
     ":TIM:SCAL?", ":TIM:DEL?", ":TIMebase:DELay 1e-6", ":TIM:DEL 0", ":TIM:REF:POS?", ":TIM:WIND?", ":TIM:WIND:SCAL?",

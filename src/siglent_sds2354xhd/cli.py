@@ -45,6 +45,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--quiet-s", type=float, default=900.0, help="seconds without any USB traffic (default 900, minimum 300)")
     p = sub.add_parser("self-cal-finish", help="close a recorded self-calibration out (after a killed `self-cal`); --clear only removes the record")
     p.add_argument("--clear", action="store_true", help="remove the record without any USB traffic (after checking the screen)")
+    sub.add_parser("release-panel", help="give the front panel and touch screen back if the remote lock is ON (sends REMote OFF only)")
     p = sub.add_parser("raw", help="send one SCPI line (the deny-list applies); prints the reply to a query")
     p.add_argument("line")
     return ap
@@ -67,6 +68,8 @@ def _run(args, scope: Scope) -> int:
         meta = wf.metadata()
         _print({"source": wf.source, "points": wf.count, "sample_rate_hz": wf.sample_rate,
                 "stats_volts": meta["stats"], "files": files, "warnings": wf.warnings})
+    elif args.cmd == "release-panel":
+        _print(scope.release_panel())
     elif args.cmd == "self-cal":
         _print(scope.self_calibrate(confirm=args.confirm, inputs_disconnected=args.inputs_disconnected, quiet_s=args.quiet_s,
                                     deadline_s=max(1800.0, args.quiet_s + 900.0)))

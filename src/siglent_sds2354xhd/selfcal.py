@@ -19,7 +19,7 @@ from __future__ import annotations
 import math
 from typing import Any
 
-from .errors import InstrumentUnresponsive, NotAllowed, ScopeError
+from .errors import InstrumentUnresponsive, NoReply, NotAllowed, ScopeError
 
 COMMAND = ":SYSTem:SELFCal"  # a set with no argument and no reply. The `?` form is never sent.
 QUIET_S = 900.0  # the only figure proven on this unit: the scope answered again before this
@@ -172,6 +172,15 @@ class SelfCalMixin:
         out: dict[str, Any] = {"finished": not errors, "answered_after_s": round(waited, 1), "error_queue": errors,
                                "inferred_from": "`*IDN?` answered and the error queue was " + ("empty" if not errors else "NOT empty"),
                                "status_query_used": False, "note": INFERENCE}
+        try:  # after the calibration: is the panel locked (red "Remote")? A locked panel cannot dismiss the finished dialog
+            out["panel"] = self.release_panel()
+            if out["panel"]["was_locked"]:
+                out["note"] += (" The remote lock was ON and has been released (`:SYSTem:REMote OFF`): the finished dialog now needs a "
+                                "touch at the screen." if out["panel"]["released"] else " The remote lock is still ON.")
+            else:
+                out["note"] += " The remote lock was OFF; the finished dialog needs a touch at the screen."
+        except (ScopeError, NoReply) as e:
+            out["panel"] = {"error": str(e)}
         if late:
             out["late_check"] = "finish was called after the deadline: the scope was given only a short window"
         return out

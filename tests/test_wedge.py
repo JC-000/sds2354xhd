@@ -243,7 +243,7 @@ TOOL_CALLS = [
     ("sds_search_results", {}), ("sds_history_frames", {}), ("sds_history_frames", {"frame": 3}),
     ("sds_save_setup", {"slot": 2}), ("sds_save_setup", {"slot": 2, "confirm": True}), ("sds_recall_setup", {"slot": 1}),
     ("sds_save_waveform", {"source": "C1", "name": "t1"}), ("sds_save_waveform", {"source": "C2", "name": "t1", "confirm": True}),
-    ("sds_clock", {}), ("sds_set_clock", {}), ("sds_self_cal_start", {}), ("sds_self_cal_start", {"confirm": True}), ("sds_self_cal_finish", {}), ("sds_clear_sweeps", {}),
+    ("sds_clock", {}), ("sds_set_clock", {}), ("sds_release_panel", {}), ("sds_self_cal_start", {}), ("sds_self_cal_start", {"confirm": True}), ("sds_self_cal_finish", {}), ("sds_clear_sweeps", {}),
     ("sds_wavegen", {}), ("sds_wavegen", {"waveform": "SINE", "frequency_hz": 1000, "amplitude_vpp": 1}),
     ("sds_wavegen", {"output": True}), ("sds_wavegen", {"output": True, "confirm_output_load": True}),
     ("sds_raw_query", {"command": ":ACQ:SRAT?"}), ("sds_raw_write", {"command": ":TIM:DEL 0"}),

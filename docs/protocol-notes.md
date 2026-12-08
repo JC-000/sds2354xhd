@@ -543,3 +543,15 @@ One run, warm unit, factory defaults, every input and the generator output open,
 Driver behaviour: `docs/safety.md` ("Self-calibration is the one operation..."). A bulk-OUT write to a busy unit may be NAKed, so the
 `*IDN?` that closes the calibration out is written with a timeout equal to the time left to the deadline; the read that follows is a
 single request that is never aborted before the deadline (`Transport.read_patient`).
+
+## Remote lock (observed)
+
+- After the self-calibration the front panel was dead: `:SYSTem:REMote?` read ON (a scan at an earlier time read OFF). No client ever sent a
+  REMote set or a USB488 REN/GTL/LLO request. The owner reports that the red "Remote" label had been on screen for hours BEFORE the
+  self-calibration, so the calibration is not the cause. The trigger is unknown; candidates in the gap: `*RST`, `:RECall:FDEFault`,
+  clock sets, buzzer or screen-saver setters, bulk reads.
+- While ON, touch and keys are dead, and the "Self Cal finished! Touch screen or press any key to exit!" dialog cannot be dismissed.
+- `:SYSTem:REMote OFF` sent once: accepted, read back OFF, error queue empty, panel and touch came back, the dialog was then dismissed by touch.
+- `:SYSTem:TOUCh?` answers (ON while the panel was dead). No TOUCh set was ever sent.
+- Not verified: `:SYSTem:REMote ON` (never sent), what turns the lock on, whether it survives a power cycle. `SDS2354XHD_DEBUG_REMOTE` collects the
+  open/close bracket data (docs/safety.md).
