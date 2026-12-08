@@ -234,7 +234,7 @@ class Scope(PanelMixin, SelfCalMixin, ExtrasMixin):
     sync_mode: str = field(default_factory=lambda: os.environ.get("SDS2354XHD_SYNC", "auto").strip().lower())
     sync_info: dict = field(default_factory=dict, init=False)
     wallclock: Callable[[], float] = field(default=time.time, repr=False)  # wall clock for the shared settle state (tests inject one)
-    monoclock: Callable[[], float] = field(default=time.monotonic, repr=False)  # with the wall clock: the conservative time since a self-calibration start
+    monoclock: Callable[[], float] = field(default=_selfcal.monotonic, repr=False)  # counts through host sleep; with the wall clock: the conservative time since a self-calibration start
     _shared: SharedState | None = field(default=None, init=False, repr=False)
     # Live-test switch (status.py): lets the spec-driven setters that are not yet verified be sent. No tool
     # sets it; known-hang setters stay refused regardless.
@@ -1598,7 +1598,7 @@ def connect(serial: str | None = None, lock_timeout: float = 10.0,
     if selfcal == "refuse":
         _selfcal.gate()
     elif selfcal == "finish":
-        _selfcal.precheck_finish(time.time(), time.monotonic())  # nothing to finish / too early: refuse before ANY USB access
+        _selfcal.precheck_finish(time.time(), _selfcal.monotonic())  # nothing to finish / too early: refuse before ANY USB access
     transport = open_transport(serial, lock_timeout=lock_timeout, timeout=timeout)
     debug = debug_target() is not None and selfcal == "refuse"  # the opt-in remote-lock bracket (docs/safety.md)
     if debug:

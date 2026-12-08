@@ -190,7 +190,9 @@ self-calibration status query `:SYSTem:SELFCal?` were never exercised on this un
     not stopped. Keep one lock path per instrument.
   - `sds_self_cal_finish` is refused until the quiet period (default 900 s, minimum 300 s: the only figure proven on this unit)
     is over, before even opening the USB device. The time since the start is the SMALLER of the wall-clock and the monotonic
-    elapsed time: a forward wall-clock step cannot end the quiet period early, a backward one only lengthens it, after a reboot
+    elapsed time (the monotonic clock is one that counts through host sleep, and it is believed only within the boot that wrote the
+    record: the record carries the boot id, Linux `boot_id` or macOS `kern.bootsessionuuid`, and a different boot is read by the wall clock
+    alone): a forward wall-clock step cannot end the quiet period early, a backward one only lengthens it, after a reboot
     (monotonic clock behind the recorded one) the wall clock alone is used, and host sleep stalls the monotonic clock, which only
     lengthens the wait. It then writes ONE `*IDN?` with a timeout equal to the time left to the deadline (1800 s after the start;
     a busy scope may NAK bulk-OUT) and does ONE patient read: no re-send, no abort, no clear-halt, no device clear, no latch for
@@ -209,7 +211,11 @@ self-calibration status query `:SYSTem:SELFCal?` were never exercised on this un
     at it while it may be running. Recovery after a hang-class-2 latch during the calibration: the person at the instrument looks at
     the screen (and replugs the cable or power-cycles if needed); `clear` with the flag works although the MCP server is latched;
     then `sds_health_check` (the gate is open now) clears the latch. No server restart is needed. As a last resort a person can
-    delete `<lock path>.selfcal` by hand; the settle-state recovery steps do not touch it.
+    delete `<lock path>.selfcal` by hand; the settle-state recovery steps do not touch it. `clear` also marks the settle state as changed
+    just now (a calibration may have shifted the readings). A record that cannot be read at all cannot be cleared before
+    3600 s after the file was last written (its modification time stands in for the start). If the `unanswered` mark itself cannot be
+    written, this process still sends no second `*IDN?` (another process would not know). The CLI `devices` command is gated too: it
+    reads USB descriptors, which is USB traffic.
   - Ctrl-C cannot interrupt the long USB read: stopping means killing the process, and after any stop nothing is sent until
     the owner has confirmed the screen.
   - The result says plainly that completion is inferred from `*IDN?` answering and an empty error queue, that the scope shows a

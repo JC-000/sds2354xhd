@@ -582,3 +582,93 @@ def test_the_cli_has_the_blocking_form_and_the_recovery_form():
 
     a = _build_parser().parse_args(["self-cal", "--confirm", "--inputs-disconnected", "--quiet-s", "600"])
     assert a.confirm and a.inputs_disconnected and a.quiet_s == 600
+
+
+# ------------------------------------------------------------------------------------------------ round 17c: the low findings
+def test_clear_marks_the_settle_state_changed_even_without_a_scope():
+    fake, s = mk()
+    s.self_cal_start(**GO)
+    age_record(5000)
+    SharedState().update(changed_at=1.0)  # long ago
+    import time
+
+    out = selfcal.clear_record(True, wall=time.time(), mono=selfcal.monotonic())
+    assert out["cleared"] and out["settle_state_marked"] is True
+    assert abs(SharedState().read()[1]["changed_at"] - time.time()) < 5
+
+
+def test_the_mcp_clear_path_marks_the_settle_state(monkeypatch):
+    import time
+
+    fake, s = mk()
+    s.self_cal_start(**GO)
+    age_record(5000)
+    SharedState().update(changed_at=1.0)
+    asyncio.run(srv.mcp.call_tool("sds_self_cal_finish", {"clear": True, "owner_checked_screen": True}))
+    assert abs(SharedState().read()[1]["changed_at"] - time.time()) < 5
+
+
+def test_a_different_boot_means_the_wall_clock_alone_is_believed(monkeypatch):
+    rec = {"phase": "sent", "started_at": 1000.0, "started_mono": 50.0, "quiet_s": 900.0, "deadline_s": 1800.0, "boot": "boot-A"}
+    monkeypatch.setattr(selfcal, "boot_id", lambda: "boot-B")  # rebooted: the new uptime has already passed the old started_mono
+    assert selfcal.elapsed(rec, wall=1000.0 + 259200, mono=50.0 + 100) == 259200.0  # 3 real days, not 100 s
+    monkeypatch.setattr(selfcal, "boot_id", lambda: "boot-A")  # same boot: monotonic is believed (and the smaller reading wins)
+    assert selfcal.elapsed(rec, wall=1000.0 + 5000, mono=50.0 + 10) == 10.0
+
+
+def test_without_a_boot_id_the_old_rule_still_applies(monkeypatch):
+    rec = {"phase": "sent", "started_at": 1000.0, "started_mono": 50.0, "quiet_s": 900.0, "deadline_s": 1800.0, "boot": None}
+    monkeypatch.setattr(selfcal, "boot_id", lambda: None)
+    assert selfcal.elapsed(rec, wall=1000.0 + 5000, mono=50.0 + 10) == 10.0
+    assert selfcal.elapsed({**rec, "started_mono": 5e6}, wall=1000.0 + 700, mono=100.0) == 700.0
+
+
+def test_the_record_carries_the_boot_id_and_the_clock_counts_through_sleep(monkeypatch):
+    monkeypatch.setattr(selfcal, "boot_id", lambda: "boot-A")
+    fake, s = mk()
+    s.self_cal_start(**GO)
+    assert record()[1]["boot"] == "boot-A"
+    a = selfcal.monotonic()
+    assert selfcal.monotonic() >= a
+
+
+def test_an_unreadable_record_cannot_be_cleared_at_once_but_can_once_it_is_old_enough():
+    fake, s = mk()
+    s.self_cal_start(**GO)
+    open(selfcal.record_path(), "w").write("{")  # odd
+    assert record()[0] == selfcal.ODD
+    with pytest.raises(NotAllowed, match="last written .* s ago"):
+        selfcal.clear_record(True)
+    assert record()[0] == selfcal.ODD
+    import time
+
+    old = time.time() - 2 * selfcal.MAX_DEADLINE_S
+    os.utime(selfcal.record_path(), (old, old))
+    assert selfcal.clear_record(True)["cleared"] is True
+    assert record()[0] == selfcal.ABSENT
+
+
+def test_if_the_unanswered_mark_cannot_be_written_a_second_finish_still_sends_no_second_idn(monkeypatch):
+    fake, s = mk(selfcal_s=math.inf)
+    s.self_cal_start(**GO)
+    fake.advance(900)
+    real = selfcal.write_record
+    monkeypatch.setattr(selfcal, "write_record", lambda rec, path=None: False if rec.get("phase") == "unanswered" else real(rec, path))
+    with pytest.raises(ScopeError, match="could not be rewritten"):
+        s.self_cal_finish()
+    assert record()[1]["phase"] == "sent"  # the mark failed
+    with pytest.raises(ScopeError, match="person at the instrument"):
+        s.self_cal_finish()
+    assert [c for _, c, _ in fake.selfcal_log] == ["*IDN?"]  # still just the one
+
+
+def test_the_cli_devices_command_is_gated_while_a_calibration_is_recorded(monkeypatch):
+    import siglent_sds2354xhd.transport as tr
+    from siglent_sds2354xhd.cli import main
+
+    calls = []
+    monkeypatch.setattr(tr, "list_usb", lambda: calls.append(1) or [])
+    assert main(["devices"]) == 0 and calls == [1]  # no calibration: it lists
+    fake, s = mk()
+    s.self_cal_start(**GO)
+    assert main(["devices"]) == 1 and calls == [1]  # recorded: refused, no descriptor read

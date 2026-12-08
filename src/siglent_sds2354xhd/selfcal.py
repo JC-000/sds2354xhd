@@ -32,12 +32,13 @@ import json
 import math
 import os
 import stat
+import subprocess
 import tempfile
 import time
 from typing import Any, Callable
 
 from .errors import InstrumentUnresponsive, NoReply, NotAllowed, ScopeError
-from .state import lock_path
+from .state import SharedState, lock_path
 
 COMMAND = ":SYSTem:SELFCal"  # a set with no argument and no reply. The `?` form is never sent.
 QUIET_S = 900.0  # the only figure proven on this unit: the scope answered again before this
@@ -51,6 +52,10 @@ MAX_BYTES = 4096
 ABSENT, OK, ODD = "absent", "ok", "odd"
 SENDING, SENT, UNANSWERED = "sending", "sent", "unanswered"
 PHASES = (SENDING, SENT, UNANSWERED)
+# (record path, started_at) of calibrations this process has already given up on: a second finish must not send another `*IDN?` even if
+# the record could not be rewritten as `unanswered`
+_NO_SECOND_IDN: set[tuple[str, float]] = set()
+_BOOT: list[str | None] = []
 
 INFERENCE = ("Completion is INFERRED from `*IDN?` answering again and an empty error queue; the scope was not asked for its "
              "calibration status (`:SYSTem:SELFCal?` was never sent: the guide blurs the command and query forms, and the query might "
@@ -58,6 +63,39 @@ INFERENCE = ("Completion is INFERRED from `*IDN?` answering again and an empty e
              "and it answers SCPI while that dialog is still up: the person at the instrument should look at the screen.")
 OWNER = ("Only the person at the instrument can release it: they must look at the scope's screen and confirm that it shows no "
          "calibration in progress (and may need to replug the USB cable or power-cycle first). Do not set owner_checked_screen yourself.")
+
+
+# ------------------------------------------------------------------------------------------------ clocks
+def monotonic() -> float:
+    """Monotonic seconds that keep counting while the host sleeps, where the platform has such a clock (Linux CLOCK_BOOTTIME; macOS
+    CLOCK_MONOTONIC, unlike `time.monotonic()` there, which stalls in sleep)."""
+    for name in ("CLOCK_BOOTTIME", "CLOCK_MONOTONIC"):
+        c = getattr(time, name, None)
+        if c is not None:
+            try:
+                return time.clock_gettime(c)
+            except OSError:
+                pass
+    return time.monotonic()
+
+
+def boot_id() -> str | None:
+    """An identifier of the current boot (Linux `boot_id`, macOS `kern.bootsessionuuid`; NOT `kern.boottime`, which the OS shifts when
+    the wall clock is set), or None where there is none. Monotonic readings are comparable only within one boot."""
+    if not _BOOT:
+        val = None
+        try:
+            with open("/proc/sys/kernel/random/boot_id") as f:
+                val = f.read().strip() or None
+        except OSError:
+            pass
+        if val is None:
+            try:
+                val = subprocess.run(["sysctl", "-n", "kern.bootsessionuuid"], capture_output=True, text=True, timeout=2).stdout.strip() or None
+            except (OSError, subprocess.SubprocessError):
+                val = None
+        _BOOT.append(val)
+    return _BOOT[0]
 
 
 # ------------------------------------------------------------------------------------------------ the record file
@@ -106,6 +144,8 @@ def read_record(path: str | None = None) -> tuple[str, dict[str, Any] | None]:
             return ODD, None
         idn = d.get("idn_sha")
         out["idn_sha"] = idn if isinstance(idn, str) else None
+        boot = d.get("boot")
+        out["boot"] = boot if isinstance(boot, str) else None
         return OK, out
     except (ValueError, KeyError, TypeError):
         return ODD, None
@@ -143,11 +183,19 @@ def write_record(rec: dict[str, Any], path: str | None = None) -> bool:
 
 
 def elapsed(rec: dict[str, Any], wall: float, mono: float) -> float:
-    """Seconds since the start, read conservatively: the smaller of the wall and the monotonic elapsed time (never negative)."""
+    """Seconds since the start, read conservatively: the smaller of the wall and the monotonic elapsed time (never negative). The
+    monotonic clock is believed only within the boot that made the record: a record written in another boot (different boot id) is
+    read by the wall clock alone, so a reboot cannot make the elapsed time look shorter than it is. Without a boot id on either side
+    the monotonic clock is believed unless it ran backwards. The monotonic clock counts through host sleep (`monotonic()`)."""
     w = wall - rec["started_at"]
     m = rec.get("started_mono")
-    if m is not None and mono >= m:
-        w = min(w, mono - m)
+    if m is not None:
+        recorded, current = rec.get("boot"), boot_id()
+        if recorded is not None and current is not None:
+            if recorded == current:
+                w = min(w, mono - m)
+        elif mono >= m:
+            w = min(w, mono - m)
     return max(0.0, w)
 
 
@@ -174,7 +222,7 @@ def gate() -> None:
     status, rec = read_record()
     if status == ABSENT:
         return
-    raise ScopeError(refusal(status, rec, elapsed(rec, time.time(), time.monotonic()) if rec else 0.0))
+    raise ScopeError(refusal(status, rec, elapsed(rec, time.time(), monotonic()) if rec else 0.0))
 
 
 def precheck_finish(wall: float, mono: float) -> None:
@@ -196,7 +244,7 @@ def clear_record(owner_checked_screen: bool = False, wall: float | None = None, 
     """Remove the record WITHOUT any USB traffic (no scope, no session). Needs `owner_checked_screen=True` (the person at the
     instrument has looked at the screen) and is refused while the calibration may still be running (before the deadline)."""
     wall = time.time() if wall is None else wall
-    mono = time.monotonic() if mono is None else mono
+    mono = monotonic() if mono is None else mono
     status, rec = read_record()
     if status == ABSENT:
         raise ScopeError(NOTHING)
@@ -204,6 +252,16 @@ def clear_record(owner_checked_screen: bool = False, wall: float | None = None, 
         raise NotAllowed("refused: clearing the record needs the person at the instrument to look at the scope's screen first and "
                          "pass owner_checked_screen=true (do not set it yourself). While a calibration may be running nothing "
                          "can clear it.")
+    if status == ODD:
+        # nothing can be read from it, so its age is taken from the file's last-modified time: not before MAX_DEADLINE_S have passed
+        try:
+            age = wall - os.lstat(record_path()).st_mtime
+        except OSError:
+            age = 0.0
+        if age < MAX_DEADLINE_S:
+            raise NotAllowed(f"refused: the record cannot be read and was last written {max(age, 0):.0f} s ago, so it may belong to a "
+                             f"calibration that is still running; nothing can clear it before {MAX_DEADLINE_S:.0f} s after it was written. "
+                             "Do not set owner_checked_screen yourself.")
     if status == OK and rec["phase"] in (SENDING, SENT):
         el = elapsed(rec, wall, mono)
         if el < rec["deadline_s"]:
@@ -213,7 +271,12 @@ def clear_record(owner_checked_screen: bool = False, wall: float | None = None, 
         os.unlink(record_path())
     except OSError as e:
         raise ScopeError(f"the record could not be removed ({e.strerror}): see docs/mcp-tools.md for the recovery") from e
-    return {"cleared": True, "usb_traffic": False,
+    marked = False
+    try:  # a calibration may have changed what the readings mean: the settle state must say "changed just now" (best effort; a failed
+        marked = SharedState().update(changed_at=wall)  # write is remembered per path and makes measurements unsettled anyway)
+    except Exception:  # noqa: BLE001
+        pass
+    return {"cleared": True, "usb_traffic": False, "settle_state_marked": marked,
             "note": "The record was removed without any USB traffic: the tools work again. Run sds_health_check next."}
 
 
@@ -264,7 +327,7 @@ class SelfCalMixin:
         idn = self.query("*IDN?").strip()
         wall, mono = self._clocks()
         rec = {"phase": SENDING, "started_at": wall, "started_mono": mono, "quiet_s": float(quiet_s), "deadline_s": float(deadline_s),
-               "idn_sha": hashlib.sha256(idn.encode()).hexdigest()[:16]}
+               "idn_sha": hashlib.sha256(idn.encode()).hexdigest()[:16], "boot": boot_id()}
         if not write_record(rec):  # BEFORE the command: a half-sent command must still gate the others
             raise ScopeError("self-calibration is refused: the record that makes every other tool wait could not be written and "
                              f"read back at {record_path()} (see docs/mcp-tools.md for the recovery)")
@@ -281,9 +344,9 @@ class SelfCalMixin:
             out["warning"] = warning
         return out
 
-    def _unanswered(self, rec: dict[str, Any]) -> None:
-        write_record({**{k: rec[k] for k in ("started_at", "quiet_s", "deadline_s")}, "started_mono": rec.get("started_mono"),
-                      "idn_sha": rec.get("idn_sha"), "phase": UNANSWERED})
+    def _unanswered(self, rec: dict[str, Any]) -> bool:
+        _NO_SECOND_IDN.add((record_path(), rec["started_at"]))  # even if the write below fails, this process sends no second `*IDN?`
+        return write_record({**rec, "phase": UNANSWERED})
 
     def self_cal_finish(self, clear: bool = False, owner_checked_screen: bool = False) -> dict[str, Any]:
         """Close a self-calibration out. `clear=true` only removes the record (no USB traffic) and needs the person at the instrument
@@ -300,6 +363,8 @@ class SelfCalMixin:
             raise ScopeError(NOTHING)
         if status == ODD or rec["phase"] == UNANSWERED:
             raise ScopeError(refusal(status, rec))  # no second `*IDN?`: the person at the instrument looks at the screen first
+        if (record_path(), rec["started_at"]) in _NO_SECOND_IDN:  # this process already gave up on it (and could not record that)
+            raise ScopeError(refusal(OK, {**rec, "phase": UNANSWERED}))
         wall, mono = self._clocks()
         el = elapsed(rec, wall, mono)
         if el < rec["quiet_s"]:
@@ -324,9 +389,11 @@ class SelfCalMixin:
         data = self.transport.read_patient(left2)
         waited = elapsed(rec, *self._clocks())
         if data is None:
-            self._unanswered(rec)
+            kept = self._unanswered(rec)
             raise ScopeError(f"the scope did not answer `*IDN?` within {waited:.0f} s of the start (the deadline was "
-                             f"{rec['deadline_s']:.0f} s). Nothing was aborted, cleared or retried. " + refusal(OK, {**rec, "phase": UNANSWERED}))
+                             f"{rec['deadline_s']:.0f} s). Nothing was aborted, cleared or retried. " + refusal(OK, {**rec, "phase": UNANSWERED})
+                             + ("" if kept else " (The record could not be rewritten as 'unanswered': this process will send no second "
+                                "`*IDN?`, but another process would not know.)"))
         text = data.decode("ascii", errors="replace").strip()
         sha = hashlib.sha256(text.encode()).hexdigest()[:16]
         # The reply must be THIS unit's identity: a USBTMC unit answers the current request with whatever is queued, so a stale reply

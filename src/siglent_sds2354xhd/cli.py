@@ -91,7 +91,10 @@ def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     try:
         if args.cmd == "devices":
+            from .selfcal import gate
             from .transport import list_usb
+
+            gate()  # listing reads USB descriptors: not while a self-calibration is recorded
 
             for d in list_usb():
                 print(f"serial={d.serial or '?'} bus={d.bus} address={d.address} product={d.product}")
