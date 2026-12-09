@@ -36,7 +36,7 @@ belong in `CLAUDE.local.md`, which is not committed.
   cursor matcher also catches the older `CRVA`/`CRMS`/`CRST`/`CRAU`/`CURSOR_` names.
   Five other off-feature value queries (DVM, counter, simple and advanced measurement
   value, edge level under trigger type PULSe) answered zeros and did not hang; the
-  never-tried ones (statistics, mask, search, history, decode results, a DVM/counter
+  never-tried ones (statistics with statistics off except P1 MEAN, mask, search, history, decode results with their feature off, a DVM/counter
   source channel that is off, edge level under other types) keep an automatic check.
   Never add raw queries beyond the allow-list in `safety.py`; if a scope stops
   answering, stop and tell the user (do not retry). Selecting an off channel as the

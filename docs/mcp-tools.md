@@ -33,7 +33,7 @@ setup or can do anything.
 | `sds_decode_state` | RO | Serial decode state per bus (settings only while a bus is on) |
 | `sds_decode` | change | Configure a decode bus (on/off, protocol, format, settings, list view); unverified setters are refused |
 | `sds_decode_result` | action | Decoded frames of a bus; refused unless decode, the bus and its source channels are on (a result query with decode off was never tried: an automatic precaution) |
-| `sds_math` | change | Math function F1-F4; operator-specific fields only while the function is on and has that operation |
+| `sds_math` | change | Math function F1-F4; `operation` ADD, FFT or FILTer only; what is read depends on the operation in force; operator-specific fields only while the function is on and has that operation |
 | `sds_measure_setup` | change | Measurement mode, thresholds, gate, strategy, statistics setup |
 | `sds_search` | change | Search on/off, mode and mode settings (read only while on) |
 | `sds_mask_test` | change | Mask test configuration |
@@ -43,12 +43,12 @@ setup or can do anything.
 | `sds_digital` | change | Digital channel configuration (no logic probe on this unit) |
 | `sds_counter_settings` / `sds_dvm_settings` | change | Counter (totalizer, statistics, level) and DVM (hold, alarm, auto range) extras; read only while on |
 | `sds_acquisition_extras` | change | Acquire mode and memory management; read-only sample rate and resolution |
-| `sds_measure_advanced` | change | Advanced measurement items P1-P12 (type, sources, on/off), statistics on/reset |
+| `sds_measure_advanced` | change | Advanced measurement items (verified: items 3 and 4, the fifteen types PKPK MAX MIN AMPL TOP BASE MEAN RMS FREQ PER RISE FALL PWID NWID DUTY, source1 C1 and C2, on/off, with statistics on or off; by extension, never sent: items 1, 2, 5-12 and source1 C3/C4; other types and `source2` are refused as unverified), statistics on/off and reset (measurement on, mode ADVanced; a reset only with statistics already on) |
 | `sds_measure_advanced_values` | action | Item values and statistics; the item is listed under `skipped` while measurement is off (the unit answers a meaningless 0, no hang); refused unless mode ADVanced, the item and its source channel are on |
-| `sds_cursors` | change | Cursor state and setup (mode, axis, sources, positions); changes need cursors on |
+| `sds_cursors` | change | Cursor state and setup; verified setters: on/off and the X positions in `MANual,X` (mode, axis, sources and Y are refused as unverified); positions need cursors on |
 | `sds_cursor_values` | action | Manual cursor X positions and deltas (`x1`, `x2`, `xdel`, `ixdel`); refused unless cursors are on, the mode reads `MANual,X` and source 1 is on. The driver reads `:CURSor?` before every cursor value query and sends nothing unless it answers ON (no confirmation). Never sends `MITem?` (every send hung the unit: four single sends, three with cursors off and one on) or `SOURce2?`. Verified with cursors on in `MANual,X` only (one unit); Y values are null (`***` there) |
 | `sds_reference` | change | Reference waveforms A-D: read, scale, position, label, save a channel into one |
-| `sds_mask_counts` / `sds_mask_create` | action / change | Pass/fail counts (mask test and source on); create the mask from the trace |
+| `sds_mask_counts` / `sds_mask_create` | action / change | Pass/fail counts as three integers plus the raw text (mask test and source on); create the mask from the trace (unverified, refused) |
 | `sds_search_results` | action | Event count and central event; search and source on |
 | `sds_history_frames` | action | Current frame, select a frame, acquisition timestamp; history on |
 | `sds_save_setup` / `sds_recall_setup` | destructive | Internal setup slots 1-10; `confirm=true` |
@@ -132,8 +132,10 @@ null with a note (the unit answers `***` in X mode). Every other mode is refused
 unverified. `sds_cursors` with no arguments never sends `:CURSor:SOURce2?` (it got no reply and
 `-200` in `MANual,X`, twice, and the unit stayed alive; the driver would call that a probable hang,
 as for any command), so `source2` is always null with a note. It reads source 1 only in `MANual,X`;
-in any other mode it reads the mode and nothing more, and says so in a note. The cursor setters stay
-unverified and refused.
+in any other mode it reads the mode and nothing more, and says so in a note. Of the cursor setters only
+`enabled` (on/off) and the X positions `x1`, `x2` were verified (one unit, 2026-12-09 13:22:40, `MANual,X`): after switching cursors
+on, `sds_cursors` reads the mode and sets positions only if it reads `MANual,X` (otherwise `positions_set` is false with a note);
+mode, axis, source and the Y positions stay unverified and are refused with nothing sent.
 Labels (`sds_set_channel` `label`, `sds_reference` `label_text`) are printable ASCII without `;`,
 `?`, `'` or `"`: the driver refuses them with nothing sent, because whether the firmware treats
 those inside a quoted string as separators or queries was never tested and must not be. File names
@@ -191,18 +193,38 @@ slope read RISing with search off and FALLing with search on), so features that 
 
 ## Value queries verified on this unit (exactly these)
 
-- `sds_measure_advanced_values`: item **P1 only**, one analog source that is on, no second source, mode ADVanced, measurement on; statistics: **MEAN only**, asked for after
-  a 2 s settle wait. Other items and statistics are refused as unverified.
-- `sds_search_results`: the event **count** in **EDGE** mode (the central event index and other modes are unverified).
+- `sds_measure_advanced_values`: any item that is on, one analog source that is on, no second source, mode ADVanced, measurement on, and an item **type** that was observed answering
+  (PKPK, OVSP, MAX, MIN, AMPL, TOP, BASE, MEAN, RMS, FREQ, PER, RISE, FALL, PWID, NWID, DUTY); statistics: **all six kinds** (CURRent, MEAN, MAXimum, MINimum, STDev, COUNt) with statistics on,
+  asked for after a 2 s settle wait. Values were read on items 1-4 only: **items 5-12 are allowed by extension, never queried**. With statistics off only **P1 MEAN** is asked, with P1 on and of type PKPK (read, not assumed)
+  (the unit answered the text `OFF`, observed once: reported as `statistics_off` with null values, not as a number). A value or statistic answered with `****` (not measurable on the current
+  signal, observed once) is null with a note. Other types and items with a second source are refused as unverified.
+- `sds_measure_advanced` (setters): **the fifteen types above except OVSP, source1 C1 and C2, item on/off, statistics on/off and reset**, with measurement on and mode ADVanced, the item setters observed with statistics
+  on and off (2026-12-09 13:57). **By extension, never sent: items 1, 2 and 5-12 as setters (P3 and P4 were set; the item number is numeric), source1 C3 and C4 (any of C1-C4 that is on).** A reset only with statistics already on
+  and not in the same call as a statistics switch; other types (OVSP and ALL were only read), `source2` and the style are refused as unverified with nothing sent.
+- Setters verified on 2026-12-09 13:38 and 13:57 (one unit; through the driver's own methods at 13:38, spellings are the driver's): `sds_trigger_config` pulse `source` and `tlower` (`tlower` is sent only under limit INNer
+  or GREATerthan, both observed applied; the tool reads the limit itself just before; under OUTer it is refused because it was accepted without error but not applied in one observation, under LESSthan because it was never sent; numeric
+  values other than 1.8e-4 and 1.5E-04 are by extension), slope `source`
+  (sources C1-C4 that are on; C3 and C4 by extension), UART `ttype` (RX and TX); `sds_math` `source1` on function 1 with the function on, allowed when the operation in force (read by the driver just before) is ADD or FFT (C3 and C4 by extension; other operations and functions 2-4 are refused);
+  the math `operation` setter takes only ADD, FFT and FILTer (the values that were set on this unit; the other 19 are refused with nothing sent);
+  `sds_decode` `list_view` D1 and OFF with decode and bus 1 on, also after this call's own `:DEC ON` and `:DEC:BUS1 ON` (stated extension; D2 and any other state refused). `sds_math` refuses settings while the function is off (the unit ignores them) and reads by operation in force: under ADD the generic fields; under FFT only operation, source1, label, label text and the fft_* fields
+  (with the function off only the operation; invert, position, scale and source2 are listed in `not_read`: `:FUNCtion1:INVert?` got no reply and -200 under FFT, the other three are TODO-VERIFY; the missed-reply rule is unchanged); under FILTer the operation and filter_*; under any other operation only the operation.
+- `sds_search_results`: the event **count** in **EDGE** mode, and with `include_event` the event index, verified with the acquisition **stopped**. It is refused while the acquisition runs and the
+  tool does not stop it: **the user must stop the acquisition first** (`sds_control stop`).
 - `sds_history_frames`: frame and time with history on and the acquisition **stopped**; the driver stops a running acquisition first and sets it running again (never after a missed reply, a transport error or an interrupt: it is then left stopped). The time
-  reply (`HH: MM: SS. uuuuuu`, spaces inside) is validated strictly and returned as `HH:MM:SS.uuuuuu`.
-- Not verified: mask counts, decode result, cursor values.
+  reply (`HH: MM: SS. uuuuuu`, spaces inside) is validated strictly and returned as `time` (`HH:MM:SS.uuuuuu`) and `time_raw`. Selecting a frame (1, 24 and 48 were set) is verified;
+  a read-back that differs from the request is reported in `notes`. `sds_history` `enabled` (ON stops the acquisition, OFF resumes it; the result carries a note saying so and no stop record is kept) is verified; `play` is not.
+- `sds_mask_counts`: the count with the mask test **on** (observed with operate off and on): `counts` is `{fail, pass, total}` as integers and `raw` the unit's text
+  `FAIL,n,PASS,n,TOTAL,n`; another shape comes back raw with a note. `sds_mask_test` `operate` is verified only with the mask test already on (the tool checks that the mask test is on but **cannot tell whether a mask exists**; one existed in the observation); mask creation is not verified.
+- `sds_decode_result`: bus **1**, protocol **UART**, number format **ASCii**, decode and the bus on, the acquisition **stopped** (the tool does not stop it: **the user must stop the acquisition first**). The raw text is kept in `result`;
+  `uart` (rx and tx characters as lists plus text) appears only when the reply has exactly the observed shape. Other buses, protocols, formats and a running acquisition are refused as unverified.
+- Not verified: the mask count and decode result with the feature off (never tried), cursor values in any mode but `MANual,X`.
 
 ## Decode: a side effect on the thresholds
 
 Switching decode, a bus and the UART protocol on rewrote the decode thresholds of bus 1 from 0.2 V to 0.041 V on an open input; switching back did not undo it. The IIC
-thresholds returned to 0.2 V after a factory default, the **UART thresholds stayed at 0.041 V**, and **no verified setter restores them** (the decode threshold setters are
-ignored while decode is off and were not verified with decode on). Decode and math verification covers bus 1 and F1 only.
+thresholds returned to 0.2 V after a factory default, the **UART thresholds stayed at 0.041 V**, and **no verified setter restored them while decode was off** (the decode threshold setters are
+ignored while decode is off). Since 2026-12-09 the UART `rxthreshold` and `txthreshold` of **bus 1** are verified with decode on (set to 1.65 V, one unit): setting the rx
+threshold also changed the tx threshold there (both sources were C1), and `sds_decode` says so in a note. Decode and math verification covers bus 1 and F1 only.
 
 ## Measurements after a change, acquisition settling, and other fixes from the function check
 

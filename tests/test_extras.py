@@ -57,8 +57,10 @@ def test_advanced_values_with_everything_on_and_statistics_gate():
     fake.generic[(("MEASURE", ""), ("ADVANCED", ""), ("P", "1"))] = "ON"
     out = s.advanced_values([1])
     assert out["values"]["P1"] == {"source": "C1", "value": 1.5}
-    with pytest.raises(NotAllowed, match="statistics"):
-        s.advanced_values([1], ["MEAN"])
+    # statistics off: P1 MEAN was observed answering the text OFF (2026-12-09), so it is sent and reported as statistics-off
+    out = s.advanced_values([1], ["MEAN"])
+    assert out["statistics"]["P1"] == {"MEAN": None} and out["statistics_off"] is True and not fake.wedged
+    assert any("switched off" in n for n in out["notes"])
     fake.state["MEASure:ADVanced:STATistics"] = True
     out = s.advanced_values([1], ["MEAN", "COUNt"])
     assert set(out["statistics"]["P1"]) == {"MEAN", "COUNt"} and not fake.wedged
@@ -175,11 +177,17 @@ def test_a_silent_non_cursor_query_with_minus_200_is_still_a_probable_hang():
     assert s.dead
 
 
-def test_cursor_config_refuses_changes_while_off_and_when_unverified():
+def test_cursor_config_refuses_unobserved_setters_and_changes_while_off():
     fake, s = mk()
-    with pytest.raises(NotAllowed, match="unverified"):
-        s.cursor_config(enabled=True)
-    s.allow_unverified = True
+    for kw in ({"mode": "MANual"}, {"axis": "X"}, {"source1": "C1"}, {"source2": "C1"}, {"y1": 0.1}, {"y2": 0.1},
+               {"enabled": True, "mode": "MANual"}, {"enabled": True, "x1": 1e-6, "y1": 0.0}):
+        with pytest.raises(NotAllowed, match="unverified"):
+            s.cursor_config(**kw)
+    assert fake.writes() == [] and fake.state["CURSor"] is False  # nothing sent, not even the switch-on
+    with pytest.raises(ScopeError, match="cursors are off"):
+        s.cursor_config(x1=-1e-6)  # verified setter, but cursors are off
+    assert fake.writes() == []
+    s.allow_unverified = True  # live-test mode: the old code paths
     with pytest.raises(ScopeError, match="cursors are off"):
         s.cursor_config(mode="MANual")
     s.cursor_config(enabled=True, mode="MANual", axis="X", source1="C1", x1=-1e-6)
@@ -274,10 +282,11 @@ def test_the_self_calibration_status_query_is_withheld_whatever_the_flags_and_se
     assert not any("SELFC" in c.upper() for c in fake.commands())
 
 
-def test_value_queries_are_refused_as_unverified_with_nothing_sent():
+def test_value_queries_that_were_not_observed_are_refused_as_unverified_with_nothing_sent():
     fake, s = mk()
     fake.state["MTESt"] = fake.state["SEARch"] = fake.state["CURSor"] = True
-    for call in (s.mask_counts, lambda: s.search_results(include_event=True), lambda: s.decode_result(1)):
+    fake.state["DECode"] = True
+    for call in (lambda: s.decode_result(2),):  # bus 2 was never queried
         with pytest.raises(NotAllowed, match="unverified on this firmware"):
             call()
     assert fake.commands() == []

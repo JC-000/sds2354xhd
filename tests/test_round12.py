@@ -22,21 +22,19 @@ def adv_ready(fake):
 
 
 # ------------------------------------------------------------ 2. gates equal the verified conditions
-def test_advanced_values_only_p1_and_mean_are_open():
+def test_advanced_values_statistics_all_six_kinds_are_open_for_an_observed_type():
     fake, s = mk()
     adv_ready(fake)
     assert s.advanced_values([1])["values"]["P1"]["value"] == 1.5
-    for items in (None, [2], [1, 2], []):
-        with pytest.raises(NotAllowed, match="other_items"):
-            s.advanced_values(items)
+    out = s.advanced_values(None)  # every item: those that are off are skipped, no refusal
+    assert "P1" in out["values"] and "P4" in out["skipped"]
     fake.state["MEASure:ADVanced:STATistics"] = True
     sleeps = []
     s.sleep = sleeps.append
     assert s.advanced_values([1], ["MEAN"])["statistics"]["P1"]["MEAN"] == 1.5
     assert 2.0 in sleeps  # the settle wait the live run used
-    for st in ("CURRent", "MAXimum", "MINimum", "STDev", "COUNt"):
-        with pytest.raises(NotAllowed, match="other_types"):
-            s.advanced_values([1], [st])
+    out = s.advanced_values([1], ["CURRent", "MAXimum", "MINimum", "STDev", "COUNt"])  # all six answered on P1 (12:53)
+    assert set(out["statistics"]["P1"]) == {"CURRent", "MAXimum", "MINimum", "STDev", "COUNt"} and not fake.wedged
 
 
 def test_advanced_item_with_a_second_source_or_a_function_source_is_refused():
@@ -172,7 +170,7 @@ def test_decode_protocols_other_than_uart_and_iic_are_refused_unsent():
 def test_advanced_value_refuses_an_item_whose_type_is_not_the_verified_one():
     fake, s = mk()
     adv_ready(fake)
-    fake.generic[(("MEASURE", ""), ("ADVANCED", ""), ("P", "1"), ("TYPE", ""))] = "MAX"
+    fake.generic[(("MEASURE", ""), ("ADVANCED", ""), ("P", "1"), ("TYPE", ""))] = "CMEAN"  # never observed
     with pytest.raises(NotAllowed, match="other_type"):
         s.advanced_values([1])
     assert not any(c.endswith("VAL?") for c in fake.commands())

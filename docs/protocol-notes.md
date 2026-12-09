@@ -196,8 +196,9 @@ enough. (Live-run logs of the three runs; not committed.)
   `:CURSor:X1?` -> `-6.50E-04`; `:CURSor:X2?` -> `5.00E-05`; `:CURSor:XDELta?` ->
   `7.00E-04`; `:CURSor:IXDelta?` -> `1.429E+03`; `:CURSor:Y1?`, `Y2?` and
   `YDELta?` -> `***` (not applicable in X mode). These six reads are verified in
-  that mode only; other modes (track, measure, manual Y and XY), the Y values and
-  every cursor setter were never tried.
+  that mode only; other modes (track, measure, manual Y and XY) and the Y values
+  were never tried. Of the cursor setters only on/off and the X positions were sent later the same day
+  (13:22:40, "Verified live on 2026-12-09"); mode, axis, source and Y were not.
   - **`:CURSor:SOURce2?` in `MANual,X`: no reply and `-200`, twice, and the unit
     stayed alive** (once through `sds_cursors` at 12:13:36, once alone at
     12:15:55; the clock kept counting, traces stayed live, the owner's keys
@@ -267,7 +268,9 @@ statistics, mask counts, search results, history frame and time, decode results,
 other edge-trigger fields under another type, `:TRIGger:EDGE:LEVel?` under a type
 other than EDGE and PULSe, and a DVM or counter reading whose source channel is
 off (whatever the feature state). Those keep an automatic check that refuses, worded
-as untested; they are precautions, not findings.
+as untested; they are precautions, not findings. (Since 2026-12-09, see "Verified live on 2026-12-09" below, the statistics
+query with statistics off was sent once, P1 MEAN, and answered the text `OFF`; mask counts, search event, history frame and time
+and the UART decode result were sent once each with their feature ON. The same queries with the feature OFF were still not sent.)
 
 When a missed reply is followed by silence on `*IDN?` for the whole patient
 check, or by a `-200` in the error queue (the signature observed on the real
@@ -450,6 +453,108 @@ on C1. Every setter was read back and restored; the final state matched the foun
   BYTE / start 0, `*ESE` 0, and that is the baseline.
 - **Screenshot:** `:PRIN? PNG` 1024 x 600 RGB PNG, about 20 kB, 1.8 s.
 
+## Verified live on 2026-12-09, 12:50-13:22 (history, advanced measurement, search event, mask test, UART decode, cursor setters)
+
+One unit, one observation per item (nothing here was repeated). Every command was sent alone, followed by an error-queue read, `*IDN?` and a
+trigger-status read: the unit was alive and the error queue empty after each one (probe log of the session, not committed: it holds the
+device serial and local paths). Times are host time. A status row gates a whole setter or field, so for each row marked verified the code
+allows only what was observed and refuses the rest as unverified (named in each item). docs/surface-status.md is generated from the table.
+
+- **History (12:50).** At the first line of the log (12:50:25) history was already ON (`:HISTory?` ON) with the acquisition `Stop`
+  (no command in the log switched it on). Sent:
+  `:HISTory:FRAMe 1`, `24`, `48` (12:50:25.646, 12:50:25.968, 12:50:26.294), each read back as set, each followed by `:HISTory:TIME?`
+  which answered `12: 49: 51. 583414`, `12: 49: 51. 709414` and `12: 49: 51. 839414`: the form is `HH: MM: SS. uuuuuu`, with a space after each colon and
+  after the point. `:HISTory OFF` (12:50:33.960) read back OFF, the status went to `Trig'd` (acquisition resumed, `:ACQ:NUMACq?` 35);
+  `:HISTory ON` (12:50:34.287) read back ON, the status went to `Stop`, the frame read 48 and the time `12: 50: 33. 280414` (the newest
+  frame); `:HISTory OFF` again (12:50:45.374): `Trig'd`. So switching history ON stops the acquisition and OFF resumes it.
+  A 20 000-point waveform fetch of C1 through `sds_waveform` with history ON and the acquisition stopped (12:50:41, start 990000, frame 48
+  selected) worked. Marked: `history.enable` (ON and OFF both sent), `history.frame` (numeric: the driver accepts any positive integer;
+  the unit had 48 frames and a larger number was never sent, so the tool reports a read-back that differs from the request). Not sent:
+  `:HISTory:PLAY`, and the frame or time queries with history OFF (the tool still refuses them).
+- **Advanced measurement (12:53, measurement ON, mode ADVanced, statistics ON, set at the panel).** Queries: `:MEAS:ADV:P1:STAT?` with
+  `MEAN` `3.5895833E+00`, `CURRent` `3.58542E+00`, `MAXimum` `3.60000E+00`, `MINimum` `3.58125E+00`, `STDev` `3.1670E-03` and `COUNt` `1.93E+02`
+  (12:53:29.192-.254, item P1 type PKPK); `:MEAS:ADV:P2:TYPE?` `OVSP`, `:P2:VAL?` `9.103E+00` and `:P2:STAT? MEAN` `9.10254E+00`
+  (12:53:43). Setters: `:MEAS:ADV:STATistics:RESet` (12:53:43.513; `:P1:STAT? COUNt` read `2E+00` after it), `:MEAS:ADV:P3:TYPE FREQ`
+  (12:53:43.939), `:P3:SOUR1 C2` (12:53:44.260), `:P3 ON` (12:53:44.577: `:P3:VAL?` `1.0000002E+03`, `:P3:STAT? MEAN` `1.000000200E+03`),
+  `:P3 OFF` (12:53:45.088), `:MEAS:ADV:STATistics OFF` (12:53:45.415) and `ON` (12:53:45.899), each read back. **With statistics OFF,
+  `:MEAS:ADV:P1:STAT? MEAN` answered the text `OFF`** (12:53:45.588; no hang). Marked: `advanced.statistics` (ON, OFF, RESet);
+  `advanced.config` (widened by the 13:37 run below); `query.advanced_value` and `query.advanced_statistics` (widened below); the statistics
+  query with statistics off, for P1 MEAN only. The code refuses (rows `advanced.config.other_types|source2`, `advanced.other_state`,
+  `advanced.statistics.reset_when_off`, `query.advanced_value.other_type`, `query.advanced_statistics.when_off`): `SOURce2`, `STYLe`, a setter
+  with measurement off or the mode not ADVanced, a reset with statistics off, any statistics query with statistics off other than P1 MEAN.
+- **Advanced measurement, 13:37:32-13:37:41 (one unit; measurement ON, mode ADVanced, statistics ON, a 1 kHz square wave on C2).** `:MEAS:ADV:P3:SOUR1 C2`
+  and `:P3 ON`, then `:MEAS:ADV:P3:TYPE <t>` was set and read back for fifteen types, in this order: PKPK, MAX, MIN, AMPL, TOP, BASE, MEAN, RMS, FREQ, PER,
+  RISE, FALL, PWID, NWID, DUTY (13:37:34.004-13:37:39.020); after each, `:P3:VAL?` and `:P3:STAT? MEAN` answered numbers (for example PKPK
+  `3.56250E+00`, FREQ `1.0000000E+03`, DUTY `4.9999E+01`), the error queue empty and the unit alive. With DUTY, the other five statistics answered on P3 as well
+  (CURRent `4.9999E+01`, MAXimum `4.9999E+01`, MINimum `4.9999E+01`, STDev `0.0000E+00`, COUNt `1E+00`, 13:37:39.052-.099). `:P3:SOUR1 C1` read back `C1`
+  (13:37:39.406) and its value then answered **`****`** (13:37:39.423): the input on C1 was a flat 3.3 V line and the type was DUTY, so a non-numeric
+  reply means "not measurable on this signal". Item 4: `:MEAS:ADV:P4?` `OFF` and `:P4:TYPE?` `ALL` (13:37:39.431-.444), then `TYPE FREQ`, `SOUR1 C2`, `P4 ON`
+  (13:37:39.759-40.378): value `9.99999928E+02`, MEAN `9.9999992754E+02` and COUNt `1E+00` answered; `P4 OFF` read back OFF (13:37:40.719-.728). Widened from this:
+  `advanced.config` allows any item number the driver validates (1-12; P3 and P4 were set), exactly those fifteen types as set values (OVSP and ALL were only
+  read: still refused as a set value), source1 any of C1-C4 that is on (C1 and C2 were set; C3 and C4 by extension, never sent); value and statistics reads
+  are allowed for any item that is on and whose type reads as one of the fifteen or PKPK/OVSP, all six statistics kinds, with statistics ON. A `****` (or `***`)
+  value or statistic is returned as null with a note. Still refused: other types (CMEAN, RISE20T80, ...), `SOURce2`, `STYLe`, other states, and every
+  statistics query with statistics off but P1 MEAN (with P1 on and of type PKPK, the type being read, not assumed). Not sent: types other than the fifteen, C3/C4 as an
+  advanced source, items 1, 2 and 5-12 as setters (allowed by extension), values and statistics of items 5-12 (allowed by extension). Of the 13:37 setters only the
+  `TYPE` writes on P3, `SOUR1 C1` and `P4 OFF` were read back; the other setters (`P3:SOUR1 C2`, `P3 ON`, `P3 OFF`, `P4:TYPE/SOUR1/ON`) were followed by value answers.
+- **Search event (12:54:07).** With search ON, mode EDGE and the acquisition stopped (`:TRIG:STOP` 12:54:07.189), `:SEARch:COUNt?` answered `2`
+  and `:SEARch:EVENt?` answered `1` (12:54:07.206). Marked: `query.search_event`. The code refuses it while the acquisition is running
+  (row `query.search_event.running`: never sent; the tool does not stop the acquisition) and in any mode other than EDGE (the count row).
+  Not sent: the event query with search OFF (still refused by the tool).
+- **Mask test (12:55, mask made and test switched on at the panel).** `:MTESt?` ON and `:MTESt:OPERate?` OFF at the first read (12:55:26), source `C1`,
+  type `ALL_IN`: `:MTESt:COUNt?` answered `FAIL,0,PASS,0,TOTAL,0` (12:55:26.404). `:MTESt:OPERate ON` (12:55:31.370) read back ON and the count read
+  `FAIL,0,PASS,38,TOTAL,38`; `:MTESt:OPERate OFF` (12:55:31.702) read back OFF and the count stayed `FAIL,0,PASS,38,TOTAL,38`; `:MTESt OFF` (12:55:37.235)
+  read back OFF. The reply shape is `FAIL,<n>,PASS,<n>,TOTAL,<n>`: `sds_mask_counts` returns the three integers in `counts` and the text in `raw`.
+  Marked: `query.mask_counts`; the `mtest` `operate` setter (ON and OFF, but only with the mask test already ON before the call: row
+  `mask_test.operate.other_state`). Not sent: `:MTESt ON` (switched on at the panel; the `mask_test.enable` row stays as an earlier session left it),
+  mask creation, `:MTESt:COUNt?` with the mask test OFF (the tool still refuses it), operate with the mask test OFF.
+- **UART decode, bus 1 (13:05-13:06, a real 9600 baud signal of the text "SDS2" on C1, format ASCii, decode ON, bus ON).** The UART rx threshold
+  setter with `1.65` (13:05:50): the read-back showed rx 1.65 AND tx 1.65, so setting rx also changed tx (both sources were C1); the tx threshold setter with
+  `1.65` then read back rx 1.65, tx 1.65. With the acquisition stopped, `:DEC:BUS1:RES?` (13:06:02) answered
+  `uart,rx,rx_err;\nS,;\nD,;\nS,;\n2,;\nuart,tx,tx_err;\nS,;\nD,;\nS,;\n2,;` (63 characters, the line feeds inside the reply). Marked:
+  `decode.uart` `rxthreshold` and `txthreshold` (bus 1 only, as the table already limits that group); `query.decode_result` for bus 1, UART, number
+  format ASCii and a stopped acquisition (rows `query.decode_result.other_bus|other_protocol|other_format|running` refuse the rest). `sds_decode_result` keeps the
+  raw text and adds `uart` (the rx and tx characters as lists, and their text) only when the reply has exactly that shape; anything else is returned raw with a
+  note. Not sent: the results of other protocols, bus 2, the result with decode or the bus OFF (the tool still refuses it).
+- **Cursor setters (13:22:40, `MANual,X`).** `:CURSor OFF` (13:22:40.384) read OFF; `:CURSor ON` (13:22:40.702) read ON and the mode still read `MANual,X`;
+  `:CURSor:X1 -2.00E-04` (13:22:41.029) read back `-2.00E-04`; `:CURSor:X2 3.00E-04` (13:22:41.351) read back `3.00E-04`; `:CURSor:XDELta?` `5.00E-04`;
+  `:CURSor OFF` again at 13:22:50. Marked: `cursor.enable` and `cursor.positions` (X1 and X2, numeric). After switching cursors ON, `sds_cursors` reads the mode and sets
+  positions only if it reads `MANual,X`; with cursors already ON it reads the mode first. Not sent, still refused with nothing sent (row `cursor.config`):
+  mode, axis, source and the Y setters. Every cursor read stays behind the `:CURSor?` gate and `:CURSor:MITem?` is never sent.
+
+- **Trigger, math and decode setters, 13:38:32-13:38:34 (one unit; sent through the driver's own `trigger_config`, `math_config` and `decode_config` with
+  `allow_unverified`, so the command spellings are the driver's for those fields, not quoted wire lines; each step was read back with an empty error queue, unit alive).**
+  Pulse trigger: `source` C1 then C2, `tlower` 1.8e-4 (read back 0.00018, limit INNer, tupper 0.00024). Slope trigger: `source` C2 then C1. UART trigger: `ttype` TX then RX.
+  Math F1 switched ON, operation ADD: `source1` C2 then C1. Decode ON with bus 1 ON: list view D1 then OFF (log lines 336-373). Marked: `trigger.pulse` `source` and
+  `tlower`, `trigger.slope` `source` (C3 and C4 by extension), `trigger.uart` `ttype` (the whole enum RX|TX), `function` `source1` (index rule: function 1 only; the tool also
+  refuses it under any operation but ADD and FFT, see the 13:57 entry), `decode.list_view` (D1 and OFF; D2 refused; allowed only with decode and bus 1 on). `tlower` was observed
+  under limit INNer here and under GREATerthan (not OUTer) at 13:57 (below). The list view is also allowed after this call's own `:DEC ON` and `:DEC:BUS1 ON` (stated extension).
+  Not sent: pulse and slope sources C3/C4, `source2` of a function, functions 2-4, a list view D2.
+- **Math, 13:27:17 and 13:27:37 (through the tool).** `operation` FFT sent while F1 was OFF was accepted and read back ADD (ignored): `sds_math` now refuses settings while the
+  function is off, before sending. With F1 ON, FFT was applied (13:27:37), but the read-back then sent `:FUNCtion1:INVert?`, which got no reply and `-200` with the unit alive
+  (clock, FFT trace and touch fine, health check clean at 13:29:46); the driver latched a probable hang, as it must. `sds_math` no longer reads invert, position, scale and
+  source2 under FFT (the guide gives the last three for arithmetic and algebra operations; TODO-VERIFY, only INVert was observed). Operation ADD set again with F1 ON (13:29:48) was applied.
+  (The 13:27:37 call itself ended in the probable-hang error; that FFT was applied is known from the owner's screen. FFT then ADD through the tool, each read back: 13:57:06-07, below.)
+- **Round 35 evidence, 13:57:01-13:57:07 (probe log; one unit; single-command probes of three open points).** (1) Measurement ON, mode ADVanced, **statistics OFF**
+  (`:MEAS:ADV:STATistics?` OFF): `:MEAS:ADV:P3:TYPE PKPK`, `:P3:SOUR1 C2` and `:P3 ON` each read back, `:P3:VAL?` answered `3.56042E+00`, then `:P3 OFF`; the unit alive.
+  So the advanced item setters are observed with statistics off as well as on; the row states both. (2) Pulse trigger lower limit: under limit **OUTer**
+  `:TRIGger:PULSe:TLOWer 1.0E-04` was accepted without error and read back `2.00E-09` (not applied; ONE observation); under **GREATerthan** `1.5E-04` read back `1.50E-04`
+  (applied); at 13:38 `1.8e-4` applied under INNer. `sds_trigger_config` therefore reads the limit itself (`:TRIG:PULS:LIM?`, or takes the `limit` of the same call) and
+  sends `tlower` under INNer and GREATerthan only; under OUTer it refuses (row `trigger.pulse.tlower.outer`, with this observation as its note), under LESSthan (never sent) and
+  when a different trigger type is selected in the same call without `limit` (the limit cannot be read first) it refuses as `trigger.pulse.tlower.other_limit`. (3) Math F1
+  ON, operation **FFT**: `:FUNCtion1:SOURce1?` answered `C1`; `:FUNCtion1:SOURce1 C2` read back `C2`, then `C1` was set; `:FUNCtion1:LABel?` answered `OFF`;
+  `:FUNCtion1:LABel:TEXT?` answered `"F1"`; then operation ADD (read back ADD) and F1 OFF. Consequences in `sds_math`: the read sends, per operation IN FORCE (read first, function
+  on or off alike): under **ADD** the generic fields (invert, label, label text, position, scale, source1, source2: all answered, many times); under **FFT** with the function
+  on, operation, source1, label, label text and the fft_* fields, and nothing else (invert got no reply and -200 at 13:27:37; position, scale and source2 were never asked
+  under FFT and are listed in `not_read`, TODO-VERIFY); under FFT with the function OFF only the operation (nothing was observed under FFT with it off: the choice is
+  deliberately stricter than the evidence needs); under **FILTer** the operation and the filter_* fields (the generic set was never read under it); under any other operation only the
+  operation. `source1` is allowed when the operation in force (read just before) is ADD or FFT, on function 1 with the function on; a call that changes the operation and
+  `source1` together applies the operation first, re-reads it and judges `source1` on that (and refuses before sending if the requested operation is neither). The `operation`
+  setter is narrowed to the values that were ever set: ADD, FFT (13:57:06-07 and 13:29:48) and FILTer (stage 4b, 2026-12-07 16:00:05, set and read back with F1 ON); the other 19
+  values are refused as `math.operation.other_values` before anything is sent. Allowed by extension and never sent: `source1` C3 and C4, `tlower` values other than 1.8e-4,
+  1.5E-04 (numeric), advanced items 1, 2 and 5-12 as setters and their values (numeric item number), history frames other than 1, 24 and 48, cursor X positions other than
+  -2e-4 and 3e-4, UART thresholds other than 1.65 V on bus 1.
+
 ## Not yet verified on hardware
 
 - TODO-VERIFY, the leftover record (docs/safety.md): it sends nothing, but what it assumes about the unit was not observed. (a) What
@@ -490,6 +595,7 @@ on C1. Every setter was read back and restored; the final state matched the foun
 - Measurement values with a real signal (only the open-input zeros were seen).
 - Why timebase writes are sometimes ignored (settling after autoset is the only hint).
 - Open (round 34, present before the cursor change): the raw write path passes any argument to `:TRIGger:EDGE:HOLDoff`, so it can send `:TRIG:EDGE:HOLD EVENts`, which was never sent on the edge trigger.
+- Open: the session-sync token can collide with the value just read from `*ESE` (seen as an intermittent test failure); a fix is to exclude the value found.
 - Open (round 34): prefixed forms such as `C1:CURS:MIT?` are not recognised by the cursor matcher; they are reachable only from library `Scope.query` (the raw path refuses them, no typed method builds them).
 
 ## Exercised only offline
@@ -556,13 +662,13 @@ did no harm).
 ## Implemented from the guide, not yet verified on hardware (status table: docs/surface-status.md)
 
 Everything below is refused by the tools until it has been sent live once (accepted, read back, health check):
-the setters of every spec-driven group except the twelve verified trigger fields; decode on/off, protocol and
-settings; math on/off and settings; measurement setup, advanced items and statistics; search, mask test, history,
-digital, counter and DVM settings; cursors; references; mask creation; storage (internal setup slots, local
+the setters of every spec-driven group except the verified fields; decode on/off, protocol and
+settings; math on/off and settings; measurement setup and advanced items and statistics beyond what "Verified live on 2026-12-09" lists; search, mask test, history,
+digital, counter and DVM settings beyond it; cursor mode, axis, sources and Y positions; references; mask creation; storage (internal setup slots, local
 waveform files); `:SYSTem:DATE` and `:SYSTem:TIME` (assumed `YYYYMMDD` and `HHMMSS`, the shapes of the replies;
-the guide's text for TIME says 8 digits); the generator (`C1:BSWV`, `C1:OUTP`). Value and result queries are
-gated and were not sent at all: advanced measurement values and statistics, mask counts, search count and event,
-history frame and time, decode results, cursor values in any mode other than `MANual,X` (in that mode MODE, SOURce1, X1, X2, XDELta and
+the guide's text for TIME says 8 digits); the generator (`C1:BSWV`, `C1:OUTP`). Value and result queries beyond those in "Verified live on 2026-12-09" are
+gated and were not sent at all: advanced measurement values of other items, types and statistics,
+the list view and other protocols' decode results, cursor values in any mode other than `MANual,X` (in that mode MODE, SOURce1, X1, X2, XDELta and
 IXDelta were read with cursors ON on 2026-12-09, one unit: see "The hang"; `MITem?` is never sent by any tool, in any cursor state, it hung
 the unit every time it was sent: four single sends, three with cursors off and one with cursors on, plus the 2026-12-07 sequence;
 `SOURce2?` is never sent either). TODO-VERIFY: every other cursor mode (the state read sends nothing more there); the driver's `:CURSor?` read before each cursor value query is the protection, and an
@@ -658,11 +764,12 @@ enables decode, a bus or a protocol. The IIC thresholds were left as they are (n
 
 With the feature on, in the matching mode and with the source channel on, on an open input, each followed by `*IDN?` and an empty error queue:
 - `:MEASure:ADVanced:P1:VALue?` -> `7.708E-04` (a number); `:MEASure:ADVanced:P1:STATistics? MEAN` -> `8.93229E-04` (a number, more digits; only MEAN was sent).
-- `:SEARch:COUNt?` -> `0` (an integer, EDGE mode). `:SEARch:EVENt?` was not sent (the guide defines it with the acquisition stopped; a flat trace may have no events).
+- `:SEARch:COUNt?` -> `0` (an integer, EDGE mode). `:SEARch:EVENt?` was not sent in that run (sent later, with a signal: see "Verified live on 2026-12-09").
 - `:HISTory:FRAMe?` -> an integer (acquisition stopped, history on); `:HISTory:TIME?` -> `HH: MM: SS. uuuuuu` with spaces after the colons (the driver strips them).
   `:TRIG:STOP` and `:TRIG:RUN` through the runner: the acquisition was running again afterwards (status Auto).
 - `:MTESt:COUNt?` was **not** sent: `:MTESt:OPERate ON` was accepted and ignored (read back OFF) even with mask test on, so its gate (operate on) could not be met. It needs a
-  mask (or a signal) first. Cursor values, decode result and `:SEARch:EVENt?` remain unverified.
+  mask (or a signal) first. (Cursor values, the UART decode result, `:SEARch:EVENt?` and the mask counts were sent in later runs: see "The hang" and
+  "Verified live on 2026-12-09".)
 - Setters accepted but ignored even with the feature on: `:MTESt:FUNCtion:FTH ON`, `:MTESt:OPERate ON`, the search PULSe and RUNT polarity; rejected with `-200`: `:MTESt:FUNCtion:COF ON`.
   These need a signal or a precondition not known yet.
 - FFT stage (F1 on, operation FFT, 14 fields, FILTer, back): no slowdown, health checks 4-16 ms.

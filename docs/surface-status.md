@@ -29,7 +29,7 @@ hung the instrument, or is the same setter as one that did (see the note); never
 | trigger.slope | llevel | verified |  |
 | trigger.slope | nreject | unverified |  |
 | trigger.slope | slope | verified |  |
-| trigger.slope | source | unverified |  |
+| trigger.slope | source | verified | verified: C2 then C1 set and read back (one unit, 2026-12-09 13:38:33); C3 and C4 by extension (never sent; the tool requires the channel to be on) |
 | trigger.slope | tlower | verified | accepted; clipped or ignored depending on limit mode and tupper |
 | trigger.slope | tupper | verified |  |
 | trigger.pulse | coupling | verified |  |
@@ -41,8 +41,8 @@ hung the instrument, or is the same setter as one that did (see the note); never
 | trigger.pulse | limit | verified |  |
 | trigger.pulse | nreject | verified |  |
 | trigger.pulse | polarity | verified |  |
-| trigger.pulse | source | unverified |  |
-| trigger.pulse | tlower | unverified |  |
+| trigger.pulse | source | verified | verified: C1 then C2 set and read back (one unit, 2026-12-09 13:38:32); C3 and C4 by extension (never sent; the tool requires the channel to be on) |
+| trigger.pulse | tlower | verified | verified numerically (one unit): 1.8e-4 under limit INNer (read back 0.00018, tupper 0.00024, 2026-12-09 13:38:32) and 1.5E-04 under limit GREATerthan (read back 1.50E-04, 13:57:05). Under OUTer it was accepted without error but NOT applied (1.0E-04 read back 2.00E-09, one observation, 13:57:04): refused (trigger.pulse.tlower.outer); under LESSthan never sent: refused (trigger.pulse.tlower.other_limit). sds_trigger_config reads the limit mode itself just before. Numeric values other than the ones above are by extension |
 | trigger.pulse | tupper | verified | accepted; the scope ignores it unless the limit mode uses it (read-back shows 2e-09) |
 | trigger.video | fcnt | unverified | accepted but read back unchanged (ignored in the found state, e.g. a custom-only setting): not verified |
 | trigger.video | field | verified |  |
@@ -189,7 +189,7 @@ hung the instrument, or is the same setter as one that did (see the note); never
 | trigger.uart | rxsource | verified_same_value | verified with a same-value write only |
 | trigger.uart | rxthreshold | verified_same_value | verified with a same-value write only |
 | trigger.uart | stop | verified_same_value | verified with a same-value write only |
-| trigger.uart | ttype | unverified |  |
+| trigger.uart | ttype | verified | verified, both values RX and TX set and read back (one unit, 2026-12-09 13:38:33) |
 | trigger.uart | txsource | unverified |  |
 | trigger.uart | txthreshold | verified_same_value | verified with a same-value write only |
 | trigger.lin | baud | verified_same_value | verified with a same-value write only |
@@ -273,10 +273,10 @@ hung the instrument, or is the same setter as one that did (see the note); never
 | decode.uart | idle | verified (index 1 only) |  |
 | decode.uart | parity | verified (index 1 only) |  |
 | decode.uart | rxsource | verified_same_value (index 1 only) | verified with a same-value write only |
-| decode.uart | rxthreshold | unverified | NOT verified: switching decode and the bus on and the protocol to UART rewrote the decode thresholds (0.2 V -> 0.041 V) and restoring the protocol did not undo it |
+| decode.uart | rxthreshold | verified (index 1 only) | verified on bus 1 UART with 1.65 V (one unit, 2026-12-09 13:05, decode and bus ON, both sources C1): setting the rx threshold ALSO changed the tx threshold (both read 1.65). Bus 2 is unverified |
 | decode.uart | stop | verified_same_value (index 1 only) | verified with a same-value write only |
 | decode.uart | txsource | verified_same_value (index 1 only) | verified with a same-value write only |
-| decode.uart | txthreshold | unverified | NOT verified: switching decode and the bus on and the protocol to UART rewrote the decode thresholds (0.2 V -> 0.041 V) and restoring the protocol did not undo it |
+| decode.uart | txthreshold | verified (index 1 only) | verified on bus 1 UART with 1.65 V (one unit, 2026-12-09 13:05, decode and bus ON, both sources C1): the read-back showed rx and tx both 1.65. Bus 2 is unverified |
 | decode.can | baud | unverified |  |
 | decode.can | source | unverified |  |
 | decode.can | threshold | unverified |  |
@@ -391,10 +391,10 @@ hung the instrument, or is the same setter as one that did (see the note); never
 | function | label_text | unverified |  |
 | function | maxhold_sweeps | unverified |  |
 | function | minhold_sweeps | unverified |  |
-| function | operation | verified (index 1 only) | verified (FFT, FILTer, ADD) only while the function is ON: ignored while it is off |
+| function | operation | verified (index 1 only) | verified for ADD, FFT and FILTer only (the only values ever set on this unit), only while the function is ON: ignored while it is off. FILTer: stage 4b, 2026-12-07 16:00:05 (set, read back, F1 ON). FFT and ADD with F1 ON: 2026-12-09 13:29:48 (ADD, with FFT shown on the unit's screen) and 13:57:06-13:57:07 (FFT then ADD, each read back). The tool refuses every other value (math.operation.other_values), and reads the generic fields (invert, position, scale, source2, label, label text, source1) under ADD; under FFT with the function on it reads only the operation, source1, label, label text and the fft_* fields |
 | function | position | unverified |  |
 | function | scale | unverified |  |
-| function | source1 | unverified |  |
+| function | source1 | verified (index 1 only) | verified on function 1 only (the index rule), function ON, operation ADD (C2 then C1 set and read back, one unit, 2026-12-09 13:38:33) and operation FFT (C2 read back, then C1, 13:57:06-13:57:07); channels C3 and C4 by extension (never sent). The tool reads the operation IN FORCE just before and refuses the setter unless it is ADD or FFT (math.source1.other_operation), and while the function is off |
 | function | source2 | unverified |  |
 | measure | astrategy | verified |  |
 | measure | astrategy_base | unverified |  |
@@ -408,8 +408,8 @@ hung the instrument, or is the same setter as one that did (see the note); never
 | measure | threshold_type | verified |  |
 | measure | threshold_absolute | unverified |  |
 | measure | threshold_percent | unverified |  |
-| measure.adv | statistics | unverified |  |
-| measure.adv | style | unverified |  |
+| measure.adv | statistics | verified | verified ON and OFF (one unit, 2026-12-09 12:53), measurement ON and mode ADVanced only: sds_measure_advanced sends it through the `statistics` argument and refuses it in any other state |
+| measure.adv | style | unverified | NOT verified: :MEASure:ADVanced:STYLe was never sent |
 | display | axis | verified |  |
 | display | axis_mode | verified |  |
 | display | axis_position | verified |  |
@@ -430,7 +430,7 @@ hung the instrument, or is the same setter as one that did (see the note); never
 | mtest | function_fth | unverified | accepted but read back unchanged EVEN with the feature on: not verified |
 | mtest | function_sof | verified |  |
 | mtest | idisplay | verified | accepted, read back unchanged (ignored while mask test is off): not verified |
-| mtest | operate | unverified |  |
+| mtest | operate | verified | verified ON and OFF (one unit, 2026-12-09 12:55:31) with the mask test already ON and a mask made at the panel; sds_mask_test refuses it unless the mask test reads ON before the call and is not switched in the same call |
 | mtest | reset | unverified |  |
 | mtest | source | verified_same_value | verified with a same-value write only (C1) |
 | mtest | type | verified |  |
@@ -477,20 +477,31 @@ hung the instrument, or is the same setter as one that did (see the note); never
 | decode.enable | verified | :DECode ON|OFF and :DECode:BUS1 ON|OFF (BUS 1 ONLY): accepted, read back; NOTE it rewrote the decode thresholds (see decode.uart) |
 | decode.protocol.other_values | unverified | :DECode:BUS<n>:PROTocol with a protocol other than UART or IIC: never sent |
 | decode.enable.other_bus | unverified | :DECode:BUS2 ON|OFF: never sent |
-| decode.list_view | unverified | :DECode:LIST OFF|D1|D2 |
+| decode.list_view | verified | :DECode:LIST D1 then OFF (one unit, 2026-12-09 13:38:34, decode ON and bus 1 ON; through the driver's own decode_config with allow_unverified, so the command spelling is the driver's, not a quoted wire line): each read back, error queue empty, unit alive. D2 was never set |
+| decode.list_view.d2 | unverified | :DECode:LIST D2: never set |
+| decode.list_view.other_state | unverified | :DECode:LIST with decode off, bus 1 off or for another bus: never set (observed with decode and bus 1 ON) |
+| math.source1.other_operation | unverified | :FUNCtion<x>:SOURce1 with an operation IN FORCE (read by the driver just before) other than ADD or FFT: never set (observed on F1 with the function ON, under ADD 2026-12-09 13:38:33 and under FFT 13:57:06-13:57:07) |
+| math.operation.other_values | unverified | :FUNCtion<x>:OPERation with a value other than ADD, FFT or FILTer: never set (the other 19 values of the guide were never sent to this unit) |
 | math.enable | verified | :FUNCtion1 ON|OFF (F1 ONLY): accepted, read back |
 | math.enable.other_function | unverified | :FUNCtion2-4 ON|OFF: never sent |
 | mask_test.enable | verified | :MTESt ON|OFF: accepted, read back |
-| history.enable | unverified | :HISTory ON|OFF |
+| history.enable | verified | :HISTory ON (once) and :HISTory OFF (twice) (one unit, 2026-12-09 12:50), each read back, error queue empty, unit alive. ON stops the acquisition (status Stop, the newest frames are shown); OFF resumes it (status Trig'd) |
 | digital.enable | unverified | :DIGital ON|OFF |
 | search.enable | verified | :SEARch ON|OFF: accepted, read back |
-| advanced.config | unverified | :MEASure:ADVanced:P<n> and its TYPE/SOURce1/SOURce2 |
-| advanced.statistics | unverified | :MEASure:ADVanced:STATistics ON|OFF and :RESet |
-| cursor.config | unverified | :CURSor ON|OFF, :MODE, :SOURce1/2, :X1.. (tested last) |
+| advanced.config | verified | NARROW (one unit, 2026-12-09, measurement ON, mode ADVanced): with statistics ON, 12:53 item P3 TYPE FREQ, SOURce1 C2, ON and OFF (the item's value and statistics answered); 13:37:32-13:37:41 P3 TYPE set and read back for PKPK, MAX, MIN, AMPL, TOP, BASE, MEAN, RMS, FREQ, PER, RISE, FALL, PWID, NWID and DUTY, P3 SOURce1 C1 (read back) and C2, P3 ON and OFF, and P4 TYPE FREQ, SOURce1 C2, ON and OFF (P4 OFF read back; the other items were followed by a value answering, not by a read-back of the setting); with statistics OFF (13:57:01-13:57:03) P3 TYPE PKPK, SOURce1 C2 and ON each read back, :P3:VAL? answered a number, then P3 OFF; unit alive and error queue empty throughout. By extension, never sent: items 1, 2 and 5-12 as setters (the item number is numeric, the driver allows 1-12), source1 C3 and C4 (any of C1-C4 that is on), types only the fifteen above (see the advanced.config.* rows) |
+| advanced.config.other_types | unverified | an item type other than the fifteen set on 2026-12-09 13:37 (for example OVSP, which was only read, or ALL): never set |
+| advanced.config.source2 | unverified | :MEASure:ADVanced:P<n>:SOURce2: never sent |
+| advanced.other_state | unverified | an advanced-measurement or statistics setter with measurement off or the mode not ADVanced: never sent |
+| advanced.statistics | verified | :MEASure:ADVanced:STATistics ON, OFF and :STATistics:RESet (one unit, 2026-12-09 12:53, measurement ON, mode ADVanced, statistics ON before the reset): each read back or followed by a count, unit alive, error queue empty |
+| advanced.statistics.reset_when_off | unverified | :MEASure:ADVanced:STATistics:RESet with statistics off, or in the same call as a statistics switch: never sent (observed only with statistics already ON for a while) |
+| cursor.enable | verified | :CURSor OFF and :CURSor ON (one unit, 2026-12-09 13:22:40), read back; after ON the mode still read `MANual,X`; unit alive, error queue empty |
+| cursor.positions | verified | X positions in `MANual,X` only (one unit, 2026-12-09 13:22:41): `:CURSor:X1 -2.00E-04` and `:CURSor:X2 3.00E-04` read back, `:CURSor:XDELta?` 5.00E-04; unit alive. The tool sets them only after reading the mode `MANual,X` with cursors ON |
+| cursor.config | unverified | :CURSor:MODE, :AXIS, :SOURce1/2 and the Y positions (:Y1, :Y2): never sent |
 | reference.config | unverified | :REF<r>:LABel/:DATA:SCALe/:POSition |
 | reference.save | unverified | :REF<r>:DATA SAVE,<source> |
 | mask_test.create | unverified | :MTESt:MASK:CREate <x>,<y> |
-| history.frame | unverified | :HISTory:FRAMe <n> |
+| mask_test.operate.other_state | unverified | :MTESt:OPERate with the mask test off, with the mask test switched on in the same call, or together with other mask test settings in the same call: never sent (observed alone, with the mask test already ON, switched on at the panel) |
+| history.frame | verified | :HISTory:FRAMe 1, 24 and 48 (one unit, 2026-12-09 12:50), each read back and each followed by its own :HISTory:TIME?, history ON, acquisition stopped. Numeric: the driver accepts any positive integer; the unit had 48 frames and a frame above that was never sent |
 | storage.save_setup | unverified | :SAVE:SETup INTernal,<n> |
 | storage.recall_setup | unverified | :RECall:SETup INTernal,<n> |
 | storage.save_waveform | unverified | :SAVE:BINary/CSV/REFerence to the internal local path |
@@ -506,18 +517,24 @@ hung the instrument, or is the same setter as one that did (see the note); never
 | dvm.config | unverified | :DVM extras: hold, alarm, autorange |
 | wavegen.config | unverified | C1:BSWV waveform, frequency, amplitude, offset |
 | wavegen.output | unverified | C1:OUTP ON|OFF (any state, including OFF); needs confirm_output_load to switch on |
-| query.advanced_value | verified | :MEASure:ADVanced:P<n>:VALue? answered a number in NR3 form (7.708E-04 on an open input) with measurement on, ADVanced mode, item on, source on |
-| query.advanced_value.other_items | unverified | items other than P1, or all items: never queried |
-| query.advanced_value.other_type | unverified | an item whose measurement type is not PKPK: never queried |
+| query.advanced_value | verified | :MEASure:ADVanced:P<n>:VALue? answered a number in NR3 form (7.708E-04 on an open input) with measurement on, ADVanced mode, item on, source on; 2026-12-09 13:37 a number for each of the fifteen types on P3 and for FREQ on P4; a flat input (C1, type DUTY) answered `****`, returned as null with a note. Values were read on items 1-4 only; items 5-12 (and their :TYPE?, :SOUR1?, :SOUR2? state reads) are allowed by extension, never queried |
+| query.advanced_value.other_type | unverified | an item whose measurement type is none of PKPK, OVSP, MAX, MIN, AMPL, TOP, BASE, MEAN, RMS, FREQ, PER, RISE, FALL, PWID, NWID, DUTY (observed 2026-12-09: P3, P4 and P1/P2 at the panel): never queried |
 | query.advanced_value.with_source2 | unverified | an item with a second source: never queried |
-| query.advanced_statistics.other_types | unverified | CURRent, MAXimum, MINimum, STDev, COUNt: never sent (only MEAN) |
+| query.advanced_statistics.when_off | unverified | :MEASure:ADVanced:P<n>:STATistics? with statistics off, for anything but P1 MEAN with P1 ON and of type PKPK: never sent (P1 MEAN answered the text OFF with P1 PKPK, 2026-12-09 12:53, one observation) |
+| trigger.pulse.tlower.outer | unverified | :TRIGger:PULSe:TLOWer under limit OUTer: accepted without error but NOT applied in one observation (2026-12-09 13:57:04, 1.0E-04 read back 2.00E-09): refused |
+| trigger.pulse.tlower.other_limit | unverified | :TRIGger:PULSe:TLOWer under limit LESSthan, or when the limit mode cannot be established before sending (a different trigger type selected in the same call without `limit`): never sent. Observed applied under INNer (13:38:32, 1.8e-4) and GREATerthan (13:57:05, 1.5E-04) |
 | query.search_count.other_modes | unverified | :SEARch:COUNt? in a mode other than EDGE: never sent |
-| query.advanced_statistics | verified | :MEASure:ADVanced:P<n>:STATistics? MEAN answered a number with more digits (8.93229E-04); other types not sent |
+| query.advanced_statistics | verified | :MEASure:ADVanced:P<n>:STATistics? MEAN answered a number with more digits (8.93229E-04); 2026-12-09 12:53: MEAN on P1, P2, P3 and CURRent, MAXimum, MINimum, STDev, COUNt on P1 (PKPK) answered numbers; 13:37: MEAN for each of the fifteen types on P3, all six kinds on P3 (DUTY), MEAN and COUNt on P4 (FREQ); with statistics OFF, MEAN on P1 answered the text OFF (no hang) |
 | query.cursor_values | verified | with cursors ON in mode `MANual,X` only (one unit, 2026-12-09): :CURSor:MODE?, SOURce1?, X1?, X2?, XDELta?, IXDelta? each answered once with the unit alive and the error queue empty. Y1?/Y2?/YDELta? answered `***` (not applicable in X mode; the tool returns null). Every cursor value query is preceded by an automatic `:CURSor?` read and not sent unless it answers ON |
 | query.cursor_values.other_modes | unverified | cursor value queries in any mode other than `MANual,X` (track, measure, Y and XY manual), and :CURSor:SOURce2? in any mode (no reply and -200 in MANual,X, the unit stayed alive): never observed answering, and no tool sends them (in any other mode the state read sends only the mode, and the value read is refused after the mode read). :CURSor:MITem? is not in this list: every send hung the unit (four single sends, three with cursors off and one with cursors ON in MANual,X, plus the 2026-12-07 sequence) and it is never sent by any path, set form included |
-| query.mask_counts | unverified | :MTESt:COUNt? |
+| query.mask_counts | verified | :MTESt:COUNt? with the mask test ON (one unit, 2026-12-09 12:55; the mask was made and the test switched on at the panel) answered `FAIL,0,PASS,0,TOTAL,0` with operate OFF and `FAIL,0,PASS,38,TOTAL,38` after :MTESt:OPERate ON (and again after OFF). With the mask test OFF it was NOT sent |
 | query.search_count | verified | :SEARch:COUNt? answered an integer (0 on an open input) with search on, EDGE mode, source on |
-| query.search_event | unverified | :SEARch:EVENt?: the guide defines it with the acquisition stopped; a flat trace may have no events (needs a signal) |
+| query.search_event | verified | :SEARch:EVENt? answered `1` (count 2) with search ON, mode EDGE and the acquisition STOPPED (one unit, 2026-12-09 12:54:07) |
+| query.search_event.running | unverified | :SEARch:EVENt? with the acquisition running: never sent (the guide defines it with the acquisition stopped) |
 | query.history_frame | verified | :HISTory:FRAMe? answered an integer with history on and the acquisition stopped |
 | query.history_time | verified | :HISTory:TIME? answered `HH: MM: SS. uuuuuu` WITH spaces after the colons; the driver strips them |
-| query.decode_result | unverified | :DECode:BUS<n>:RESult? |
+| query.decode_result | verified | :DECode:BUS1:RESult? (one unit, 2026-12-09 13:06): UART on bus 1, format ASCii, 9600 baud, source C1, decode ON, bus ON, acquisition stopped, a real signal sending "SDS2"; answered `uart,rx,rx_err;` and `uart,tx,tx_err;` blocks with one `<char>,;` record per character. The code allows exactly that state (see the query.decode_result.* rows) |
+| query.decode_result.other_bus | unverified | :DECode:BUS2:RESult?: never sent |
+| query.decode_result.other_protocol | unverified | :DECode:BUS<n>:RESult? for a protocol other than UART: never sent |
+| query.decode_result.other_format | unverified | :DECode:BUS<n>:RESult? with a number format other than ASCii: never sent |
+| query.decode_result.running | unverified | :DECode:BUS<n>:RESult? with the acquisition running: never sent (the observed query was made with it stopped) |

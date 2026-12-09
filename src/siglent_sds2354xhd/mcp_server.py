@@ -499,7 +499,9 @@ async def sds_trigger_config(
     LIN, CAN, FlexRay, CAN FD, I2S, SENT). With no arguments it reads the current type's settings (only the
     fields of the type in force are queried). Giving `type` selects it first. Sources must be channels that
     are on. Returns the settings read back, with notes where the scope clipped or ignored a value (for
-    example pulse times depend on the limit mode). Only settings verified on this unit can be changed; the
+    example pulse times depend on the limit mode). The pulse trigger `tlower` is changed only under limit INNer or GREATerthan (both
+    observed applied): the tool reads the limit mode itself just before (or takes the `limit` of the same call); under OUTer it is
+    refused (accepted without error but not applied in one observation) and under LESSthan (never sent). Only settings verified on this unit can be changed; the
     list-valued pattern input setter hung the instrument; the delay source setter takes the same list, was
     never sent, and is denied by analogy. Neither is ever sent."""
     return await _run(lambda s: s.trigger_config(type=type, settings=settings, frequency=frequency))
@@ -530,7 +532,10 @@ async def sds_decode(
     only possible for settings verified on this unit (docs/surface-status.md); until then this tool reports
     them as unverified and sends nothing. Side effect seen on this unit: enabling decode, a bus and the UART protocol
     rewrote the decode thresholds (0.2 V to 0.041 V on an open input) and switching back did not undo it; the result
-    carries a note and the thresholds read back, check them. Setters of decode settings are ignored while decode is off."""
+    carries a note and the thresholds read back, check them. Setters of decode settings are ignored while decode is off.
+    The UART rx and tx thresholds of bus 1 were set live (2026-12-09, one unit): setting the rx threshold also changed the
+    tx threshold there (both sources were C1), so check both. The event list view D1 and OFF were set live (2026-12-09 13:38:34) with decode
+    and bus 1 on and are allowed only in that state; D2 and bus 2 stay unverified."""
     return await _run(lambda s: s.decode_config(bus, enabled=enabled, protocol=protocol, format=format,
                                                 settings=settings, list_view=list_view,
                                                 decode_enabled=decode_enabled))
@@ -542,8 +547,11 @@ mcp.tool(annotations=SAFE_CHANGE)(sds_decode)
 
 @mcp.tool(annotations=ACTION)
 async def sds_decode_result(bus: Literal[1, 2], max_chars: int = Field(default=4000, ge=100, le=20000)) -> dict[str, Any]:
-    """The decoded frames of a bus, as text (cut at max_chars). Refused unless decode is on, the bus is on and
-    every channel the protocol reads is on (a result query with decode off was never tried: an automatic precaution)."""
+    """The decoded frames of a bus, as text (cut at max_chars) and, for UART in the shape observed once (one unit, 2026-12-09),
+    `uart`: the rx and tx characters as lists plus their text; any other shape comes back raw with a note. Verified for bus 1,
+    protocol UART, number format ASCii and a STOPPED acquisition (this tool does not stop it): anything else is refused as
+    unverified. Also refused unless decode is on, the bus is on and every channel the protocol reads is on (a result query with
+    decode off was never tried: an automatic precaution)."""
     return await _run(lambda s: s.decode_result(bus, max_chars=max_chars))
 
 
@@ -567,7 +575,9 @@ _area_tool("sds_mask_test", "mask_test", ["mtest"],
            "Mask test configuration: on/off, source, mask type (pass/fail rule), run state, stop-on-fail and "
            "buzzer options. Returns the settings read back.", True)
 _area_tool("sds_history", "history", ["history"],
-           "History (waveform recording) on/off, play direction and interval. Settings are read only while history is on.", True)
+           "History (waveform recording) on/off, play direction and interval. Settings are read only while history is on. "
+           "Switching history ON stops the acquisition and OFF resumes it (observed: ON once, OFF twice, one unit, 2026-12-09); play "
+           "is unverified. Frame and time: sds_history_frames.", True)
 _area_tool("sds_digital", "digital", ["digital"],
            "Digital (MSO) channels: on/off and settings, read only while on. This unit has no logic probe, so only "
            "configuration is meaningful.", True)
@@ -589,7 +599,17 @@ async def sds_math(
     """Math function F1-F4 (operators, FFT, filter, integrate, differentiate, ...): read or change. Settings that
     belong to an operator (fft_*, filter_*, integrate_*, ...) are read and written only while the function is
     on and has that operation; set `operation` first. The filter frequency queries are never sent otherwise
-    (they answered -200)."""
+    (they answered -200). Settings are refused (nothing sent) while the function is off, because the unit ignores them then: switch it
+    on (`enabled=true`, alone or in the same call). `operation` accepts only ADD, FFT and FILTer, the values ever set on this unit; the
+    other values are refused with nothing sent. The read-back depends on the operation in force (read first, whether the function is on
+    or off): under ADD the generic fields (invert, label, label text, position, scale, source1, source2); under FFT only operation,
+    source1, label and label text (observed under FFT, function on) plus the fft_* fields, and with the function off only the operation
+    (invert got no reply and -200 under FFT, 2026-12-09 13:27:37; position, scale and source2 are not read under FFT: TODO-VERIFY); under
+    FILTer the operation and the filter_* fields; under any other operation only the operation. `not_read` lists what was left out.
+    `source1` is verified on function 1 with the function on under operation ADD (C1 and C2 set) and under FFT (C2 and C1 set, 2026-12-09
+    13:57); C3 and C4 are allowed by extension, never sent. The tool reads the operation in force just before and refuses `source1`
+    under any other operation (nothing sent); in a call that also changes the operation, the operation is applied first, re-read, and
+    `source1` is judged on what is then read."""
     return await _run(lambda s: s.math_config(function, settings=settings, enabled=enabled))
 
 
@@ -611,27 +631,37 @@ _area_tool("sds_acquisition_extras", "acquire_extra", ["acquire"],
 # ---------------------------------------------------- the rest of the surface (extras.py)
 @mcp.tool(annotations=SAFE_CHANGE)
 async def sds_measure_advanced(
-    items: list[dict[str, Any]] | None = Field(default=None, description='Items to set, e.g. [{"item": 1, "type": "PKPK", "source1": "C1", "enabled": true}] (items 1-12; sources must be channels that are on)'),
+    items: list[dict[str, Any]] | None = Field(default=None, description='Items to set, e.g. [{"item": 3, "type": "FREQ", "source1": "C2", "enabled": true}] (item numbers 1-12; types: PKPK MAX MIN AMPL TOP BASE MEAN RMS FREQ PER RISE FALL PWID NWID DUTY only; source1 C1-C4 that is on, C3 and C4 by extension; source2 refused)'),
     statistics: bool | None = None,
     reset_statistics: bool = False,
     settings: dict[str, Any] | None = Field(default=None, description="Advanced-measurement style / statistics settings"),
 ) -> dict[str, Any]:
     """Advanced measurement setup (mode ADVanced): read the items and statistics state, or configure item type,
-    sources and on/off, statistics on/off and reset. Values are read with sds_measure_advanced_values."""
+    sources and on/off, statistics on/off and reset. Values are read with sds_measure_advanced_values. Verified on one unit
+    (2026-12-09): items 3 and 4 were set, so any item 1-12 is allowed; the fifteen types PKPK, MAX, MIN, AMPL, TOP, BASE, MEAN, RMS,
+    FREQ, PER, RISE, FALL, PWID, NWID, DUTY; source1 C1 and C2 were set, any of C1-C4 that is on is allowed (C3 and C4 by extension);
+    item on/off, statistics on/off and reset, with measurement ON and mode ADVanced; the item setters were observed with statistics ON
+    and also OFF (2026-12-09 13:57: TYPE, SOUR1 and ON each read back). By extension, never sent: items 1, 2 and 5-12, source1 C3 and C4.
+    A reset only with statistics already on and not in the same call as a statistics switch. Other types (OVSP and ALL were only read),
+    source2, the style and any other state are refused as unverified with nothing sent."""
     return await _run(lambda s: s.advanced_config(items, statistics, reset_statistics, settings)
                       if (items or statistics is not None or reset_statistics or settings) else s.advanced_state())  # reads items 1, 2, 12
 
 
 @mcp.tool(annotations=ACTION)
 async def sds_measure_advanced_values(
-    items: list[int] = Field(default_factory=lambda: [1], description="Only item 1 is verified on this unit; other items are refused as unverified"),
-    stats: list[str] | None = Field(default=None, description="Only MEAN is verified; CURRent MAXimum MINimum STDev COUNt are refused as unverified"),
+    items: list[int] = Field(default_factory=lambda: [1], description="Items 1-12; an item must be on and of a type that was observed answering (see the description), otherwise it is refused as unverified"),
+    stats: list[str] | None = Field(default=None, description="CURRent MEAN MAXimum MINimum STDev COUNt are all verified, with statistics on; with statistics off only P1 MEAN is asked"),
 ) -> dict[str, Any]:
-    """Value of advanced measurement item P1 (and optionally its MEAN statistic), asked for only while measurement is on (with it
+    """Value of advanced measurement items (and optionally statistics), asked for only while measurement is on (with it
     off the item is reported under `skipped`: the unit answers a meaningless 0, no hang), in ADVanced mode, with the item on, ONE
-    analog source that is on and no second source (otherwise refused, the state this query was verified in). Other items, items
-    with a second source and the other statistics are refused as unverified. Statistics
-    need statistics switched on and are asked for after a 2 s settle wait."""
+    analog source that is on, no second source and an item type that was observed answering (PKPK, OVSP, MAX, MIN, AMPL, TOP, BASE,
+    MEAN, RMS, FREQ, PER, RISE, FALL, PWID, NWID, DUTY; one unit, 2026-12-09). Other types and items with a second source are refused
+    as unverified. A value or statistic the unit answers with `****` (not measurable on the signal, e.g. a duty cycle on a flat
+    input) is null with a note. Values were read on items 1-4 only: items 5-12 are allowed by extension, never queried. With
+    statistics switched off the unit answered the text OFF to P1 MEAN with P1 of type PKPK (observed once, no hang): that is
+    reported as `statistics_off` with null values, and nothing else is asked with statistics off (P1 must be on and of type PKPK).
+    Statistics are asked for after a 2 s settle wait."""
     return await _run(lambda s: s.advanced_values(items, stats))
 
 
@@ -648,12 +678,13 @@ async def sds_cursors(
     y2: float | None = None,
 ) -> dict[str, Any]:
     """Cursor setup. With no arguments it reads the state (on/off and style; mode while on; source 1 in `MANual,X` only).
-    Changes need cursors on; positions need manual mode. Values: sds_cursor_values. The state read never sends
+    Verified on one unit (2026-12-09): `enabled` (on/off) and the X positions `x1`, `x2` in `MANual,X`. After switching cursors on
+    the tool reads the mode and sets positions only if it reads `MANual,X` (otherwise `positions_set` is false, with a note).
+    Mode, axis, source1/2 and the Y positions are unverified and refused with nothing sent. Values: sds_cursor_values. The state read never sends
     `:CURSor:SOURce2?` (it got no reply and -200 in `MANual,X`, twice, with the unit alive): `source2` is always null, with a note.
     In any mode other than `MANual,X` (track, measure, other axes: unverified) it reads nothing more than the mode and says so in a
     note. And `:CURSor:MITem?` is never sent by any tool (every send hung the unit: four single sends, three with cursors off and one
-    with cursors on, plus the 2026-12-07 sequence). The cursor setters are
-    unverified and refused."""
+    with cursors on, plus the 2026-12-07 sequence)."""
     return await _run(lambda s: s.cursor_config(enabled, mode, axis, source1, source2, x1, x2, y1, y2)
                       if any(v is not None for v in (enabled, mode, axis, source1, source2, x1, x2, y1, y2)) else s.cursor_state())
 
@@ -686,7 +717,10 @@ async def sds_reference(
 
 @mcp.tool(annotations=ACTION)
 async def sds_mask_counts() -> dict[str, Any]:
-    """Mask test pass/fail counts; refused unless mask test is on and its source channel is on."""
+    """Mask test pass/fail counts: `counts` is {fail, pass, total} as integers (the unit answers `FAIL,n,PASS,n,TOTAL,n`, observed
+    with the mask test on, one unit, 2026-12-09) and `raw` the text; another shape comes back raw with a note. Refused unless mask
+    test is on (never tried with it off) and its source channel is on. Start and stop the test with sds_mask_test (`operate`,
+    verified only with the mask test already on); creating a mask is unverified."""
     return await _run(lambda s: s.mask_counts())
 
 
@@ -697,15 +731,17 @@ async def sds_mask_create(x_margin: float = Field(ge=0.08, le=4.0), y_margin: fl
 
 
 @mcp.tool(annotations=ACTION)
-async def sds_search_results(include_event: bool = Field(default=False, description="Also the central event index (unverified: needs a signal and a stopped acquisition)")) -> dict[str, Any]:
-    """Search event count (verified on this unit) and, with include_event, the central event index (unverified); refused
-    unless search is on and its source channel is on."""
+async def sds_search_results(include_event: bool = Field(default=False, description="Also the central event index (verified with the acquisition STOPPED in EDGE mode; refused while it is running, the tool does not stop it)")) -> dict[str, Any]:
+    """Search event count and, with include_event, the central event index (verified in EDGE mode, the event index with the
+    acquisition stopped: one unit, 2026-12-09); refused unless search is on and its source channel is on."""
     return await _run(lambda s: s.search_results(include_event=include_event))
 
 
 @mcp.tool(annotations=ACTION)
 async def sds_history_frames(frame: int | None = Field(default=None, ge=1), timestamp: bool = True) -> dict[str, Any]:
-    """Current history frame (optionally select one) and its acquisition timestamp (HH:MM:SS.uuuuuu); refused unless history is on.
+    """Current history frame (optionally select one; frames 1, 24 and 48 were set live on a unit with 48 frames, a frame the unit
+    clips is reported in `notes`) and its acquisition timestamp (`time` HH:MM:SS.uuuuuu, `time_raw` as the unit sends it:
+    `HH: MM: SS. uuuuuu`); refused unless history is on.
     The queries were verified with the acquisition stopped: a running acquisition is stopped first and set running again
     (never after a missed reply or a transport error: it is then left stopped and the error is returned). The stop is recorded on disk
     first; if that record is unreadable or cannot be written the call is refused while the acquisition is running (sds_control stop

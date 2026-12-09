@@ -115,8 +115,8 @@ def test_decode_changes_are_refused_while_unverified_and_the_result_is_gated():
     with pytest.raises(NotAllowed, match="unverified"):
         s.decode_config(1, enabled=True, settings={"sclthreshold": 0.2})  # switching on is verified, this threshold is not
     assert fake.writes() == [] or all(":DEC" in c and "THR" not in c.upper() for c in fake.writes())
-    with pytest.raises(NotAllowed, match="unverified"):
-        s.decode_result(1)
+    with pytest.raises(NotAllowed, match="switched off"):
+        s.decode_result(1)  # verified (2026-12-09), but only with decode and the bus on
     s.allow_unverified = True
     with pytest.raises(NotAllowed, match="switched off"):
         s.decode_result(1)
@@ -161,7 +161,7 @@ def test_area_reads_never_wedge(area):
     assert out["area"] == area and not fake.wedged and fake.errors == []
 
 
-@pytest.mark.parametrize("area", ["history", "digital"])
+@pytest.mark.parametrize("area", ["digital"])  # history was verified on 2026-12-09
 def test_switching_a_feature_on_is_refused_while_unverified(area):
     fake, s = mk()
     with pytest.raises(NotAllowed, match="unverified"):

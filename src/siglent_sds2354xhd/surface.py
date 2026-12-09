@@ -11,15 +11,26 @@ precaution, not a finding (five such queries were tried and did not hang).
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from .errors import NotAllowed, ScopeError
 from .groups import GroupMixin, coerce_bool, group
 from .scpi import canon_reply, choose, onoff
+from .status import MATH_SET_OPERATIONS
 
 TRIGGER_TYPES = ("EDGE", "PULSe", "SLOPe", "INTerval", "PATTern", "RUNT", "WINDow", "DROPout", "VIDeo",
                  "QUALified", "NEDGe", "DELay", "SHOLd", "IIC", "SPI", "UART", "LIN", "CAN", "FLEXray",
                  "CANFd", "IIS", "SENT")
+MATH_GENERIC_FIELDS = frozenset({"invert", "label", "label_text", "position", "scale", "source2"})
+
+
+def _math_canon(op: str) -> str:
+    """Canonical spelling of a math operation (the reply or the request), or the text itself if unknown."""
+    return canon_reply(op, tuple(group("function").field("operation").options))
+
+
+PULSE_LIMITS = ("LESSthan", "GREATerthan", "INNer", "OUTer")
 DECODE_PROTOCOLS = ("IIC", "SPI", "UART", "CAN", "LIN", "FLEXray", "CANFd", "IIS", "M1553", "SENT", "MANChester")
 DECODE_FORMATS = ("BINary", "DECimal", "HEX", "ASCii")
 
@@ -28,6 +39,39 @@ def _bus(bus: int) -> int:
     if bus not in (1, 2) or isinstance(bus, bool):
         raise ValueError(f"decode bus must be 1 or 2, not {bus!r}")
     return bus
+
+
+_UART_HEADER = re.compile(r"uart,(rx|tx),(rx|tx)_err")
+_UART_CHAR = re.compile(r"([^,;\s]),")
+
+
+def parse_uart_result(text: str) -> dict[str, Any] | None:
+    """The UART decode result in the one shape observed (one unit, 2026-12-09, "SDS2" at 9600 8N1):
+    `uart,rx,rx_err;\\nS,;\\nD,;...\\nuart,tx,tx_err;\\n...`, one `<char>,;` record per character (empty error field). Returns
+    `{"rx": [chars], "tx": [chars], "rx_text": str, "tx_text": str}` or None for anything else (another shape, a longer token, a
+    non-empty error field, a missing channel): the caller then returns the raw text."""
+    records = text.split(";")
+    if not records or records[-1].strip():
+        return None  # the observed text ends with `;`: a last record without it is cut off or another shape
+    records.pop()
+    chans: dict[str, list[str]] = {}
+    cur: str | None = None
+    for rec in records:
+        rec = rec.lstrip("\r\n")
+        h = _UART_HEADER.fullmatch(rec)
+        if h:
+            if h.group(1) != h.group(2) or h.group(1) in chans or (h.group(1) == "tx" and "rx" not in chans):
+                return None
+            cur = h.group(1)
+            chans[cur] = []
+            continue
+        c = _UART_CHAR.fullmatch(rec)
+        if cur is None or not c:
+            return None
+        chans[cur].append(c.group(1))
+    if list(chans) != ["rx", "tx"]:
+        return None
+    return {"rx": chans["rx"], "tx": chans["tx"], "rx_text": "".join(chans["rx"]), "tx_text": "".join(chans["tx"])}
 
 
 def merge_applied(out: dict, applied: dict, notes: list[str]) -> None:
@@ -53,6 +97,19 @@ class SurfaceMixin(GroupMixin):
         want = cur if type is None else choose(type, TRIGGER_TYPES, "trigger type")
         gname = f"trigger.{want.lower()}"
         plan = self._plan(gname, settings)  # validates everything (sources on, enums) before sending
+        if gname == "trigger.pulse" and settings and "tlower" in settings:
+            # the lower limit was applied under limit INNer and GREATerthan, accepted but NOT applied under OUTer (one observation) and
+            # never sent under LESSthan: judged on the limit this call will leave in force, before anything is sent
+            if "limit" in settings:
+                lim = choose(settings["limit"], PULSE_LIMITS, "limit")
+            elif want == cur:
+                lim = canon_reply(self.query(":TRIG:PULS:LIM?"), PULSE_LIMITS)
+            else:
+                lim = ""  # the type is selected in this call: its limit cannot be read before sending anything
+            if lim == "OUTer":
+                self._require_verified("trigger.pulse.tlower.outer")
+            elif lim not in ("INNer", "GREATerthan"):
+                self._require_verified("trigger.pulse.tlower.other_limit")
         if want != cur:
             self.write(f":TRIG:TYPE {want}")
             now = canon_reply(self.query(":TRIG:TYPE?"), TRIGGER_TYPES)
@@ -117,6 +174,12 @@ class SurfaceMixin(GroupMixin):
                 self._require_verified("decode.enable.other_bus")  # verified for bus 1 only
         if list_view is not None:
             self._require_verified("decode.list_view")
+            if lv == "D2":
+                self._require_verified("decode.list_view.d2")  # D1 and OFF were set, D2 never
+            # observed with decode ON and bus 1 ON; judged on the state AFTER this call's own switches
+            decode_after = bool(coerce_bool(decode_enabled)) if decode_enabled is not None else self._b(":DEC?")
+            if not (decode_after and will_be_on and n == 1):
+                self._require_verified("decode.list_view.other_state")
         if decode_enabled is not None:
             self._require_verified("decode.enable")
             self.write(f":DEC {onoff(bool(coerce_bool(decode_enabled)))}")
@@ -135,6 +198,10 @@ class SurfaceMixin(GroupMixin):
             self.write(f":DEC:LIST {lv}")
         st = self.decode_state()
         merge_applied(st, applied, anotes)
+        if proto == "UART" and settings and ({"rxthreshold", "txthreshold"} & set(settings)):
+            st.setdefault("notes", []).append(
+                "UART thresholds: on the one unit observed (2026-12-09, bus 1, both sources C1) setting the rx threshold also changed "
+                "the tx threshold (both read 1.65 afterwards); check both values in `settings`")
         if enabled or decode_enabled or protocol is not None:
             st["note"] = ("measured on this unit: switching decode and a bus on and the protocol to UART rewrote the decode "
                           "thresholds from 0.2 V to 0.041 V on an open input, and switching back did not undo it (cause unknown, "
@@ -148,6 +215,8 @@ class SurfaceMixin(GroupMixin):
         never tried; an automatic precaution)."""
         n = _bus(bus)
         self._require_verified("query.decode_result")
+        if n != 1:
+            self._require_verified("query.decode_result.other_bus")  # only bus 1 was queried
         if not self._b(":DEC?"):
             raise NotAllowed("decode is switched off: its result was not queried (never tried with it off; a precaution). "
                              "Switch decode on with sds_decode first")
@@ -156,15 +225,31 @@ class SurfaceMixin(GroupMixin):
         proto = canon_reply(self.query(f":DEC:BUS{n}:PROT?"), DECODE_PROTOCOLS)
         if proto not in DECODE_PROTOCOLS:
             raise ScopeError(f"decode bus {n} has protocol {proto!r}")
+        if proto != "UART":
+            self._require_verified("query.decode_result.other_protocol")  # only UART was queried
+        fmt = canon_reply(self.query(f":DEC:BUS{n}:FORM?"), DECODE_FORMATS)
+        if fmt != "ASCii":
+            self._require_verified("query.decode_result.other_format")  # only ASCii was queried
         g = group(f"decode.{proto.lower()}")
         for f in g.fields:
             if f.kind == "s" and f.readable:
                 src = self.query(g.header(f, n) + "?").strip()
                 if src.upper().startswith("C") and not self._source_on(src):
                     raise NotAllowed(f"decode bus {n} reads {src} ({f.key}), which is off: switch it on first")
+        if self.trigger_status().strip().lower() not in ("stop", "fstop"):
+            # observed with the acquisition stopped only; this method does not stop it
+            self._require_verified("query.decode_result.running")
         text = self.query(f":DEC:BUS{n}:RES?", timeout=10.0)
-        return {"bus": n, "protocol": proto, "result": text[:max_chars], "truncated": len(text) > max_chars,
-                "length": len(text)}
+        out: dict[str, Any] = {"bus": n, "protocol": proto, "result": text[:max_chars], "truncated": len(text) > max_chars,
+                               "length": len(text)}
+        parsed = parse_uart_result(text) if len(text) <= max_chars else None
+        if parsed is not None:
+            out["uart"] = parsed
+        else:
+            out["notes"] = ["`uart` is absent: the reply is not (or is too long to be checked as) the shape observed once, one unit, "
+                            "2026-12-09 (`uart,rx,rx_err;` and `uart,tx,tx_err;` blocks, one `<char>,;` record per character); "
+                            "the raw text is in `result`"]
+        return out
 
 
 # ---------------------------------------------------------------------------------------------
@@ -203,6 +288,12 @@ class AreasMixin(SurfaceMixin):
         if area in AREA_ONLY and settings and not set(settings) <= AREA_ONLY[area]:
             raise ValueError(f"{area}: settings are {sorted(AREA_ONLY[area])}; use sds_set_acquisition for the rest")
         plan = self._plan(gname, settings)
+        if area == "mask_test" and settings and "operate" in settings:
+            # :MTESt:OPERate was observed with the mask test already ON (a mask made at the panel); not with it off, not with it
+            # switched on in the same call
+            # and alone: with other mask test settings in the call the writes would go out in spec order, TYPE/SOURce after OPERate
+            if enabled is not None or set(settings) != {"operate"} or not self._b(":MTES?"):
+                self._require_verified("mask_test.operate.other_state")
         if enabled is not None:
             if on_cmd is None:
                 raise ValueError(f"{area} has no on/off switch")
@@ -214,6 +305,10 @@ class AreasMixin(SurfaceMixin):
         merge_applied(out, applied, anotes)
         if on is not None:
             out["enabled"] = on
+        if area == "history" and enabled is not None:
+            out.setdefault("notes", []).append(
+                "switching history ON stops the acquisition and switching it OFF resumes it (observed: ON once, OFF twice, one unit, "
+                "2026-12-09 12:50); no stop record is kept for this switch")
         if needs_on and not on:
             out["settings"] = {}
             out["note"] = f"{area} is off: its settings are not read while it is off (values read while a feature is off may not be the ones in force when it is on)"
@@ -256,30 +351,76 @@ class AreasMixin(SurfaceMixin):
         want_op = settings.get("operation")
         cur_op = self.query(f":FUNC{n}:OPER?").strip()
         op = cur_op if want_op is None else choose(want_op, g.field("operation").options, "operation")
-        for key in settings:
-            for prefix, ops in MATH_OPERATIONS_WITH_FIELDS.items():
-                if key.startswith(prefix) and not any(op.upper() == o.upper() or o.upper().startswith(op.upper())
-                                                      for o in ops):
-                    raise ScopeError(f"{key} belongs to the {ops[0]} operation; function {n} has {op}: set "
-                                     "operation first")
+        def check_fields(keys, opname: str) -> None:
+            for key in keys:
+                for prefix, ops in MATH_OPERATIONS_WITH_FIELDS.items():
+                    if key.startswith(prefix) and not any(opname.upper() == o.upper() or o.upper().startswith(opname.upper())
+                                                          for o in ops):
+                        raise ScopeError(f"{key} belongs to the {ops[0]} operation; function {n} has {opname}: set "
+                                         "operation first")
+
+        check_fields(settings, op)
+        if want_op is not None and op.upper() not in {o.upper() for o in MATH_SET_OPERATIONS}:
+            self._require_verified("math.operation.other_values")  # only ADD, FFT and FILTer were ever set
         plan = self._plan("function", settings, n)
+        # an operation change together with any other field: the operation goes alone first, is read back, and the rest is
+        # sent only against the operation then in force (an operation-specific field is never written under the old operation)
+        split = want_op is not None and len(settings) > 1
+        if plan:
+            # the unit accepts and IGNORES these while the function is off (operation read back unchanged, 2026-12-09 13:27:17), so
+            # nothing is sent: switch it on first (or in the same call)
+            if not (self._b(f":FUNC{n}?") if enabled is None else bool(coerce_bool(enabled))):
+                raise ScopeError(f"math function {n} is off: the unit ignores its settings while it is off, so nothing was sent. "
+                                 "Switch it on (enabled=true, alone or in the same call) first")
+            # source1 was set under ADD and FFT only, and judged on the operation IN FORCE (read just above): with an operation change
+            # in the same call the requested one is checked here and the operation actually read back is checked again below
+            gate_op = op if want_op is not None else cur_op
+            if "source1" in settings and _math_canon(gate_op) not in ("ADD", "FFT"):
+                self._require_verified("math.source1.other_operation")
         if enabled is not None:
             self._require_verified("math.enable")
             if n != 1:
                 self._require_verified("math.enable.other_function")  # verified for F1 only
             self.write(f":FUNC{n} {onoff(bool(coerce_bool(enabled)))}")
-        applied, anotes = self._gapply("function", plan, settings, n) if plan else ({}, [])
+        if split:
+            # operation alone first, read it back, then the rest against the operation the unit reports
+            applied, anotes = self._gapply("function", [p for p in plan if p[0].key == "operation"],
+                                           {"operation": settings["operation"]}, n)
+            now_op = self.query(f":FUNC{n}:OPER?").strip()
+            rest = {k: v for k, v in settings.items() if k != "operation"}
+            check_fields(rest, now_op)
+            if "source1" in rest and _math_canon(now_op) not in ("ADD", "FFT"):
+                self._require_verified("math.source1.other_operation")
+            a2, n2 = self._gapply("function", [p for p in plan if p[0].key != "operation"], rest, n)
+            applied.update(a2)
+            anotes = anotes + n2
+        else:
+            applied, anotes = self._gapply("function", plan, settings, n) if plan else ({}, [])
         on = self._b(f":FUNC{n}?")
         op_now = self.query(f":FUNC{n}:OPER?").strip()
-        skip = set()
-        for f in g.fields:
-            for prefix, ops in MATH_OPERATIONS_WITH_FIELDS.items():
-                if f.key.startswith(prefix) and (not on or not any(
-                        op_now.upper() == o.upper() or o.upper().startswith(op_now.upper()) for o in ops)):
-                    skip.add(f.key)
+        # What is read follows the operation IN FORCE (on or off alike) and only what was observed under it:
+        #   ADD: the generic fields (all answered, many times); FFT: operation, source1, label, label text (13:57:06) and, with the
+        #   function on, the fft_* fields; INVert? under FFT got no reply and -200 (2026-12-09 13:27:37), position, scale and source2
+        #   were never asked under FFT (TODO-VERIFY); FILTer: operation and, with the function on, filter_*; any other operation: operation.
+        canon = _math_canon(op_now)
+        keep = {"operation"}
+        if canon == "ADD":
+            keep |= MATH_GENERIC_FIELDS | {"source1", "label", "label_text"}
+        elif canon == "FFT" and on:
+            keep |= {"source1", "label", "label_text"}
+        prefix_ok = {"FFT": "fft_", "FILTer": "filter_"}.get(canon) if on else None
+        skip = {f.key for f in g.fields if f.key not in keep and not (prefix_ok and f.key.startswith(prefix_ok))}
         out = {"function": n, "enabled": on, "operation": op_now,
                "settings": self._gread("function", n, skip=skip)}
         if skip:
             out["not_read"] = sorted(skip)
+        if canon == "FFT":
+            out["notes"] = ["under FFT only the operation, source1, label and label text (and the fft_* fields, with the function on) are "
+                            "read: `:FUNCtion1:INVert?` got no reply and -200 under FFT (one unit, 2026-12-09, the unit stayed alive); "
+                            "position, scale and source2 are not read because nothing shows they exist under FFT (TODO-VERIFY)"
+                            + ("" if on else "; with the function off only the operation is read (the rest was observed with it on)")]
+        elif canon != "ADD":
+            out["notes"] = [f"under {op_now or 'this operation'} only the operation" + (" and the filter_* fields" if prefix_ok == "filter_" else "")
+                            + " are read: the other fields were observed under operation ADD only (TODO-VERIFY)"]
         merge_applied(out, applied, anotes)
         return out

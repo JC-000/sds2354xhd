@@ -110,6 +110,7 @@ def _load_generic() -> tuple[dict, dict]:
 
 
 _GENERIC, _OPTIONS = _load_generic()
+_OPTIONS[("DECODE", "LIST")] = ("OFF", "D1", "D2")  # the list view reads back `D1` (observed 2026-12-09 13:38:34), not just ON/OFF
 
 
 def _f(v: float) -> str:
@@ -262,6 +263,9 @@ class FakeScope(Transport):
         self.wedge_delay = 0  # commands still answered after the -200 of a cursor wedge
         self.stored: list[str] = []  # SAVE/RECall commands received
         self.cleared = 0
+        self.history_frame = 1
+        self.adv_unmeasurable: set[int] = set()  # advanced items whose value/statistics answer `****`
+        self.mask_total = 0 # the mask-test pass/total count the fake reports; 38 once operate has been ON (observed)
         self.selfcal_started = False
         # DEAD ACQUISITION (observed for hours on the real unit): every status and setting looks normal, but nothing is acquired: the
         # counter is flat at 0, a run leaves the status at `Arm`, and a forced or single trigger never completes. It survives a reset.
@@ -678,17 +682,30 @@ class FakeScope(Transport):
                 return b"0.000000E+00\n"  # observed (2026-12-08, P1, measurement OFF, mode SIMPle): no hang
             ok = self.state["MEASure"] and self._gq(":MEAS:ADV:LIN?") != "" and self.state["MEASure:MODE"] == "ADVanced" \
                 and self._gq(f":MEASure:ADVanced:P{k}?").upper() == "ON"
-            if n[3].startswith("STAT"):
-                ok = ok and bool(self.state["MEASure:ADVanced:STATistics"])
+            if n[3].startswith("STAT") and ok and not self.state["MEASure:ADVanced:STATistics"]:
+                # observed once (2026-12-09 12:53:45): P1 STAT? MEAN with statistics OFF answered the text OFF. Any other
+                # statistics query with statistics off was never sent: still assumed to hang.
+                if str(digits[2]) == "1" and args.strip().upper() == "MEAN":
+                    return b"OFF\n"
+                ok = False
             if not ok:
                 self._wedge("advanced measurement value/statistics query with the feature off (assumed)")
                 return None
+            if int(k) in self.adv_unmeasurable:
+                return b"****\n"  # observed 2026-12-09 13:37:39: type DUTY on a flat input answered `****`
             return (b"1.50E+00\n" if n[3].startswith("VAL") else b"1.50E+00\n")
+        if not is_query and len(n) == 4 and n[0].startswith("MEAS") and n[1].startswith("ADV") and n[2].startswith("STAT") \
+                and n[3].startswith("RES"):
+            return None  # observed 2026-12-09 12:53:43: accepted, the statistics count restarted (2E+00 afterwards)
         if is_query and len(n) == 2 and n[0].startswith("MTES") and n[1].startswith("COUN"):
             if not self.state["MTESt"]:
                 self._wedge("mask test counters with mask test off (assumed)")
                 return None
-            return b"0\n"
+            # observed 2026-12-09 12:55: `FAIL,0,PASS,0,TOTAL,0` with operate OFF at first, `FAIL,0,PASS,38,TOTAL,38` once
+            # operate had been ON, and the same after it went OFF again
+            if self._on("MTESt:OPERate"):
+                self.mask_total = 38
+            return f"FAIL,0,PASS,{self.mask_total},TOTAL,{self.mask_total}\n".encode()
         if is_query and len(n) == 2 and n[0].startswith("SEAR") and n[1].startswith(("COUN", "EVEN")):
             if not self.state["SEARch"]:
                 self._wedge("search result query with search off (assumed)")
@@ -698,12 +715,24 @@ class FakeScope(Transport):
             if not self._on("HISTORy"):
                 self._wedge("history frame/time/list query with history off (assumed)")
                 return None
-            return b"1\n" if n[1].startswith("FRAM") else b"07: 48: 09. 253827\n"
+            # observed 2026-12-09: the frame reads back as set, and the time comes as `HH: MM: SS. uuuuuu`
+            return f"{self.history_frame}\n".encode() if n[1].startswith("FRAM") else b"07: 48: 09. 253827\n"
+        if not is_query and len(n) == 2 and n[0].startswith("HIST") and n[1].startswith("FRAM"):
+            self.history_frame = max(1, min(48, int(float(args))))  # the observed unit had 48 frames
+            return None
         if is_query and len(n) == 3 and n[0].startswith("DEC") and n[1].startswith("BUS") and n[2].startswith("RES"):
             if not self._on("DECode") or not self._on(f"DECode:BUS{digits[1]}"):
                 self._wedge("decode result query with decode off (assumed)")
                 return None
+            if self._gq(f":DECode:BUS{digits[1]}:PROTocol?").upper().startswith("UART"):
+                # observed 2026-12-09 13:06 (UART, bus 1, "SDS2" at 9600 baud): both channels, one `<char>,;` record per character
+                return (b"uart,rx,rx_err;\nS,;\nD,;\nS,;\n2,;\nuart,tx,tx_err;\nS,;\nD,;\nS,;\n2,;\n")
             return b"\n"
+        if is_query and len(n) == 2 and n[0].startswith("FUNC") and n[1].startswith("INV") \
+                and str(self.state.get(f"FUNCtion{digits[0]}:OPERation", "")).upper().startswith("FFT"):
+            # observed 2026-12-09 13:27:37: `:FUNCtion1:INVert?` under FFT got no reply and -200; the unit stayed alive
+            self.push_error(-200, "Execution error")
+            return None
         if is_query and len(n) == 4 and n[0].startswith("FUNC") and n[2].startswith("FILT") and n[3].startswith(("HFR", "LFR")):
             self.push_error(-200, "Execution error")  # measured: HFRequency? with a non-filter operator
             return None
@@ -813,6 +842,11 @@ class FakeScope(Transport):
         except ValueError:
             self.push_error(-224, "Illegal parameter value")
             return None
+        if names == ("TRIGGER", "PULSE", "TLOWER"):
+            lim = next((self.generic.get(k, d) for k, (_mn, d) in _GENERIC.items()
+                        if tuple(x for x, _ in k) == ("TRIGGER", "PULSE", "LIMIT")), "")
+            if lim.upper().startswith("OUT"):
+                return None  # observed 2026-12-09 13:57:04: under limit OUTer 1.0E-04 was accepted without error and read back 2.00E-09
         self.generic[key] = a
         return None
 

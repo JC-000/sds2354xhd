@@ -8,7 +8,8 @@ not in force. The reasons differ (docs/safety.md): for cursor value queries it i
 cursors off hung the instrument, and `Scope.query` enforces it on every typed path); for the five off-feature
 queries that were tried (DVM, counter, simple and advanced measurement value, edge level under trigger
 type PULSe) it only keeps the result honest, they answered zeros; for mask, search, history, decode and
-the statistics it is an untested precaution (the cursor case shows the failure mode exists).
+the statistics it is an untested precaution (the cursor case shows the failure mode exists); the one exception is
+`:MEAS:ADV:P1:STAT? MEAN` with statistics off, which answered the text OFF once (2026-12-09) and may be sent.
 """
 
 from __future__ import annotations
@@ -22,6 +23,7 @@ from .errors import NotAllowed, NotConfirmed, ScopeError, SdsError
 from .groups import coerce_bool, source_name
 from .scpi import MEASURE_ITEMS as MEASURE_ITEMS_ADV
 from .scpi import canon_reply, choose, fmt_num, onoff, parse_float_or_none, quote
+from .status import ADV_READ_TYPES, ADV_SET_TYPES
 from .surface import AreasMixin
 
 ADV_LINES = 12
@@ -95,8 +97,18 @@ class ExtrasMixin(AreasMixin):
 
     def advanced_config(self, items: list[dict[str, Any]] | None = None, statistics: bool | None = None,
                         reset_statistics: bool = False, settings: dict[str, Any] | None = None) -> dict:
-        """Configure advanced measurement items (`{"item": 1, "type": "PKPK", "source1": "C1", "enabled": true}`),
-        statistics on/off and reset, style. Sources must be channels that are on. Mode must be ADVanced."""
+        """Configure advanced measurement items (`{"item": 3, "type": "FREQ", "source1": "C2", "enabled": true}`),
+        statistics on/off and reset. Sources must be channels that are on. Verified on this unit (one unit, 2026-12-09) for: item
+        numbers 3 and 4, the fifteen types in `status.ADV_SET_TYPES`, source1 C1 and C2, item on/off, statistics on/off and reset, with
+        measurement ON and mode ADVanced, the item setters with statistics ON (12:53, 13:37) and OFF (13:57:01). Allowed BY EXTENSION,
+        never sent: items 1, 2 and 5-12, source1 C3 and C4. A reset is refused unless statistics are already ON (read just before) and
+        no statistics switch is in the same call. Anything else (other types such as OVSP or ALL, source2, another state, the style) is
+        refused as unverified and nothing is sent."""
+        settings = dict(settings or {})
+        if "statistics" in settings:  # the same command as the argument: one path, one set of checks
+            if statistics is not None:
+                raise ValueError("statistics given twice (argument and settings)")
+            statistics = settings.pop("statistics")
         self._require_verified("advanced.config") if items else None
         cmds: list[str] = []
         for it in items or []:
@@ -105,10 +117,14 @@ class ExtrasMixin(AreasMixin):
                 ty = str(it["type"]).strip().upper()
                 if ty not in MEASURE_ITEMS_ADV:
                     raise ValueError(f"unknown measurement type {it['type']!r}")
+                if ty not in ADV_SET_TYPES:
+                    self._require_verified("advanced.config.other_types")  # only the fifteen set on 2026-12-09 13:37
                 cmds.append(f":MEAS:ADV:P{n}:TYPE {ty}")
             for k, hdr in (("source1", "SOUR1"), ("source2", "SOUR2")):
                 if it.get(k) is not None:
                     src = source_name(it[k])
+                    if k == "source2":
+                        self._require_verified("advanced.config.source2")  # never sent
                     if not self._source_on(src):
                         raise ScopeError(f"channel {src} is off: switch it on before measuring it")
                     cmds.append(f":MEAS:ADV:P{n}:{hdr} {src}")
@@ -116,9 +132,16 @@ class ExtrasMixin(AreasMixin):
                 cmds.append(f":MEAS:ADV:P{n} {onoff(coerce_bool(it['enabled']))}")
         if statistics is not None or reset_statistics:
             self._require_verified("advanced.statistics")
+        if cmds or statistics is not None or reset_statistics:
+            # observed only with measurement ON and mode ADVanced
+            if not self._b(":MEAS?") or not self.query(":MEAS:MODE?").strip().upper().startswith("ADV"):
+                self._require_verified("advanced.other_state")
         if statistics is not None:
             cmds.append(f":MEAS:ADV:STATistics {onoff(coerce_bool(statistics))}")
         if reset_statistics:
+            # the reset was sent with statistics already ON for a while: judged on the state read now, and not together with a switch
+            if statistics is not None or not self._b(":MEAS:ADV:STATistics?"):
+                self._require_verified("advanced.statistics.reset_when_off")
             cmds.append(":MEAS:ADV:STATistics:RESet")
         plan = self._plan("measure.adv", settings) if settings else []
         for c in cmds:
@@ -135,8 +158,8 @@ class ExtrasMixin(AreasMixin):
         if not self._b(f":MEAS:ADV:P{n}?"):
             raise NotAllowed(f"measurement item P{n} is off: switch it on first")
         mtype = self.query(f":MEAS:ADV:P{n}:TYPE?").strip().upper()
-        if mtype != "PKPK":
-            self._require_verified("query.advanced_value.other_type")  # only the pk-pk item was queried
+        if mtype not in {t.upper() for t in ADV_READ_TYPES}:
+            self._require_verified("query.advanced_value.other_type")  # only the sixteen types observed answering
         src = self.query(f":MEAS:ADV:P{n}:SOUR1?").strip()
         m = re.fullmatch(r"C([1-4])", src.upper())
         if not m:
@@ -150,24 +173,29 @@ class ExtrasMixin(AreasMixin):
         return src
 
     def advanced_values(self, items: list[int] | None = None, stats: list[str] | None = None) -> dict:
-        """Value (and optionally the MEAN statistic) of advanced item P1, with its gate: measurement on, ADVanced mode, item on,
-        one analog source that is on, no second source. Verified on this unit for exactly that; other items (and "all items"),
-        items with a second source, and the other statistics (CURRent, MAXimum, MINimum, STDev, COUNt) are refused as unverified.
-        Statistics are asked for after a 2 s settle wait (what the live run used)."""
+        """Value (and optionally statistics) of advanced items, with the gate: measurement on, ADVanced mode, item on, one analog
+        source that is on, no second source, and an item type that was observed answering (PKPK, OVSP, MAX, MIN, AMPL, TOP, BASE,
+        MEAN, RMS, FREQ, PER, RISE, FALL, PWID, NWID, DUTY; one unit, 2026-12-09). All six statistics kinds are allowed on such an item
+        while statistics are ON. Other types and items with a second source are refused as unverified. Values were read on items 1-4 only:
+        items 5-12 are allowed by extension, never queried. With statistics off, only P1 MEAN may be asked, with P1 on and of type PKPK
+        (read, not assumed): the unit answered the text `OFF` (reported as `statistics_off`, not as a number). A value or statistic the unit
+        answers with `****` (not measurable on the current signal) is returned as null with a note. Statistics are asked for after a
+        2 s settle wait (what the live run used)."""
         self._require_verified("query.advanced_value")
         want = [_item(i) for i in (items if items is not None else [])]
-        if items is None or sorted(set(want)) != [1]:
-            self._require_verified("query.advanced_value.other_items")
         want = want or list(range(1, ADV_LINES + 1))
         stat_types = [choose(s, ADV_STATS, "statistic") for s in (stats or [])]
         if stat_types:
             self._require_verified("query.advanced_statistics")
-            if any(s != "MEAN" for s in stat_types):
-                self._require_verified("query.advanced_statistics.other_types")
         out: dict[str, Any] = {"values": {}, "statistics": {}, "skipped": {}}
-        if stat_types and not self._b(":MEAS:ADV:STATistics?"):
-            raise NotAllowed("statistics are switched off: not queried (never tried with them off; a precaution, since a cursor "
-                             "value query with its feature off hung this unit)")
+        stats_on = True
+        if stat_types:
+            stats_on = self._b(":MEAS:ADV:STATistics?")
+            if not stats_on and (set(want) != {1} or set(stat_types) != {"MEAN"} or not (
+                    self._b(":MEAS?") and self._b(":MEAS:ADV:P1?")
+                    and self.query(":MEAS:ADV:P1:TYPE?").strip().upper() == "PKPK")):
+                # only P1 MEAN with P1 on and of type PKPK was asked with statistics off (the type is read, not assumed)
+                self._require_verified("query.advanced_statistics.when_off")
         if not self._b(":MEAS?"):
             # `:MEAS:ADV:P1:VAL?` with measurement off answered 0.000000E+00 and the unit stayed alive (one run, 2026-12-08): no hang,
             # but the zero is not a measurement, so it is reported as "off" instead of being passed on as a value.
@@ -182,12 +210,32 @@ class ExtrasMixin(AreasMixin):
                     raise
                 out["skipped"][f"P{n}"] = str(e)
                 continue
-            out["values"][f"P{n}"] = {"source": src, "value": parse_float_or_none(self.query(f":MEAS:ADV:P{n}:VAL?"))}
-            if stat_types:
+            vreply = self.query(f":MEAS:ADV:P{n}:VAL?")
+            out["values"][f"P{n}"] = {"source": src, "value": parse_float_or_none(vreply)}
+            if re.fullmatch(r"\*+", vreply.strip()):
+                out.setdefault("notes", []).append(
+                    f"P{n}: the unit answered {vreply.strip()!r}: not measurable on the current signal (observed once: a flat input "
+                    "with type DUTY); the value is null")
+            elif out["values"][f"P{n}"]["value"] is None:
+                out.setdefault("notes", []).append(f"P{n}: the unit answered {vreply.strip()!r}: not a number; the value is null")
+            if stat_types and stats_on:
                 self.sleep(2.0)  # measured live: a short wait after statistics ON before the first statistics query
             for st in stat_types:
-                out["statistics"].setdefault(f"P{n}", {})[st] = parse_float_or_none(
-                    self.query(f":MEAS:ADV:P{n}:STAT? {st}"))
+                reply = self.query(f":MEAS:ADV:P{n}:STAT? {st}")
+                if reply.strip().upper() == "OFF":
+                    # observed (one unit, 2026-12-09 12:53:45): with statistics off the unit answers the text OFF, no hang
+                    out["statistics"].setdefault(f"P{n}", {})[st] = None
+                    out["statistics_off"] = True
+                    continue
+                val = parse_float_or_none(reply)
+                out["statistics"].setdefault(f"P{n}", {})[st] = val
+                if val is None:
+                    why = "not measurable on the current signal" if re.fullmatch(r"\*+", reply.strip()) else "not a number"
+                    out.setdefault("notes", []).append(f"P{n} {st}: the unit answered {reply.strip()!r}: {why}; the value is null")
+        if out.get("statistics_off"):
+            out.setdefault("notes", []).append(
+                "statistics are switched off: the unit answered the text OFF (observed once, P1 MEAN, one unit, 2026-12-09); "
+                "the statistics values are null. Switch them on with sds_measure_advanced(statistics=true)")
         return out
 
     # -------------------------------------------------------------- cursors
@@ -217,51 +265,71 @@ class ExtrasMixin(AreasMixin):
     def cursor_config(self, enabled: bool | None = None, mode: str | None = None, axis: str | None = None,
                       source1: str | None = None, source2: str | None = None, x1: float | None = None,
                       x2: float | None = None, y1: float | None = None, y2: float | None = None) -> dict:
-        """Manual or track cursors. Order: sources and positions are only set while cursors are on and in the
-        mode they belong to (positions: MANual only)."""
-        any_arg = any(v is not None for v in (enabled, mode, axis, source1, source2, x1, x2, y1, y2))
-        if any_arg:
-            self._require_verified("cursor.config")
+        """Cursors on/off and the X positions, verified on this unit in `MANual,X` only (one unit, 2026-12-09 13:22:40). Mode, axis,
+        sources and the Y positions are unverified: they are refused with nothing sent. The X positions are set only while cursors
+        are on AND a read of the mode (after any switch-on in this call) says `MANual,X`; otherwise nothing is set and the result
+        says so. The enable and position setters are validated before anything is written."""
+        other = any(v is not None for v in (mode, axis, source1, source2, y1, y2))
+        if other:
+            self._require_verified("cursor.config")  # mode, axis, source and Y setters were never sent
+        if enabled is not None:
+            self._require_verified("cursor.enable")
+        if x1 is not None or x2 is not None:
+            self._require_verified("cursor.positions")
         on = self._b(":CURS?")
         will_on = on if enabled is None else bool(coerce_bool(enabled))
-        needs_on = any(v is not None for v in (mode, axis, source1, source2, x1, x2, y1, y2))
-        if needs_on and not will_on:
+        if any(v is not None for v in (mode, axis, source1, source2, x1, x2, y1, y2)) and not will_on:
             raise ScopeError("cursors are off: switch them on (enabled=true) before setting mode, sources or positions")
+        cmds_x = [f":CURS:{name} {fmt_num(v)}" for name, v in (("X1", x1), ("X2", x2)) if v is not None]  # validates the numbers
         cmds: list[str] = []
-        if enabled is not None and enabled != on:
+        if enabled is not None and will_on != on:
             cmds.append(f":CURS {onoff(will_on)}")
-        if mode is not None:
-            m = choose(mode, CURSOR_MODES, "cursor mode")
-            if m == "MANual":
-                ax = choose(axis or "X", CURSOR_AXES, "cursor axis")
-                cmds.append(f":CURS:MODE MANual,{ax}")
-            else:
-                if axis is not None:
-                    raise ValueError("axis only applies to manual cursors")
-                cmds.append(f":CURS:MODE {m}")
-        elif axis is not None:
-            raise ValueError("axis needs mode='MANual'")
-        for k, hdr in ((source1, "SOUR1"), (source2, "SOUR2")):
-            if k is not None:
-                src = source_name(k)
-                if not self._source_on(src):
-                    raise ScopeError(f"channel {src} is off: switch it on before putting a cursor on it")
-                cmds.append(f":CURS:{hdr} {src}")
-        if any(v is not None for v in (x1, x2, y1, y2)):
+        if other:  # reachable only with `allow_unverified` (live-test scripts): the code the unverified setters were written with
             if mode is not None:
-                manual = choose(mode, CURSOR_MODES, "cursor mode") == "MANual"
-            elif on:  # only a read of the mode while cursors are really on
-                manual = self.query(":CURS:MODE?").strip().upper().startswith("MAN")
-            else:
-                manual = False
-            if not manual:
-                raise ScopeError("positions x1/x2/y1/y2 belong to manual cursors: set mode='MANual' first")
-            for name, v in (("X1", x1), ("X2", x2), ("Y1", y1), ("Y2", y2)):
-                if v is not None:
-                    cmds.append(f":CURS:{name} {fmt_num(v)}")
+                m = choose(mode, CURSOR_MODES, "cursor mode")
+                if m == "MANual":
+                    ax = choose(axis or "X", CURSOR_AXES, "cursor axis")
+                    cmds.append(f":CURS:MODE MANual,{ax}")
+                else:
+                    if axis is not None:
+                        raise ValueError("axis only applies to manual cursors")
+                    cmds.append(f":CURS:MODE {m}")
+            elif axis is not None:
+                raise ValueError("axis needs mode='MANual'")
+            for k, hdr in ((source1, "SOUR1"), (source2, "SOUR2")):
+                if k is not None:
+                    src = source_name(k)
+                    if not self._source_on(src):
+                        raise ScopeError(f"channel {src} is off: switch it on before putting a cursor on it")
+                    cmds.append(f":CURS:{hdr} {src}")
+            if y1 is not None or y2 is not None:
+                if mode is not None:
+                    manual = choose(mode, CURSOR_MODES, "cursor mode") == "MANual"
+                elif on:  # only a read of the mode while cursors are really on
+                    manual = self.query(":CURS:MODE?").strip().upper().startswith("MAN")
+                else:
+                    manual = False
+                if not manual:
+                    raise ScopeError("positions y1/y2 belong to manual cursors: set mode='MANual' first")
+                for name, v in (("Y1", y1), ("Y2", y2)):
+                    if v is not None:
+                        cmds.append(f":CURS:{name} {fmt_num(v)}")
         for c in cmds:
             self.write(c)
-        return self.cursor_state()
+        skipped: str | None = None
+        if cmds_x:
+            mode_now = self.query(":CURS:MODE?").strip()  # after any switch-on: `Scope.query` itself reads :CURSor? first
+            if _is_manual_x(mode_now):
+                for c in cmds_x:
+                    self.write(c)
+            else:
+                skipped = (f"positions NOT set: the cursor mode reads {mode_now!r}; only `MANual,X` positions were verified "
+                           "(one unit, 2026-12-09), every other mode or axis is unverified")
+        out = self.cursor_state()
+        if skipped:
+            out["positions_set"] = False
+            out.setdefault("notes", []).append(skipped)
+        return out
 
     def cursor_values(self) -> dict:
         """Manual-cursor X positions and deltas, asked for only while cursors are on and the mode reads `MANual,X`, with cursor
@@ -328,14 +396,24 @@ class ExtrasMixin(AreasMixin):
 
     # ------------------------------------------------------------ mask test
     def mask_counts(self) -> dict:
-        """Pass/fail counts, asked for only while mask test is on and its source channel is on."""
+        """Pass/fail counts, asked for only while mask test is on and its source channel is on. The unit answered
+        `FAIL,<n>,PASS,<n>,TOTAL,<n>` (one unit, 2026-12-09 12:55, mask test ON, with operate OFF and ON): returned as three integers
+        in `counts` plus the raw text in `raw`; any other shape is returned raw with a note."""
         self._require_verified("query.mask_counts")
         if not self._b(":MTES?"):
             raise NotAllowed("mask test is switched off: its counters were not queried (never tried with it off; a precaution)")
         src = self.query(":MTES:SOUR?").strip()
         if not self._source_on(src):
             raise NotAllowed(f"the mask test source {src!r} is not a channel that is on")
-        return {"source": src, "operating": self._b(":MTES:OPER?"), "counts": self.query(":MTES:COUN?").strip()}
+        operating = self._b(":MTES:OPER?")
+        raw = self.query(":MTES:COUN?").strip()
+        m = re.fullmatch(r"FAIL,\s*(\d+),\s*PASS,\s*(\d+),\s*TOTAL,\s*(\d+)", raw, re.IGNORECASE)
+        out: dict[str, Any] = {"source": src, "operating": operating, "raw": raw, "counts": None}
+        if m:
+            out["counts"] = {"fail": int(m.group(1)), "pass": int(m.group(2)), "total": int(m.group(3))}
+        else:
+            out["notes"] = [f"the count reply {raw!r} is not the `FAIL,n,PASS,n,TOTAL,n` shape that was observed: returned raw, `counts` is null"]
+        return out
 
     def mask_create(self, x_margin: float, y_margin: float) -> dict:
         """Create the mask from the current trace (`:MTESt:MASK:CREate <x>,<y>`, margins 0.08-4.00 divisions)."""
@@ -350,8 +428,9 @@ class ExtrasMixin(AreasMixin):
 
     # ---------------------------------------------------- search and history
     def search_results(self, include_event: bool = False) -> dict:
-        """Event count (and, with `include_event`, the central event index, which is unverified: the guide defines it with the
-        acquisition stopped), asked for only while search is on, with a channel source on."""
+        """Event count (and, with `include_event`, the central event index), asked for only while search is on, with a channel source
+        on. The event index was verified in EDGE mode with the acquisition STOPPED (one unit, 2026-12-09 12:54:07); with it running
+        the event query is refused as unverified (this method does not stop the acquisition)."""
         self._require_verified("query.search_count")
         if include_event:
             self._require_verified("query.search_event")
@@ -365,6 +444,10 @@ class ExtrasMixin(AreasMixin):
             raise NotAllowed(f"the search source {src!r} is not a channel that is on")
         out = {"mode": mode, "source": src, "count": int(self._f(":SEAR:COUN?"))}
         if include_event:
+            # observed with the acquisition STOPPED only (12:54:07); the tool does not stop it. The status is read right before the
+            # event query (after the count), so a Run at the panel in between cannot slip past
+            if self.trigger_status().strip().lower() not in ("stop", "fstop"):
+                self._require_verified("query.search_event.running")
             out["event"] = int(self._f(":SEAR:EVEN?"))
         return out
 
@@ -403,12 +486,16 @@ class ExtrasMixin(AreasMixin):
             if frame is not None:
                 self.write(f":HISTory:FRAMe {int(frame)}")
             out["frame"] = int(self._f(":HISTory:FRAMe?"))
+            if frame is not None and out["frame"] != int(frame):
+                out["notes"] = [f"asked for frame {int(frame)}, the unit reports frame {out['frame']} (clipped or ignored; "
+                                "frames 1, 24 and 48 were verified on a unit that had 48)"]
             if timestamp:
                 raw = self.query(":HISTory:TIME?")
                 m = re.fullmatch(r"\s*(\d{1,2}):\s*(\d{2}):\s*(\d{2})\.\s*(\d{1,6})\s*", raw)
                 if not m:
                     raise ScopeError(f"unexpected :HISTory:TIME? reply {raw!r} (expected HH: MM: SS. uuuuuu)")
                 out["time"] = f"{int(m.group(1)):02d}:{m.group(2)}:{m.group(3)}.{m.group(4)}"
+                out["time_raw"] = raw.strip()  # as the unit sent it: `HH: MM: SS. uuuuuu`, spaces after the colons and the point
         # The restart is default-deny (no `finally`): `:TRIG:RUN` is sent only below, once the body has completed, and in the handler of
         # an Exception that has been classified as not silence. The stop rule: nothing is sent after silence (a missed reply, a transport
         # error, a ScopeError raised because the error-queue read got no answer) nor after an interrupt (Ctrl-C: a command may be half

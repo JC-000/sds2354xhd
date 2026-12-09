@@ -67,8 +67,11 @@ mode is unverified).
   2026-12-09, no flag to pass any more). The raw path answers the DVM, counter and edge
   level readings (the measurement values are not on the raw allow-list).
 - **Never tried, checked automatically as a precaution** (the cursor case shows the failure
-  mode exists; none of these is a finding): advanced statistics, mask counts, search
-  results, history frame and time, decode results, edge fields other than `LEVel` under
+  mode exists; none of these is a finding): the mask counts with the mask test off, the search
+  results with search off, the history frame and time with history off, the decode result with
+  decode or the bus off (each was sent once with its feature ON on 2026-12-09, one unit, and answered), the advanced
+  statistics with statistics off for anything but P1 MEAN (P1 MEAN answered the text `OFF` once, 2026-12-09 12:53, with P1 of type PKPK: the tool may send
+  exactly that, reading P1's type first, and reports `statistics_off`), edge fields other than `LEVel` under
   another trigger type, `:TRIGger:EDGE:LEVel?` under a type other than EDGE (verified) and
   PULSe (answered once), and a DVM or counter reading whose source channel is off, whatever
   the feature state (the runs did not read the source channel; presumably the default, on).
@@ -236,6 +239,9 @@ self-calibration status query `:SYSTem:SELFCal?` were never exercised on this un
   results. Until one has been sent to this unit and answered, the tool refuses it (nothing is sent), and the tools that
   read them are not annotated read-only (that is about their being unverified, not about a hang). Their gates (feature
   on, mode, item on, source channel on) still apply once verified; the cursor guard applies whether verified or not.
+  A verified row gates a whole query or setter, so where only part of it was observed the code allows exactly the observed part and
+  refuses the rest through further unverified rows (docs/surface-status.md, "Command" table, the `.other_*`, `.running`, `.when_off`
+  rows), with nothing sent: for example the decode result is allowed for bus 1, UART, ASCii and a stopped acquisition only.
 - **USB write timeouts are a hang.** A bulk-OUT write timeout (the second hang class) latches the driver at once and the
   server after two in a row, including failures inside the session sync; the message says to check whether the display
   is frozen and to power-cycle. Cleared by `sds_health_check` once the scope answers.
