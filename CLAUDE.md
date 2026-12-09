@@ -14,12 +14,24 @@ belong in `CLAUDE.local.md`, which is not committed.
 - Do not invent instrument behaviour. A command or field the hardware probe did
   not verify is implemented from the programming guide and marked `TODO-VERIFY`
   in the code, with a line in docs/protocol-notes.md.
-- A value, result or cursor query for a feature that is switched off can hang
-  the scope's whole SCPI processor, display and front panel included, until it
-  is forcibly powered off (observed with cursors; a USB unplug does not help). Confirm the feature is on before any value query; never add raw
-  queries beyond the allow-list in `safety.py`; if a scope stops answering,
-  stop and tell the user (do not retry). Selecting an off channel as the waveform
-  source switches it on: check it is on first. docs/safety.md has the rules.
+- A cursor value query with cursors OFF hangs the scope's whole SCPI processor,
+  display and front panel included, until it is forcibly powered off (one
+  `:CURSor:MITem?` did it, 3 of 3 times; abort and USB unplug do not help).
+  `Scope.query` reads `:CURSor?` itself before every cursor value query and
+  refuses unless exactly ON: automatic, no flag; never add a bypass. The raw path has
+  no cursor value query (only `:CURSor?`, `TAGStyle?`, `XREFerence?`, `YREFerence?`);
+  `query`, `_query_bytes` and `_send` refuse text that is not one printable-ASCII line,
+  and `_send` refuses a `?` anywhere, quoted or not (one named exemption: the self-cal
+  close-out `*IDN?`); `query` and `_query_bytes` refuse any `;`; `quote()` refuses `;`, `?`,
+  `'` and `"` (whether the firmware honours quotes is unknown, never test it live); the
+  cursor matcher also catches the older `CRVA`/`CRMS`/`CRST`/`CRAU`/`CURSOR_` names.
+  Five other off-feature value queries (DVM, counter, simple and advanced measurement
+  value, edge level under trigger type PULSe) answered zeros and did not hang; the
+  never-tried ones (statistics, mask, search, history, decode results, a DVM/counter
+  source channel that is off, edge level under other types) keep an automatic check.
+  Never add raw queries beyond the allow-list in `safety.py`; if a scope stops
+  answering, stop and tell the user (do not retry). Selecting an off channel as the
+  waveform source switches it on: check it is on first. docs/safety.md has the rules.
 - Unknown queries get no reply and cost a full timeout, then `-113` in the error
   queue. That is expected, not a dead link; avoid sending them.
 - Go through the driver (it holds `/tmp/sds2354xhd.lock`), not raw pyusb, so the

@@ -130,8 +130,16 @@ def unquote(text: str) -> str:
 
 
 def quote(text: str) -> str:
-    if not text.isascii() or not text.isprintable() or '"' in text:
-        raise ValueError("a label must be printable ASCII without double quotes")
+    """A double-quoted SCPI string, or ValueError. Refuses non-printable or non-ASCII text, and the characters `"`, `;`, `?` and `'`:
+    whether this firmware splits a program message at a `;` inside a quoted string, treats a `?` inside one as a query, or accepts
+    single-quoted strings is unknown and must not be tested live, so none of them may reach the wire (a query or a second command
+    smuggled into a label could hang the instrument or bypass the typed checks). Fails closed."""
+    if not text.isascii() or not text.isprintable():
+        raise ValueError("a label or file name must be printable ASCII (no control characters, no non-ASCII)")
+    for ch in '";?\'':
+        if ch in text:
+            raise ValueError(f"a label or file name must not contain {ch!r}: whether the instrument treats it specially inside a "
+                             "quoted string is unknown, so it is refused (nothing was sent)")
     return f'"{text}"'
 
 

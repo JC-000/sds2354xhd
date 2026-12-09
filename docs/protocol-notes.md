@@ -145,19 +145,89 @@ reply says the setting may or may not have been applied.
 
 ## The hang
 
-On the real scope, `:CURSor:IXDelta?` and `:CURSor:MITem?` sent while cursors
-were off logged `-200,"Execution error"` and then the whole SCPI processor
-stopped answering (`*IDN?` included). The hang is total: the display froze, the
-front panel was dead, unplugging USB did not help, and only a forced power-off
-recovered it (all settings were intact afterwards). USBTMC abort, device clear
-and close/reopen all reported success at the USB level but did not restore SCPI.
-The class is wider than "values": `:CURS:MIT?` is a
-setting query for one cursor mode. The driver and the fake therefore treat any
-value, result, list, statistics or cursor query of a possibly disabled feature
-as dangerous (docs/safety.md), and the fake models the hang (cursor queries
-observed; measurement values, DVM and counter readings with the function off,
-and edge-trigger queries under another trigger type are *assumed* to be in the
-same class: not observed).
+One unit, one firmware (`*IDN?` version field `2.5.0.1.2.3.4`), a handful of
+observations. Everything below is what was seen, not a rule of the firmware.
+
+**What hangs it: a single cursor value query with cursors off.** A lone
+`:CURSor:MITem?` with cursors OFF stopped the whole SCPI processor (`*IDN?`
+included, display, touch and keys too) until a forced power-off. It was sent
+first and alone, after `:CURSor?` answered `OFF` and `:CURSor:TAGStyle?` answered
+`FOLLowing` (both of those are safe with cursors off). Reproduced three times:
+2026-12-08 22:12 (no abort sent), 2026-12-09 03:33 (the driver's USBTMC abort and
+clear-halt sent after the 6 s timeout) and 2026-12-09 03:41. Earlier, on
+2026-12-07, `:CURSor:IXDelta?` (twice, `-200` logged, scope still answering)
+and then `:CURSor:MITem?` (twice) froze it: that sequence is why the first
+guards existed, but the three single-query runs show the second query alone is
+enough. (Live-run logs of the three runs; not committed.)
+
+- **No software recovery.** The abort and clear-halt after the timeout did not
+  rescue it (the 03:33 run: `*IDN?` then got no reply in 10 s). Earlier,
+  device clear and close/reopen did not help either, and a USB unplug did not.
+  Only press-and-hold on the power key did (channel and trigger settings were as
+  found afterwards; `*ESE` and the `:WAV:` pointers were not: see below).
+- **The frozen clock, one timed observation.** In the third run the scope clock
+  had been checked against the host just before (0.33 s behind); the query went
+  out at 03:41:43.149 host time (about 03:41:42.8 scope time); the owner, before
+  being told the send time, read the frozen clock as 03:41:42, which matched the
+  send time to the second. The first run's frozen clock was read as 22:12:13
+  against a send at 22:12:18 host time, with no clock check before it: about 9 s
+  earlier than expected, unexplained (a misread is one possibility). Nothing more
+  general than this is known about when the display freezes.
+- **Not tested:** cursor value queries with cursors ON (never sent). Cursor
+  value queries other than `MITem?` (and the 2026-12-07 `IXDelta?`, which
+  logged `-200` first) were not sent alone with cursors off; treat all of them
+  as dangerous with cursors off. The queries that were observed to answer with
+  cursors off are `:CURSor?`, `:CURSor:TAGStyle?`, `:CURSor:XREFerence?` and
+  `:CURSor:YREFerence?` (docs/research/command-matrix.md). `:CURSor:MODE?` and
+  `:CURSor:SOURce?` answered at the first probe, when the cursor state was not
+  read, so they count as value queries. TODO-VERIFY: what cursor value queries
+  answer with cursors ON.
+- **Guard in the driver:** the raw path (`sds_raw_query`, CLI `raw`) carries no
+  cursor value query at all, only the four that answered with cursors off. The
+  typed methods go through `Scope.query`, which reads `:CURSor?` immediately
+  before every cursor value query and sends nothing unless the answer is exactly
+  ON (silence, OFF, or anything else: nothing more is sent). No flag, no
+  environment switch. Text that is not one line of printable ASCII is refused
+  before anything is written (a line break may run the second line as a new
+  message, never tested), every `;`-separated segment is examined (the older
+  LeCroy-style cursor names `CRVA`, `CRMS`, `CRST`, `CRAU` and `CURSOR_...`
+  count too, with or without a `C1:` prefix; whether this firmware implements
+  them is unknown), and the write path refuses a `?` ANYWHERE in the text, quoted
+  or not (so no write can leave a reply queued for the gate read to mistake for
+  its own); the one exception is the self-calibration close-out `*IDN?`. Whether
+  the firmware treats a `;` or `?` inside a quoted string as a separator or a
+  query was never tested and must not be, so labels and file names may not
+  contain `;`, `?`, `'` or `"` (the driver refuses them before anything is sent).
+  `query` and `_query_bytes` also refuse any `;` (no compound queries). It is not
+  atomic: a person at the front panel can switch cursors off between the read and
+  the query.
+- **A reply cut off mid-transfer:** a transfer that fails part way
+  through a reply (`TransportError`, not silence) now marks the `Scope` out of
+  step until `sync()`; a plain timeout is still handled by the sentinel sync.
+
+**Value queries of other features that are off: five tried, none hung.** One
+run each on 2026-12-08 (22:10, healthy unit; live-run log, not committed), each
+followed by a liveness check that passed. The source channel of the DVM and the
+counter was not read in those runs (presumably the default, on):
+
+| Query | State | Reply |
+|---|---|---|
+| `:DVM:CURRent?` | DVM OFF | `0.00E+00` |
+| `:MEASure:SIMPle:VALue? PKPK` | measurement OFF | `The number of measurements is zero` |
+| `:MEASure:ADVanced:P1:VALue?` | measurement OFF, mode SIMPle (item P1's own switch reads ON) | `0.000000E+00` |
+| `:TRIGger:EDGE:LEVel?` | trigger type PULSe (no other non-EDGE type tried) | `0.00E+00` |
+| `:COUNter:CURRent?` | counter OFF | `0.00E+00` |
+
+(The counter query had also answered `0.00E+00` in the earlier scan.) So the
+driver no longer treats these as hang risks: the typed readings (`dvm()`,
+`counter()`, `advanced_values()`) report an off feature as off instead of passing
+a meaningless zero on, and the raw path answers the DVM, counter and edge level
+readings without any manual step. Everything else of this kind was never tried:
+statistics, mask counts, search results, history frame and time, decode results,
+other edge-trigger fields under another type, `:TRIGger:EDGE:LEVel?` under a type
+other than EDGE and PULSe, and a DVM or counter reading whose source channel is
+off (whatever the feature state). Those keep an automatic check that refuses, worded
+as untested; they are precautions, not findings.
 
 When a missed reply is followed by silence on `*IDN?` for the whole patient
 check, or by a `-200` in the error queue (the signature observed on the real
@@ -168,6 +238,30 @@ server latches the same state (per process: the CLI and other server instances
 do not see it) until `sds_health_check` passes; persistent USB transport
 failures (two in a row) latch it too. Setting and clearing the latch happen
 under the server's lock.
+
+### What a forced power cycle resets (observed once, 2026-12-09)
+
+After the forced power-off that cleared the 2026-12-08 22:12 hang (owner: press
+and hold, booted normally; how long it was off is not recorded; live-run log, not
+committed, read at 03:26), against values set at 22:11:04:
+
+| Item | Set before | After the boot |
+|---|---|---|
+| `*ESE` | 44 | 0 |
+| `:WAV:WIDT` | WORD | BYTE |
+| `:WAV:STAR` | 1000 | 0 |
+| `:WAV:POIN` | 40 | 0 |
+| `:WAV:INT`, `:WAV:BYT`, `:SYSTem:REMote`, `:TRIG:TYPE` | not set | unchanged (1, LSB, OFF, EDGE) |
+
+- **No IEEE power-on bit seen:** the first `*ESR?` after boot read 0 (did not
+  show bit 7; one observation). The scope came up `Auto`
+  with the CH1 trace and an empty error queue.
+- Only the forced variant was run (one observation). Nothing is known about a
+  normal shutdown from this. Channel and trigger settings were already at a
+  defaults-like baseline, so whether those persist was not tested by this run.
+- The `*ESE` and `:WAV:` pointers set before the hang were therefore not kept
+  across it; the driver's leftover record is what tells a later session that
+  an earlier one did not end cleanly.
 
 ## Binary formats
 
@@ -397,8 +491,10 @@ digital, counter and DVM settings; cursors; references; mask creation; storage (
 waveform files); `:SYSTem:DATE` and `:SYSTem:TIME` (assumed `YYYYMMDD` and `HHMMSS`, the shapes of the replies;
 the guide's text for TIME says 8 digits); the generator (`C1:BSWV`, `C1:OUTP`). Value and result queries are
 gated and were not sent at all: advanced measurement values and statistics, mask counts, search count and event,
-history frame and time, decode results, cursor values (`IXDelta?` and `MITem?` are never sent by any tool). The
-reply shapes of those queries are unknown; the fake invents plausible ones (marked assumed in tests/fake_scope.py).
+history frame and time, decode results, cursor values (`IXDelta?` and `MITem?` are never sent by any tool, and were sent only
+with cursors OFF, where `MITem?` hung the unit: see "The hang"). TODO-VERIFY: no cursor value query has ever been sent with cursors ON on
+this unit; the driver's `:CURSor?` read before each one is the only protection, and an unverified tool refuses until one has been verified
+live. The reply shapes of those queries are unknown; the fake invents plausible ones (marked assumed in tests/fake_scope.py).
 Self-calibration: see "Self-calibration (observed)" below.
 
 ### Outcome of the second event (observed)

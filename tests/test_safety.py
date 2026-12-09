@@ -30,7 +30,8 @@ DENIED = [
     ":PRIN? PNG", ":PRIN? BMP",
     # the hang class: cursors, measurement values/statistics, results, lists
     ":CURS:IXD?", ":CURSor:IXDelta?", ":CURS:MIT?", ":CURSor:MITem?", ":CURS:XDEL?", ":CURS:MODE?", ":CURS:SOUR?",
-    ":CURS:MODE OFF", ":MEAS:SIMP:VAL? PKPK", ":MEAS:SIMP:VAL? ALL", ":MEAS:ADV:P1:VAL?", ":MEAS:ADV:STAT:VAL?",
+    ":CURS:SOUR1?", ":CURS:SOUR2?", ":CURS:X1?", ":CURS:X2?", ":CURS:Y1?", ":CURS:Y2?", ":CURS:YDEL?",
+    ":CURS:MODE OFF", ":CURS ON", ":CURS:X1 0", ":CURS:AXV?", ":CURS:MIT? 1", ":MEAS:SIMP:VAL? PKPK", ":MEAS:SIMP:VAL? ALL", ":MEAS:ADV:P1:VAL?", ":MEAS:ADV:STAT:VAL?",
     ":MEAS:ADV:P1?", ":MTES:COUN?", ":SEAR:COUN?", ":DEC:LIST?", ":DEC:BUS1:RES?", ":HIST:LIST?", ":HIST?",
     ":FUNC1:FFT:SEAR:RES?", ":MEAS:STAT?",
     # the legacy LeCroy-style dialect, which this firmware also answers
@@ -53,7 +54,7 @@ DENIED = [
     ":MEAS:SIMP:ITEM ?", ":CHAN1:SWIT ?", ":CHAN1:SWIT\x1f?", ":CHAN1:SWIT\xa0?", ":TIM:SCAL 1 ?", ":CHAN1:LAB:TEXT \"a\" ?",
     # indices out of range, missing or wrong where none is taken
     ":CHAN0:SWIT?", ":CHAN5:SWIT?", ":CHAN:SWIT?", ":CHAN10:SWIT?", ":FUNC9?", ":FUNC?", ":FUNC2?", ":FUNC1:OPER1?",
-    ":TIM1:SCAL?", ":ACQ2:TYPE?", ":CHAN2:LAB:TEXT?", ":CHAN3:LAB:TEXT?", ":COUN:CURR?",
+    ":TIM1:SCAL?", ":ACQ2:TYPE?", ":CHAN2:LAB:TEXT?", ":CHAN3:LAB:TEXT?", ":COUN1:CURR?", ":CURS:X3?", ":CURS:SOUR3?",
     # abbreviations that are neither the short nor the long form, odd tokens
     ":TIMEB:SCAL?", ":TIME:SCAL?", ":CHANN1:SCAL?", ":CHAN1:SC?", ":CHAN1:SCA?", ":T1M:SCAL?", ":CHAN1:SCAL!?",
     ":CHAN1::SCAL?", "::CHAN1:SCAL?", ":CHAN 1:SCAL?", ":CHAN-1:SCAL?", ":CHAN1.5:SCAL?",
@@ -81,6 +82,10 @@ ALLOWED = [
     ":MEAS:MODE?", ":MEAS:SIMP:SOUR?", ":MEAS:ADV:STAT?", ":MEAS ON", ":MEAS:SIMP:ITEM PKPK,ON",
     ":DISP:TYPE?", ":DISP:GRID?", ":DISP:INT?", ":DISP:PERS?", ":DISP:TRAN?", ":DISP:MENU?", ":DISP:COL?",
     ":DIG?", ":DIG:THR?", ":DEC?", ":SEAR?", ":MTES?", ":FUNC1?", ":FUNC1:OPER?", ":FUNC1:SOUR?",
+    # answered with the feature off / under another trigger type (2026-12-08): readable, nothing to confirm
+    ":DVM:CURR?", ":COUN:CURR?", ":TRIG:EDGE:LEV?",
+    # cursors: only the four that answered with cursors off (every cursor value query is in DENIED)
+    ":CURS?", ":CURSor?", ":CURS:TAGS?", ":CURS:XREF?", ":CURS:YREF?",
 ]
 
 
@@ -90,9 +95,11 @@ def test_allowed(cmd):
 
 
 def test_gates_name_the_precondition():
-    assert check_raw(":TRIG:EDGE:LEV?")[2] == "trig_edge"
-    assert check_raw(":TRIG:EDGE:SOUR?")[2] == "trig_edge"
-    assert check_raw(":DVM:CURR?")[2] == "dvm"
+    assert check_raw(":TRIG:EDGE:LEV?")[2] == "trig_level"  # EDGE (verified) or PULSe (once): other types refused as untested
+    assert check_raw(":TRIG:EDGE:SOUR?")[2] == "trig_edge"  # never queried under another type: automatic precaution
+    assert check_raw(":DVM:CURR?")[2] == "dvm"  # the source channel must not be off (untested)
+    assert check_raw(":COUN:CURR?")[2] == "counter"
+    assert [check_raw(f":CURS{t}?")[2] for t in ("", ":TAGS", ":XREF", ":YREF")] == [None] * 4
     assert check_raw(":CHAN1:SCAL?")[2] is None and check_raw(":TRIG:MODE?")[2] is None
     assert check_raw(":TRIG:EDGE:LEV 0.5")[2] is None  # writes carry no gate
 
@@ -130,10 +137,15 @@ def test_numbered_entries_accept_exactly_their_range():
 
 
 def test_allow_lists_hold_nothing_that_was_never_answered():
-    """READ_ALLOW only has queries from the probe table (docs/research/probe-findings.md)."""
-    never_probed = ("COUNter:CURRent", "MEASure:SIMPle:VALue", "CURSor", "TRIGger:RUN")
+    """READ_ALLOW only has queries that answered on the unit (docs/research/probe-findings.md, the 2026-12-08 runs). No cursor value
+    query is on it (never seen answered, with cursors on or off): only the four that answered with cursors off."""
+    never_probed = ("MEASure:SIMPle:VALue", "TRIGger:RUN")
     for pattern, _ in READ_ALLOW:
         assert not any(pattern == n or pattern.startswith(n + ":") for n in never_probed), pattern
+    answered_with_cursors_off = {"CURSor", "CURSor:TAGStyle", "CURSor:XREFerence", "CURSor:YREFerence"}
+    assert {p for p, _ in READ_ALLOW if p.startswith("CURSor")} == answered_with_cursors_off
+    for pattern, _ in READ_ALLOW:
+        assert "IXDelta" not in pattern and "MITem" not in pattern, pattern  # the two that hung: denied by name
 
 
 @pytest.mark.parametrize("cmd", [

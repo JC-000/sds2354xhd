@@ -55,8 +55,8 @@ class NotConfirmed(NotAllowed):
 class InstrumentUnresponsive(TransportError):
     """The scope's SCPI processor is not answering anything: not the query, not
     the error queue, not `*IDN?`. Do not retry or try other spellings: on
-    this unit a query for a disabled feature has hung it (display frozen, front
-    panel dead) until it was forcibly powered off."""
+    this unit a cursor value query with cursors off has hung it (display frozen,
+    front panel dead) until it was forcibly powered off."""
 
 
 def with_notes(e: BaseException) -> str:

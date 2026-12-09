@@ -289,8 +289,10 @@ def test_the_waveform_wait_is_generous_not_five_seconds():
 def test_a_readable_minus_200_after_a_missed_reply_is_reported_as_a_probable_hang(delay):
     fake, s = mk()
     fake.wedge_delay = delay
+    fake.state["MEASure"] = True  # measurement on, item not switched on: the fake's ASSUMED wedge (a cursor query would be refused
+    #                               by the driver's cursor guard before it was sent, which is the point of that guard)
     with pytest.raises(InstrumentUnresponsive, match="-200") as ei:
-        s.query(":CURS:IXD?")
+        s.query(":MEAS:SIMP:VAL? PKPK")
     assert "probably hung" in str(ei.value) and "forced power-off" in str(ei.value)
     assert s.dead  # on the first call, not the next
     n = len(fake.log)
@@ -302,8 +304,9 @@ def test_a_readable_minus_200_after_a_missed_reply_is_reported_as_a_probable_han
 def test_minus_200_unreadable_because_the_scope_already_stopped_is_a_hang_too():
     fake, s = mk()
     fake.wedge_delay = 1  # *IDN? is answered, the error queue is not
+    fake.state["MEASure"] = True  # the fake's assumed wedge (see above)
     with pytest.raises(InstrumentUnresponsive):
-        s.query(":CURS:IXD?")
+        s.query(":MEAS:SIMP:VAL? PKPK")
     assert s.dead
 
 

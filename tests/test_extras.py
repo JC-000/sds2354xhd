@@ -26,10 +26,21 @@ def test_advanced_state_reads_item_details_only_for_items_that_are_on():
     assert not fake.wedged and fake.errors == []
 
 
-@pytest.mark.parametrize("prep", ["measure off", "simple mode", "item off", "source off"])
+def test_advanced_values_with_measurement_off_report_off_and_send_no_value_query():
+    """Measurement off: `:MEAS:ADV:P1:VAL?` answered 0.000000E+00 on the real unit (no hang), so nothing is refused; the item is
+    reported as skipped because the zero is not a measurement."""
+    fake, s = mk()
+    fake.state["MEASure"] = False
+    fake.state["MEASure:MODE"] = "ADVanced"
+    out = s.advanced_values([1])
+    assert out["values"] == {} and "switched off" in out["skipped"]["P1"]
+    assert not any(c.endswith("VAL?") for c in fake.commands()) and not fake.wedged
+
+
+@pytest.mark.parametrize("prep", ["simple mode", "item off", "source off"])
 def test_advanced_values_are_refused_unless_every_gate_holds_and_nothing_is_sent(prep):
     fake, s = mk()
-    fake.state["MEASure"] = prep != "measure off"
+    fake.state["MEASure"] = True
     fake.state["MEASure:MODE"] = "SIMPle" if prep == "simple mode" else "ADVanced"
     fake.generic[(("MEASURE", ""), ("ADVANCED", ""), ("P", "1"))] = "OFF" if prep == "item off" else "ON"
     if prep == "source off":

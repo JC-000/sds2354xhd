@@ -13,13 +13,16 @@ offline against a fake scope and a fake USB device that model what was measured.
 [docs/protocol-notes.md](docs/protocol-notes.md), "Not yet verified on
 hardware".
 
-**Read this before using it on a real scope:** this firmware can hang its whole
-SCPI processor on a value query for a feature that is switched off (cursor
-queries while cursors were off did; the display froze, the front panel died, and only a forced power-off recovered
-it). The
-driver therefore never asks for a computed value without checking the feature
-is on, raw queries are allow-listed, and a scope that stops answering is
-reported once and then left alone (a busy scope is given time first). See [docs/safety.md](docs/safety.md).
+**Read this before using it on a real scope:** on the unit this was built on (one unit, one
+firmware), a single cursor value query sent while cursors were off hung the whole SCPI
+processor (the display froze, the front panel died, and only a forced power-off recovered
+it; three times out of three, and the USB abort did not help). The driver therefore reads
+`:CURSor?` itself before every cursor value query it sends and sends nothing unless
+cursors are on: automatic, nothing to confirm, no way to switch it off; the raw path
+carries no cursor value query at all. Five other off-feature value queries were tried and
+did not hang; the ones never tried keep an automatic check. Raw queries are allow-listed, and a scope that stops answering
+is reported once and then left alone (a busy scope is given time first). See
+[docs/safety.md](docs/safety.md).
 
 ## Install
 

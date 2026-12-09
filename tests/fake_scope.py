@@ -7,15 +7,24 @@ instrument (tests/fixtures/wavedesc_c1_byte.bin) patched for the current state.
 It is a `Transport`, so the driver runs on it unchanged, and `respond()` can
 stand behind a fake USB device (fake_usb.py).
 
-The wedge. On the real scope, cursor value queries sent while cursors were off
-logged `-200,"Execution error"` and then the whole SCPI processor stopped
-answering (display frozen, front panel dead) until forcibly powered off. The fake
-reproduces that for the cursor queries (observed; `delay` makes the -200 readable
-for a few more commands first), and *assumes* the same for other value queries of
-a disabled feature (measurement values with measurement or the item off, DVM/counter
-readings with the function off, edge-trigger queries while another trigger type is
-selected): guesses that make the tests strict, not observed behaviour. Once wedged it
-answers nothing until `reset_wedge()`.
+The wedge. On the real scope a cursor value query sent while cursors were off (a
+single `:CURSor:MITem?` was enough, 3 of 3 times; earlier also `IXDelta?` with a
+`-200`) stopped the whole SCPI processor answering (display frozen, front panel
+dead) until forcibly powered off, and no USBTMC abort helped. The fake reproduces
+that for every cursor query except `:CURSor?`, `TAGStyle?`, `XREFerence?` and
+`YREFerence?` (`wedge_delay` makes a -200 readable for a few more commands first). The -200 is an ASSUMPTION: no -200 was ever
+read in the three single-query runs (the unit never answered again). The cursor values answered with cursors ON are made up
+too: none was ever observed. The fake parses like a (forgiving) real parser: line breaks, NUL and `;` split the text and EVERY
+segment is answered, so a cursor query hidden behind another command wedges it.
+Once wedged it answers nothing, whatever is sent or aborted, until `reset_wedge()`.
+Five other off-feature queries ANSWERED on the real unit and the fake answers them as
+it did: `:DVM:CURRent?` and `:COUNter:CURRent?` with the function off (0.00E+00),
+`:MEASure:SIMPle:VALue? PKPK` with measurement off ("The number of measurements is
+zero"), `:MEASure:ADVanced:P1:VALue?` with measurement off (0.000000E+00),
+`:TRIGger:EDGE:LEVel?` under trigger type PULSe (0.00E+00; one run, no other type tried). The fake still
+*assumes* a hang for the untried ones (measurement value with the item off but
+measurement on, other edge fields, statistics, mask/search/history/decode results):
+guesses that make the tests strict, not observed behaviour.
 
 Measured on the real scope and modelled: reading a waveform whose channel is off
 switches that channel on (and halves the sample rate), and the reply is the short
@@ -419,7 +428,31 @@ class FakeScope(Transport):
             self._dead = True
 
     # ---- the instrument
+    _SAFE_CURSOR = re.compile(r"\s*:?(CURS|CURSOR)(:(TAGS|TAGSTYLE|XREF|XREFERENCE|YREF|YREFERENCE))?\s*\?\s*")
+
     def respond(self, command: str) -> bytes | None:
+        """One program message. Like the instrument's parser (as assumed): a line break (CR, LF) or NUL ends a message and the rest
+        runs as a new one, `;` separates commands inside one (a segment without a leading colon is relative to the previous one's
+        path), every segment is answered, and the replies of a compound are joined with `;`. Segments are never skipped: a cursor
+        value query hidden anywhere in the text wedges the fake whatever precedes it."""
+        if len(re.split(r"[;\r\n\x00]", command)) == 1:
+            return self._respond_one(command)
+        replies = []
+        for line in re.split(r"[\r\n\x00]", command):
+            path: list[str] = []
+            for seg in line.split(";"):
+                if not seg.strip():
+                    continue
+                if not seg.lstrip().startswith((":", "*")) and len(path) > 1:
+                    seg = ":" + ":".join(path[:-1]) + ":" + seg.strip()
+                head = seg.strip().split(" ")[0].rstrip("?").lstrip(":")
+                path = head.split(":") if head and not head.startswith("*") else []
+                r = self._respond_one(seg)
+                if r:
+                    replies.append(r.rstrip(b"\n"))
+        return b";".join(replies) + b"\n" if replies else None
+
+    def _respond_one(self, command: str) -> bytes | None:
         if self._dead:
             return None  # the SCPI processor is gone: nothing is ever answered
         if self.countdown is not None:
@@ -430,6 +463,12 @@ class FakeScope(Transport):
         return self._respond(command)
 
     def _respond(self, command: str) -> bytes | None:
+        if self._cursor_value_query_with_cursors_off(command):
+            # observed on the real scope: IXDelta?/MITem? with cursors off (every other cursor query is assumed alike). The fake is
+            # deliberately more forgiving than the standard about what it takes for a cursor query (any prefix of two letters or more of
+            # CURSOR, a numeric suffix, whitespace before `?`, any text after it), so that a spelling the driver misses wedges it.
+            self._wedge("cursor value or setting query while cursors are off", delay=self.wedge_delay)
+            return None
         mnemonics, is_query, args = header_parts(command)
         if not mnemonics:
             return None
@@ -468,12 +507,6 @@ class FakeScope(Transport):
             return None
         if header_matches("SYSTem:ERRor", mnemonics) and is_query:
             return (self.errors.pop(0) if self.errors else '0,"No error"').encode() + b"\n"
-        if header_matches("CURSor", mnemonics, prefix=True) and is_query and not self.state["CURSor"] \
-                and not any(header_matches(f"CURSor:{x}", mnemonics) for x in ("TAGStyle", "XREFerence", "YREFerence")) \
-                and not header_matches("CURSor", mnemonics):
-            # observed on the real scope: IXDelta?/MITem? with cursors off (the others are assumed alike)
-            self._wedge("cursor value or setting query while cursors are off", delay=self.wedge_delay)
-            return None
         computed = self._computed_query(mnemonics, is_query, args, command)
         if computed is not NotImplemented:
             return computed
@@ -500,7 +533,9 @@ class FakeScope(Transport):
             return self.trigger_status.encode() + b"\n"
         if header_matches("TRIGger:EDGE", mnemonics, prefix=True) and is_query \
                 and self.state["TRIGger:TYPE"] != "EDGE":
-            self._wedge("edge-trigger query while another trigger type is selected (assumed)")
+            if header_matches("TRIGger:EDGE:LEVel", mnemonics) and self.state["TRIGger:TYPE"].upper() in ("PULSE", "PULS"):
+                return b"0.00E+00\n"  # observed (2026-12-08, once): answered under type PULSe, the unit stayed alive
+            self._wedge("edge-trigger query while another trigger type is selected (assumed; LEVel under PULSe is the one observed answer)")
             return None
         if header_matches("ACQuire:POINts", mnemonics) and is_query:
             if self._stale and self._stale[2] > 0:
@@ -534,8 +569,10 @@ class FakeScope(Transport):
             return None
         if header_matches("MEASure:SIMPle:VALue", mnemonics) and is_query:
             item = args.upper()
-            if not self.state["MEASure"] or item not in self.measure_items:
-                self._wedge("measurement value query with measurement or the item off (assumed)")
+            if not self.state["MEASure"]:
+                return b"The number of measurements is zero\n"  # observed (2026-12-08, PKPK, measurement OFF): no hang
+            if item not in self.measure_items:
+                self._wedge("measurement value query with the item off, measurement on (assumed, never tried)", delay=self.wedge_delay)
                 return None
             if item not in self.measure_values:
                 return self._undefined(command, is_query)
@@ -547,11 +584,9 @@ class FakeScope(Transport):
                 v = v * (1 + 0.05 * self._jit)  # visible in the fake's 3-digit formatting
             return b"****\n" if v is None else _f(v).encode() + b"\n"
         if header_matches("DVM:CURRent", mnemonics) and is_query and not self.state["DVM"]:
-            self._wedge("DVM reading with the DVM off (assumed)")
-            return None
+            return b"0.00E+00\n"  # observed (2026-12-08): answered with the DVM off, no hang
         if header_matches("COUNter:CURRent", mnemonics) and is_query and not self.state["COUNter"]:
-            self._wedge("counter reading with the counter off (assumed)")
-            return None
+            return b"0.00E+00\n"  # observed (2026-12-08): answered with the counter off, no hang
         for pattern, kind, writable in self.entries:
             if self._matches(pattern, mnemonics):
                 return self._entry(pattern, kind, writable, command, is_query, args)
@@ -564,6 +599,14 @@ class FakeScope(Transport):
         if g is not NotImplemented:
             return g
         return self._undefined(command, is_query)
+
+    def _cursor_value_query_with_cursors_off(self, segment: str) -> bool:
+        if self.state["CURSor"]:
+            return False
+        m = re.match(r"\s*:*\s*([A-Za-z]+)\d*", segment)
+        if not m or len(m.group(1)) < 2 or not "CURSOR".startswith(m.group(1).upper()):
+            return False
+        return "?" in segment and not self._SAFE_CURSOR.fullmatch(segment.upper())
 
     def _gq(self, query: str) -> str:
         mn, _, _ = header_parts(query)
@@ -583,6 +626,8 @@ class FakeScope(Transport):
         if is_query and len(n) == 4 and n[0].startswith("MEAS") \
                 and n[1].startswith("ADV") and re.fullmatch(r"P", n[2]) and n[3].startswith(("VAL", "STAT", "SHI")):
             k = digits[2]
+            if n[3].startswith("VAL") and not self.state["MEASure"]:
+                return b"0.000000E+00\n"  # observed (2026-12-08, P1, measurement OFF, mode SIMPle): no hang
             ok = self.state["MEASure"] and self._gq(":MEAS:ADV:LIN?") != "" and self.state["MEASure:MODE"] == "ADVanced" \
                 and self._gq(f":MEASure:ADVanced:P{k}?").upper() == "ON"
             if n[3].startswith("STAT"):

@@ -47,10 +47,14 @@ mcp = MCPServer(
         "saved file if you need more. Files are only written inside the data directory and never "
         "replace existing ones. For a stable record stop the acquisition first (sds_control stop) or "
         "use single and sds_trigger_status with wait_seconds; a running scope can change between chunks. "
-        "Only ask for values of features that are switched on: this firmware can hang its whole SCPI "
-        "processor on a value query for a disabled feature (cursors, measurements, a channel that is "
-        "off). The tools check this for you; sds_raw_query only "
-        "allows a short list of state queries for the same reason. If a tool reports that the scope "
+        "Cursor value queries with cursors off hang this firmware's whole SCPI "
+        "processor (one query was enough, three times out of three); the driver reads :CURSor? "
+        "itself before every cursor value query a tool sends and refuses unless cursors are on, so there "
+        "is nothing for you to confirm; sds_raw_query carries no cursor value query at all. Other features "
+        "that are off did not hang it when tried (DVM and counter readings, simple and advanced measurement "
+        "values, edge level under trigger type PULSe: they answered zeros or a text saying there are no "
+        "measurements); the tools skip or refuse those that were never tried. sds_raw_query only "
+        "allows a short list of queries seen answered. If a tool reports that the scope "
         "is not answering, or logged -200 after a missed reply, stop: do not retry or try other "
         "commands, tell the user. The hang is total (display frozen, front panel dead, a USB unplug "
         "does not help) and only a forced power-off recovered it; a second state, USB writes timing out "
@@ -276,7 +280,7 @@ async def sds_set_channel(
         default=None, description="Input impedance. 50 ohm needs confirm_50_ohm_source"),
     invert: bool | None = None,
     unit: Literal["V", "A", "W", "U"] | None = None,
-    label: str | None = Field(default=None, description="Label text (printable ASCII)"),
+    label: str | None = Field(default=None, description="Label text: printable ASCII without ; ? ' or \" (refused, nothing sent)"),
     label_visible: bool | None = None,
     skew: float | None = Field(default=None, description="Seconds"),
     confirm_50_ohm_source: bool = Field(
@@ -355,8 +359,9 @@ async def sds_measure(
     check_acquisition: bool = Field(default=True, description="Check that the scope is acquiring and flag the values if it is not"),
 ) -> dict[str, Any]:
     """Read scope measurements (simple measurement mode) of a channel, which must
-    be on. Refuses if measurement is switched off unless enable=true (a value
-    query for an off measurement can hang the scope). The items are switched on
+    be on. Refuses if measurement is switched off unless enable=true (with it off the unit has
+    no value to give; that flag is about not changing what the user sees, it is not a hang
+    precaution). The items are switched on
     for the reads and off again unless leave_on (items cannot be queried: one the
     user already had on the screen is switched off too); the simple-measurement
     source is switched to `source` for the reads and put back. If the call fails,
@@ -384,7 +389,8 @@ async def sds_dvm(
     mode: Literal["DCavg", "DCRMs", "ACRMs", "PKPK", "AMPLitude"] | None = None,
 ) -> dict[str, Any]:
     """Digital voltmeter: with no arguments, read it; otherwise change it. The
-    value is only read while it is enabled (3-digit reading)."""
+    value is only read while it is enabled (3-digit reading); with it off, `value` is null
+    (the unit would answer a meaningless 0.00E+00; that is not a hang)."""
     return await _run(lambda s: s.set_dvm(enabled=enable, source=source, mode=mode)
                       if any(v is not None for v in (enable, source, mode)) else s.dvm())
 
@@ -396,7 +402,8 @@ async def sds_counter(
     mode: str | None = Field(default=None, description="Counter mode keyword, e.g. FREQuency"),
 ) -> dict[str, Any]:
     """Hardware frequency counter: with no arguments, read it; otherwise change
-    it. The value is only read while it is enabled."""
+    it. The value is only read while it is enabled; with it off, `value` is null (the unit would
+    answer a meaningless 0.00E+00; that is not a hang)."""
     return await _run(lambda s: s.set_counter(enabled=enable, source=source, mode=mode)
                       if any(v is not None for v in (enable, source, mode)) else s.counter())
 
@@ -461,7 +468,7 @@ mcp.tool(annotations=SAFE_CHANGE)(sds_decode)
 @mcp.tool(annotations=ACTION)
 async def sds_decode_result(bus: Literal[1, 2], max_chars: int = Field(default=4000, ge=100, le=20000)) -> dict[str, Any]:
     """The decoded frames of a bus, as text (cut at max_chars). Refused unless decode is on, the bus is on and
-    every channel the protocol reads is on: a result query for a disabled decoder can hang the scope."""
+    every channel the protocol reads is on (a result query with decode off was never tried: an automatic precaution)."""
     return await _run(lambda s: s.decode_result(bus, max_chars=max_chars))
 
 
@@ -545,9 +552,10 @@ async def sds_measure_advanced_values(
     items: list[int] = Field(default_factory=lambda: [1], description="Only item 1 is verified on this unit; other items are refused as unverified"),
     stats: list[str] | None = Field(default=None, description="Only MEAN is verified; CURRent MAXimum MINimum STDev COUNt are refused as unverified"),
 ) -> dict[str, Any]:
-    """Value of advanced measurement item P1 (and optionally its MEAN statistic), asked for only while measurement is on, in
-    ADVanced mode, with the item on, ONE analog source that is on and no second source (otherwise refused: such queries can
-    hang the scope). Other items, items with a second source and the other statistics are refused as unverified. Statistics
+    """Value of advanced measurement item P1 (and optionally its MEAN statistic), asked for only while measurement is on (with it
+    off the item is reported under `skipped`: the unit answers a meaningless 0, no hang), in ADVanced mode, with the item on, ONE
+    analog source that is on and no second source (otherwise refused, the state this query was verified in). Other items, items
+    with a second source and the other statistics are refused as unverified. Statistics
     need statistics switched on and are asked for after a 2 s settle wait."""
     return await _run(lambda s: s.advanced_values(items, stats))
 
@@ -572,8 +580,10 @@ async def sds_cursors(
 
 @mcp.tool(annotations=ACTION)
 async def sds_cursor_values() -> dict[str, Any]:
-    """Manual cursor positions and deltas. Refused unless cursors are on, in manual mode, with both sources on:
-    cursor value queries hung this firmware when cursors were off."""
+    """Manual cursor positions and deltas. Refused unless cursors are on, in manual mode, with both sources on. The driver reads
+    `:CURSor?` itself before every cursor value query and sends nothing if cursors are not ON: with cursors off such a query hangs
+    the whole instrument until a forced power-off (observed 3 of 3 times). No confirmation is involved and none is accepted.
+    Never tried with cursors ON on this unit (unverified)."""
     return await _run(lambda s: s.cursor_values())
 
 
@@ -584,7 +594,8 @@ async def sds_reference(
     label_text: str | None = None,
     save_from: Literal["C1", "C2", "C3", "C4"] | None = Field(default=None, description="Save this channel (must be on) as the reference"),
 ) -> dict[str, Any]:
-    """Reference waveforms A-D: read all four (no arguments) or change one (scale, position, label, or save a channel into it)."""
+    """Reference waveforms A-D: read all four (no arguments) or change one (scale, position, label, or save a channel into it).
+    `label_text` is printable ASCII without ; ? ' or " (refused, nothing sent)."""
     return await _run(lambda s: s.reference_config(ref, scale=scale, position=position, label=label,
                                                    label_text=label_text, save_from=save_from)
                       if ref else s.reference_state())
@@ -823,11 +834,18 @@ async def sds_raw_query(
     timeout_s: float = Field(default=5.0, ge=1, le=30),
 ) -> dict[str, Any]:
     """Send one SCPI query from a short allow-list of state and setting queries
-    (the ones seen answered while their feature was off). Computed values,
-    results, cursors, binary replies and everything else are refused: this
-    firmware can hang on queries it does not expect, which is why this tool is
-    not marked read-only. Unknown queries that pass cost the whole timeout
-    (the error queue then says -113). The reply is cut at 8000 characters."""
+    (the ones seen answered). Results, lists, statistics, binary replies and every other
+    query not on the list are refused. Of the cursor queries only `:CURSor?`, `TAGStyle?`, `XREFerence?` and
+    `YREFerence?` (answered with cursors off) are allowed; every cursor VALUE query
+    (`MODE?`, `SOURce1/2?`, `X1?` `X2?` `XDELta?` `Y1?` `Y2?` `YDELta?`) is refused here, as
+    any query never seen answered is (use `sds_cursor_values`), and `:CURSor:IXDelta?` and
+    `:CURSor:MITem?` are refused by name. The query must be one line of printable ASCII.
+    The DVM, counter and edge-level readings are allowed, but are checked automatically and
+    refused as untested when their source channel is off (DVM, counter) or the trigger type is
+    not EDGE/PULSe (edge level). This tool is not
+    marked read-only because two allow-listed queries change instrument state: `:SYSTem:ERRor?`
+    pops the error queue (which the driver's setter confirmation and its hang check depend on)
+    and `*ESR?` clears the event status register. The reply is cut at 8000 characters."""
     def act(s: Scope):
         text = s.raw_query(command, timeout=timeout_s)
         cut = len(text) > RAW_REPLY_LIMIT

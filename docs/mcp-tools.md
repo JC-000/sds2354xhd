@@ -8,8 +8,12 @@ JSON objects; failures are tool errors with an explanatory message.
 
 Annotations: **RO** read-only, **change** non-destructive state change
 (idempotent), **action** non-destructive and not idempotent (this includes the
-tools that write files and `sds_raw_query`, which is not read-only because a
-query this firmware dislikes can hang it), **destructive** replaces the user's
+tools that write files, the value and result readers that are not verified yet
+(`sds_cursor_values`, `sds_decode_result`, `sds_measure_advanced_values`,
+`sds_mask_counts`, `sds_search_results`, `sds_history_frames`) and
+`sds_raw_query`, which is not read-only because two allow-listed queries change
+instrument state (`:SYSTem:ERRor?` pops the error queue, `*ESR?` clears the event status
+register); none of this is a manual-approval step in the driver), **destructive** replaces the user's
 setup or can do anything.
 
 | Tool | Kind | What it does |
@@ -28,7 +32,7 @@ setup or can do anything.
 | `sds_trigger_config` | change | Read or change the settings of any trigger type (22 types incl. serial triggers); only the active type's fields are read; only verified setters can be sent |
 | `sds_decode_state` | RO | Serial decode state per bus (settings only while a bus is on) |
 | `sds_decode` | change | Configure a decode bus (on/off, protocol, format, settings, list view); unverified setters are refused |
-| `sds_decode_result` | RO | Decoded frames of a bus; refused unless decode, the bus and its source channels are on |
+| `sds_decode_result` | action | Decoded frames of a bus; refused unless decode, the bus and its source channels are on (a result query with decode off was never tried: an automatic precaution) |
 | `sds_math` | change | Math function F1-F4; operator-specific fields only while the function is on and has that operation |
 | `sds_measure_setup` | change | Measurement mode, thresholds, gate, strategy, statistics setup |
 | `sds_search` | change | Search on/off, mode and mode settings (read only while on) |
@@ -40,13 +44,13 @@ setup or can do anything.
 | `sds_counter_settings` / `sds_dvm_settings` | change | Counter (totalizer, statistics, level) and DVM (hold, alarm, auto range) extras; read only while on |
 | `sds_acquisition_extras` | change | Acquire mode and memory management; read-only sample rate and resolution |
 | `sds_measure_advanced` | change | Advanced measurement items P1-P12 (type, sources, on/off), statistics on/reset |
-| `sds_measure_advanced_values` | RO | Item values and statistics; refused unless measurement is on, mode ADVanced, the item and its source channel are on |
+| `sds_measure_advanced_values` | action | Item values and statistics; the item is listed under `skipped` while measurement is off (the unit answers a meaningless 0, no hang); refused unless mode ADVanced, the item and its source channel are on |
 | `sds_cursors` | change | Cursor state and setup (mode, axis, sources, positions); changes need cursors on |
-| `sds_cursor_values` | RO | Manual cursor positions and deltas; refused unless cursors are on, manual mode, both sources on. Never sends `IXDelta?`/`MITem?` |
+| `sds_cursor_values` | action | Manual cursor positions and deltas; refused unless cursors are on, manual mode, both sources on. The driver reads `:CURSor?` before every cursor value query and sends nothing unless it answers ON (no confirmation). Never sends `IXDelta?`/`MITem?`. Never tried with cursors on (unverified) |
 | `sds_reference` | change | Reference waveforms A-D: read, scale, position, label, save a channel into one |
-| `sds_mask_counts` / `sds_mask_create` | RO / change | Pass/fail counts (mask test and source on); create the mask from the trace |
-| `sds_search_results` | RO | Event count and central event; search and source on |
-| `sds_history_frames` | change | Current frame, select a frame, acquisition timestamp; history on |
+| `sds_mask_counts` / `sds_mask_create` | action / change | Pass/fail counts (mask test and source on); create the mask from the trace |
+| `sds_search_results` | action | Event count and central event; search and source on |
+| `sds_history_frames` | action | Current frame, select a frame, acquisition timestamp; history on |
 | `sds_save_setup` / `sds_recall_setup` | destructive | Internal setup slots 1-10; `confirm=true` |
 | `sds_save_waveform` | destructive | Save a channel to `local/<name>.<bin|csv|ref>` in internal storage only; `confirm=true` |
 | `sds_clock` / `sds_set_clock` | RO / change | Read the scope clock; set it to this computer's local time |
@@ -56,9 +60,9 @@ setup or can do anything.
 | `sds_self_cal_finish` | action | After the quiet period (default 900 s; refused earlier without opening USB): one `*IDN?`, one patient read (the reply must be this unit's identity), the error queue, then removes the record, then reads the remote lock and, if it is ON, sends `:SYSTem:REMote OFF`. Completion is inferred, the status query is never used. `clear=true` with `owner_checked_screen=true` is ONLY for the person at the instrument after looking at the screen: it sends nothing, works while the server is latched, and is refused before the deadline |
 | `sds_clear_sweeps` | action | Clear persistence and averaging |
 | `sds_wavegen` | destructive | SDG-style generator: state, basic wave (limited to 5 Vpp), output on needs `confirm_output_load` |
-| `sds_measure` | change | Simple-mode measurements of a channel that is on; needs measurement on or `enable=true`; items are switched off again unless `leave_on` |
-| `sds_dvm` | change | Read or change the digital voltmeter (the reading needs the source channel on; a note says so otherwise) |
-| `sds_counter` | change | Read or change the frequency counter (same rule) |
+| `sds_measure` | change | Simple-mode measurements of a channel that is on; needs measurement on or `enable=true` (so that the call does not change what the user sees; with measurement off the unit answers "The number of measurements is zero", it does not hang); items are switched off again unless `leave_on` |
+| `sds_dvm` | change | Read or change the digital voltmeter (`value` is null while it is off, and a note says so when the source channel is off; `:DVM:CURRent?` with the DVM off answered 0.00E+00, no hang) |
+| `sds_counter` | change | Read or change the frequency counter (same rule; `:COUNter:CURRent?` with it off answered 0.00E+00) |
 | `sds_screenshot` | action | Screen as image content; optional save to a new file in the data directory |
 | `sds_waveform` | action | Waveform of a channel that is on, to a new file plus statistics and optional preview |
 | `sds_raw_query` | action | One query from the allow-list; reply cut at 8000 characters |
@@ -99,9 +103,20 @@ verify `TODO-VERIFY`, with a line in `docs/protocol-notes.md`.
 
 ## Cursors and the raw tools
 
-There is no cursor tool, and `sds_raw_query` refuses the whole cursor family
-(even `:CURS:MODE?`, which the probe saw answered): cursor value queries hung the
-scope while cursors were off, and there is no known-safe query for "cursors are on".
+`sds_cursors` and `sds_cursor_values` are the cursor tools. `sds_raw_query` allows only
+the cursor state queries (`:CURSor?`, `TAGStyle?`, `XREFerence?`, `YREFerence?`, which
+answered with cursors off). Every cursor value query (`MODE`, `SOURce1/2`, `X1/X2/XDELta`,
+`Y1/Y2/YDELta`, ...) is refused on the raw path like any query never seen answered, and
+`:CURSor:IXDelta?` and `:CURSor:MITem?` are refused by name (a single `:CURSor:MITem?` with
+cursors off hung the scope, 3 of 3 times). `sds_cursor_values` (typed) sends them only after
+`Scope.query` has read `:CURSor?` in the same session and it answered exactly ON; there is no
+flag that skips the check, and nobody has to approve anything. Cursor value queries with
+cursors on were never tried on this unit (TODO-VERIFY).
+Labels (`sds_set_channel` `label`, `sds_reference` `label_text`) are printable ASCII without `;`,
+`?`, `'` or `"`: the driver refuses them with nothing sent, because whether the firmware treats
+those inside a quoted string as separators or queries was never tested and must not be. File names
+for saving are limited to letters, digits, `-` and `_`. Every write with a `?` anywhere in it is
+refused, quoted or not.
 `sds_raw_query` takes only the exact allow-listed state queries (no arguments, a
 timeout of at least one second); `sds_raw_write` only the driver's own configuration
 setters, never impedance, autoset, waveform interval or byte order. See

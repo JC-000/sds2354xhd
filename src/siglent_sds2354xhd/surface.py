@@ -2,10 +2,11 @@
 decode, and the other subsystems that follow. Settings come from the guide-derived field tables in
 `specs.py`; the engine is `groups.py`.
 
-Safety rule of this firmware (docs/safety.md): a value, result or mode-specific query for a feature that
-is off, or in another mode, can hang the whole instrument. So every method here reads a known-safe state
-query first (the on/off or mode selector the matrix shows answered) and only then asks for anything that
-depends on it.
+Safety rule of this firmware (docs/safety.md): a cursor value query with cursors off hung the whole instrument
+(handled in `Scope.query`, on every path). Other value, result or mode-specific queries for a feature that is off,
+or in another mode, were mostly never tried, so every method here reads a known-safe state query first (the on/off
+or mode selector the matrix shows answered) and only then asks for anything that depends on it: an automatic
+precaution, not a finding (five such queries were tried and did not hang).
 """
 
 from __future__ import annotations
@@ -143,13 +144,13 @@ class SurfaceMixin(GroupMixin):
 
     def decode_result(self, bus: int, max_chars: int = 4000) -> dict:
         """The decoded frames of a bus. Asked for only while decode is on, the bus is on, it has a
-        protocol and every analog source of its protocol is a channel that is on (a result query for a
-        feature that is off may hang this firmware)."""
+        protocol and every analog source of its protocol is a channel that is on (a result query with decode off was
+        never tried; an automatic precaution)."""
         n = _bus(bus)
         self._require_verified("query.decode_result")
         if not self._b(":DEC?"):
-            raise NotAllowed("decode is switched off: a result query for a disabled decoder can hang the scope "
-                             "(switch decode on with sds_decode first)")
+            raise NotAllowed("decode is switched off: its result was not queried (never tried with it off; a precaution). "
+                             "Switch decode on with sds_decode first")
         if not self._b(f":DEC:BUS{n}?"):
             raise NotAllowed(f"decode bus {n} is off: switch it on first")
         proto = canon_reply(self.query(f":DEC:BUS{n}:PROT?"), DECODE_PROTOCOLS)

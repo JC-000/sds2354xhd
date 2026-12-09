@@ -6,21 +6,62 @@ screen). This firmware adds one more: it can hang.
 
 ## The hang
 
-On the real unit, cursor value queries (`:CURSor:IXDelta?`, `:CURSor:MITem?`)
-sent while cursors were off logged `-200,"Execution error"` and then the whole
-SCPI processor stopped answering, `*IDN?` included. The hang is total: the
-display froze, the front panel was dead, unplugging USB did not help, and only a
-forced power-off recovered it (settings were intact afterwards). USB-level
-recovery (abort, device clear, reopen) reported success and did not help. So:
+One unit, one firmware, three observations (details and logs: docs/protocol-notes.md,
+"The hang"). A single `:CURSor:MITem?` sent with cursors OFF stopped the whole SCPI
+processor, `*IDN?` included: the display froze at the moment of the query, the front
+panel was dead, and only a forced power-off recovered it (settings kept, but see "what a
+forced power cycle resets" in protocol-notes.md). The driver's own USBTMC abort and
+clear-halt after the timeout did not help, so there is no software recovery. Cursor
+value queries with cursors ON were never tested.
 
-- **Never ask for a computed value of a feature that is off.** The driver
-  checks first (the DVM and counter readings also need their *source channel*
-  on): `measure` needs the channel on, `:MEAS?` on (or `enable=True`)
-  and switches each item on before reading it; `fetch_waveform` needs the
-  channel on *before it sends `:WAV:SOUR`* (selecting an off channel and reading
-  it switched it on, measured); the DVM and counter readings are only requested
-  while the function is on; the trigger's edge fields are only read while the
-  type is EDGE; cursors are not offered at all.
+- **The cursor guard (automatic, narrow, not switchable).** `Scope.query` reads
+  `:CURSor?` itself, in the same session, immediately before ANY cursor value query, and
+  sends nothing unless the answer is exactly ON (silence or any other reply: refused, nothing
+  more is sent, no retry). That covers every typed path, because they all end in `query`:
+  `cursor_values`, `snapshot`/`sds_status`, `sds_cursor_values` and the CLI. There is no
+  flag, confirmation or environment variable that bypasses it, and nothing for the user to
+  approve. Which queries count: every query under `:CURSor` except `:CURSor?`,
+  `:CURSor:TAGStyle?`, `:CURSor:XREFerence?` and `:CURSor:YREFerence?` (the ones seen
+  answering with cursors off), matched fail-closed: EVERY `;`-separated segment is
+  examined, any abbreviation of two letters or more counts, and a detached `?`, an
+  argument or any text after the `?` makes it a value query. Text that is not exactly one
+  line of printable ASCII (no CR, LF, NUL, TAB or other control character) is refused by
+  `query`, `_query_bytes` and `_send` before anything is written, because a line break may
+  run what follows as a new message. The write path refuses every query (a `?` anywhere in
+  the text, quoted or not: whether the firmware reads a `?` or `;` inside a quoted string
+  as a query or a separator is unknown and must not be tested), so no write can leave a
+  reply queued for the guard's `:CURSor?` read to mistake for its own; the one named
+  exception is the self-calibration close-out `*IDN?`. For the same reason `quote()` refuses
+  `;`, `?`, `'` and `"`: channel and reference labels cannot contain them (file names for
+  saving are already limited to letters, digits, `-` and `_`). `query` and `_query_bytes`
+  refuse any `;` (no compound queries), and the older LeCroy-style cursor queries (`CRVA?`,
+  `CRMS?`, `CRST?`, `CRAU?`, `CURSOR_...`, with or without a `C1:` prefix) count as cursor
+  value queries.
+  The raw path (`sds_raw_query`, `raw`) carries NO cursor value query: it allows only the
+  four safe ones above; `X1/X2/XDELta/Y1/Y2/YDELta`, `MODE`, `SOURce1/2` and the rest are
+  refused as not on the allow-list (never seen answered, with cursors on or off), and
+  `:CURSor:IXDelta?` and `:CURSor:MITem?` are refused by name. The read is not atomic:
+  someone at the front panel can switch cursors off between it and the query.
+- **Other off-feature value queries did not hang when tried (one run each, 2026-12-08):**
+  `:DVM:CURRent?` (DVM off), `:MEASure:SIMPle:VALue? PKPK` (measurement off),
+  `:MEASure:ADVanced:P1:VALue?` (measurement off), `:TRIGger:EDGE:LEVel?` (type PULSe) and
+  `:COUNter:CURRent?` (counter off) answered a zero (`0.00E+00`) or, for the simple measurement
+  value, the text "The number of measurements is zero". So these need no approval and no flag. The typed tools still report an off feature as
+  off (`dvm`/`counter` give `value: null`, `sds_measure_advanced_values` lists the item
+  under `skipped`, `sds_measure` needs `enable=true` to switch measurement on for the
+  read) because a zero is not a measurement, not because of a hang; `enable=true` is
+  about not changing what the user sees. The raw path answers the DVM, counter and edge
+  level readings (the measurement values are not on the raw allow-list).
+- **Never tried, checked automatically as a precaution** (the cursor case shows the failure
+  mode exists; none of these is a finding): advanced statistics, mask counts, search
+  results, history frame and time, decode results, edge fields other than `LEVel` under
+  another trigger type, `:TRIGger:EDGE:LEVel?` under a type other than EDGE (verified) and
+  PULSe (answered once), and a DVM or counter reading whose source channel is off, whatever
+  the feature state (the runs did not read the source channel; presumably the default, on).
+  The driver reads the owning feature's state first and does not send the query if it is
+  off; the refusals say "untested", not "hangs". No confirmation flag exists for them either.
+- Not a hang theory, still checked: `fetch_waveform` needs the channel on *before it sends
+  `:WAV:SOUR`* (selecting an off channel and reading it switched it on, measured).
 - **Raw queries are allow-listed** (below), not deny-listed: a spelling nobody
   thought of is refused.
 - **Busy is not dead.** Slow operations (autoset, reset, recall default,
@@ -48,15 +89,16 @@ recovery (abort, device clear, reopen) reported success and did not help. So:
   scope off and on and `sds_health_check` passes. A setter whose confirming
   error-queue read gets no reply says the setting may or may not have been
   applied.
-- Only the cursor case was observed. That the same holds for measurement values,
-  DVM/counter readings and edge-trigger queries under another trigger type is an
-  assumption, and the checks above are strict on purpose. Whether the scope's own
-  state can be inspected after a hang is unknown (it cannot, over SCPI).
+- Among queries, only the cursor case hung the unit (the `:TRIGger:PATTern:INPut` list setter
+  hung its USB writes, see below). If a scope stops answering: stop and tell the user,
+  do not retry (the abort does not help). Whether the scope's own state can be inspected
+  after a hang is unknown (it cannot, over SCPI).
 
 ## The checks, in the order a request meets them
 
 1. **Argument validation** in the driver, before any byte is sent: enum values,
-   positive scales, finite numbers, a channel in 1-4, printable-ASCII labels.
+   positive scales, finite numbers, a channel in 1-4, printable-ASCII labels without
+   `;`, `?`, `'` or `"`.
    A bad argument sends nothing.
 2. **50 ohm guard.** The 50 ohm input is limited to about 5 Vrms (the 1 Mohm
    input is rated 400 Vpk). `Scope.set_channel(impedance="50")` raises
@@ -78,19 +120,22 @@ recovery (abort, device clear, reopen) reported success and did not help. So:
      no leading zeros, no arguments. The entries are queries the probe saw
      answered while idle (state and setting queries: acquisition, timebase,
      channel, trigger mode/type/status, waveform pointers, DVM/counter/measure
-     state, display, a few system reads). The edge queries and the DVM reading
-     are gated: the driver confirms the owning feature is on first. Cursors,
-     measurement values and statistics, search/decode/history/mask results and
-     lists, counter readings, `:WAV:PRE?`, `:WAV:DATA?` and `:PRIN?` are not on it.
+     state, display, a few system reads). Some entries are gated by the driver
+     (the edge fields other than `LEVel` need type EDGE, and `LEVel` type EDGE or PULSe;
+     history, digital, counter and DVM settings need the feature on; the DVM and counter
+     readings need their source channel on, whatever the feature state). Measurement values
+     and statistics, every cursor value query, search/decode/history/mask results and
+     lists, `:WAV:PRE?`, `:WAV:DATA?` and `:PRIN?` are not on it, and neither are
+     `:CURSor:IXDelta?` and `:CURSor:MITem?`.
    - Writes must match an entry of the write allow-list the same way: the
      configuration setters the driver itself uses, and nothing else. In
      particular raw writes **cannot touch `:CHANnel<n>:IMPedance` at all** (50 ohm
      goes through `set_channel` with confirmation), nor `:WAVeform:INTerval` and
      `:WAVeform:BYTeorder`, nor autoset, nor any *source* selection (waveform, DVM,
      counter, measurement, trigger): the typed methods check the channel is on first.
-     A `?` outside a quoted string in a write (`:TRIG:EDGE:SOUR ?`) is refused as an
-     ambiguous query, and so is any character other than printable ASCII, space or
-     tab. Also refused: `*RST/*RCL/*SAV/*TST/*CAL/*LRN`,
+     A `?` anywhere in a write (`:TRIG:EDGE:SOUR ?`) is refused as an
+     ambiguous query, and so is any character other than printable ASCII and space
+     (a tab is refused, with the driver's own message). Also refused: `*RST/*RCL/*SAV/*TST/*CAL/*LRN`,
      recall, save, memory, reboot, shutdown, self-calibration, network, clock, touch
      and remote lock, the generator, firmware and delete mnemonics, and the whole
      legacy LeCroy-style dialect (`C1:CPL`, `ASET`, `RCPN`, ...) that this
@@ -169,8 +214,8 @@ self-calibration status query `:SYSTem:SELFCal?` were never exercised on this un
 - **Value and result queries follow the same policy as setters.** `status.CMDS` lists them (`query.*`): cursor values,
   advanced measurement values and statistics, mask counts, search count and event, history frame and time, decode
   results. Until one has been sent to this unit and answered, the tool refuses it (nothing is sent), and the tools that
-  read them are not annotated read-only. Their gates (feature on, mode, item on, source channel on) still apply
-  once verified.
+  read them are not annotated read-only (that is about their being unverified, not about a hang). Their gates (feature
+  on, mode, item on, source channel on) still apply once verified; the cursor guard applies whether verified or not.
 - **USB write timeouts are a hang.** A bulk-OUT write timeout (the second hang class) latches the driver at once and the
   server after two in a row, including failures inside the session sync; the message says to check whether the display
   is frozen and to power-cycle. Cleared by `sds_health_check` once the scope answers.
@@ -269,7 +314,7 @@ arguments) and the system-area test.
 
 ## What to do when the scope stops answering (one text, `errors.hang_guidance`)
 
-Two states have been observed: (a) display and clock frozen, front panel dead (after cursor value queries with cursors off):
+Two states have been observed: (a) display and clock frozen, front panel dead (after cursor value queries with cursors off; a single `:CURSor:MITem?` did it, and the abort did not help):
 only a forced power-off recovered it; (b) front panel alive, USB writes time out (after the list-valued pattern-input
 setter): the USB interface was stuck; unplugging and replugging the USB cable at the scope (no power-cycle) recovered it once,
 waiting alone did not (one observation; the single place to update is `errors.USB_STUCK_RECOVERY`). Both messages tell the model and the user to stop and not retry; the first USB write timeout

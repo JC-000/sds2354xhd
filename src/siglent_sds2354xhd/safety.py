@@ -2,8 +2,14 @@
 
 Raw commands skip the driver's validation, and this firmware can hang its whole
 SCPI processor (display and front panel included, until a forced power-off) on a
-query it dislikes: cursor value queries sent while cursors were off logged
-`-200` and then stopped everything. So a raw command is parsed into header
+query it dislikes: a single `:CURSor:MITem?` sent while cursors were off stopped
+everything (3 of 3 single sends, 2026-12-08 and 2026-12-09; no software recovery).
+The raw path carries NO cursor value query (only `:CURSor?` and the three other
+queries that answered with cursors off). As defence in depth for the typed methods,
+`Scope.query` reads `:CURSor?` itself right before any cursor value query
+(`is_cursor_value_query` below) and refuses unless the answer is ON (no flag, no
+switch), and `query`, `_query_bytes` and `_send` refuse anything that is not one
+printable-ASCII line (`require_one_line`). A raw command is parsed into header
 mnemonics (a name and an optional numeric suffix each) and arguments, the
 decision is made on the parsed form, and anything ambiguous is refused:
 
@@ -11,8 +17,11 @@ decision is made on the parsed form, and anything ambiguous is refused:
   form of every mnemonic, no other abbreviation, a numeric suffix only where the
   entry has one, within its range). The entries are queries the first hardware
   probe saw answered; some are `gate`d: the driver confirms the owning feature is
-  on before sending. Computed values, results, lists, statistics, cursors and
-  binary replies (waveform, screenshot) are not on the list.
+  on (or the trigger type is the one the field belongs to) before sending, so the
+  reply means something. Computed values, results, lists, statistics and binary
+  replies (waveform, screenshot) are not on the list, and neither is any cursor
+  value query (X1, Y1, MODE, SOURce, ...: never seen answered); `:CURSor:IXDelta?` and
+  `:CURSor:MITem?` are denied by name.
 - **Writes** must match an entry of `WRITE_ALLOW` the same way. These are the
   configuration setters the driver itself uses, except impedance, autoset,
   waveform interval and byte order, which only the typed methods may send
@@ -71,8 +80,77 @@ DENY_RULES: tuple[tuple[str, str, str], ...] = (
      "probe; USB writes then timed out for a long period): never sent"),
     ("TRIGger:DELay:SOURce", "set", "the same X/L/H list setter as TRIGger:PATTern:INPut, which hung the instrument's USB writes: "
      "never sent"),
-    ("CURSor", "any", "cursor queries hung this firmware's SCPI processor while cursors were off"),
+    ("CURSor:IXDelta", "any", "one of the two cursor queries of the first hang (2026-12-07); how it behaves with cursors ON was "
+     "never tested, and no tool sends it"),
+    ("CURSor:MITem", "any", "this single query, sent with cursors off, hung the whole instrument (3 of 3 times, 2026-12-08 and "
+     "2026-12-09); how it behaves with cursors ON was never tested, and no tool sends it"),
 )
+
+# Cursor queries that answered with cursors OFF (`:CURSor?` OFF, `:CURSor:TAGStyle?`, `XREFerence?`, `YREFerence?`: docs/research/
+# command-matrix.md; the first two again, immediately before each of the three hangs). Every OTHER cursor query counts as a
+# cursor value/result query, because none was ever observed answering with cursors off and the one that was sent alone hung the
+# unit. These four are exact matches (short or long form), no other abbreviation.
+CURSOR_SAFE_QUERIES = ("CURSor", "CURSor:TAGStyle", "CURSor:XREFerence", "CURSor:YREFerence")
+
+
+_ONE_LINE = re.compile(r"[\x20-\x7e]*")
+
+
+def require_one_line(command: object) -> None:
+    """Raise NotAllowed unless `command` is exactly one line of printable ASCII: no CR, LF, NUL, TAB or other control character,
+    nothing outside 0x20..0x7e. The instrument's parser may treat a line break as the end of a program message and run what follows
+    (never tested, and it must not be), so the cursor matcher below only ever sees one line, and the transport only ever sends one."""
+    if not isinstance(command, str) or not _ONE_LINE.fullmatch(command):
+        raise NotAllowed("refused, nothing was sent: a command is exactly one line of printable ASCII (no line break, NUL, tab or "
+                         "other control character)")
+
+
+# Older Siglent (LeCroy-style) cursor commands, which this unit's firmware may also answer: CRVA (CURSOR_VALUE), CRMS (CURSOR_MEASURE),
+# CRST (CURSOR_SET), CRAU (CURSOR_AUTO), with or without a `C1:` style prefix, and the long `CURSOR_...` spellings. Matched as the
+# start of any `:`-separated mnemonic. No modern header of this driver starts with one of these (`:MTESt:MASK:CREate` is CRE, and
+# the measurement item CRMS is an argument, after the space, never a header mnemonic).
+LEGACY_CURSOR_PREFIXES = ("CRVA", "CRMS", "CRST", "CRAU", "CURSOR_")
+
+
+def _cursorish(segment: str) -> bool:
+    """Does this `;`-separated segment address the cursor subsystem, in any spelling the firmware might accept: under CURSor (a leading
+    colon or none, a prefix of CURSOR of two or more letters, a numeric suffix), or, in ANY `:`-separated mnemonic of the segment, one
+    of the older-dialect names in `LEGACY_CURSOR_PREFIXES` (`CRVA?`, `C1:CRMS?`, `C1:CURSOR_VALUE? HREL`)?"""
+    token = re.match(r"[\s:]*([A-Za-z]+)\d*", segment)
+    if token and len(token.group(1)) >= 2 and "CURSOR".startswith(token.group(1).upper()):
+        return True
+    for part in segment.split(":"):
+        word = re.match(r"\s*([A-Za-z_]+)", part)
+        if word and word.group(1).upper().startswith(LEGACY_CURSOR_PREFIXES):
+            return True
+    return False
+
+
+def _is_safe_cursor_query(segment: str) -> bool:
+    """Exactly one of `CURSOR_SAFE_QUERIES` as a bare query: short or long form of each mnemonic, at most one leading colon, no
+    space anywhere inside (a detached `?`, an argument or any text after `?` is NOT the safe query), no numeric suffix."""
+    text = segment.strip()
+    if not text.endswith("?") or "?" in text[:-1] or re.search(r"\s", text):
+        return False
+    parts = text[:-1].removeprefix(":").split(":")
+    return any(len(parts) == len(p.split(":")) and all(m.upper() in forms(s) for m, s in zip(parts, p.split(":")))
+               for p in CURSOR_SAFE_QUERIES)
+
+
+def is_cursor_value_query(command: str) -> bool:
+    """True when `command` may be a query under :CURSor that is not exactly one of `CURSOR_SAFE_QUERIES`. Fails closed: EVERY
+    `;`-separated segment is examined; a segment under CURSor (any abbreviation of two letters or more, any suffix) that has a `?`
+    anywhere (detached, with an argument, with text after it) and is not exactly a safe query counts; and when the text has more than
+    one segment and any of them is under CURSor it counts as a whole (a later segment may be relative to the cursor path). A cursor
+    SET (no `?`) is not a query. `Scope` reads `:CURSor?` before sending such a query and refuses unless cursors are ON. The text is
+    one line of printable ASCII (`require_one_line`); this function does not rely on that for its own answer."""
+    segments = command.replace("\r", "\n").replace("\n", ";").replace("\x00", ";").split(";")
+    cursor = [s for s in segments if _cursorish(s)]
+    if not cursor:
+        return False
+    if len(segments) > 1:
+        return "?" in command
+    return "?" in cursor[0] and not _is_safe_cursor_query(cursor[0])
 
 # Mnemonic prefixes refused anywhere in a header: firmware update, deleting.
 # Prefixes (not SCPI short forms) so that :TIMebase:DELay is not caught by DELete.
@@ -98,13 +176,21 @@ READ_ALLOW: tuple[tuple[str, str | None], ...] = (
     ("CHANnel<1-4>:SKEW", None), ("CHANnel<1-4>:VISible", None), ("CHANnel<1-4>:LABel", None),
     ("CHANnel<1>:LABel:TEXT", None),
     ("TRIGger:MODE", None), ("TRIGger:TYPE", None), ("TRIGger:STATus", None),
-    ("TRIGger:EDGE:SOURce", "trig_edge"), ("TRIGger:EDGE:LEVel", "trig_edge"),
+    # `:TRIGger:EDGE:LEVel?` answered under type EDGE (verified) and under PULSe (`0.00E+00`, one run, 2026-12-08); under any other
+    # type it was never tried: the gate "trig_level" refuses automatically (untested). The other edge fields keep the EDGE-only check.
+    ("TRIGger:EDGE:LEVel", "trig_level"),
+    ("TRIGger:EDGE:SOURce", "trig_edge"),
     ("TRIGger:EDGE:SLOPe", "trig_edge"), ("TRIGger:EDGE:COUPling", "trig_edge"),
     ("TRIGger:EDGE:HLDTime", "trig_edge"), ("TRIGger:EDGE:HOLDoff", "trig_edge"),
     ("WAVeform:SOURce", None), ("WAVeform:STARt", None), ("WAVeform:INTerval", None),
     ("WAVeform:POINt", None), ("WAVeform:WIDTh", None), ("WAVeform:MAXPoint", None),
     ("WAVeform:BYTeorder", None),
-    ("DVM", None), ("DVM:SOURce", None), ("DVM:MODE", None), ("DVM:CURRent", "dvm"),
+    ("DVM", None), ("DVM:SOURce", None), ("DVM:MODE", None),
+    # Answered with the feature OFF (one run each, 2026-12-08, healthy unit): `0.00E+00`. So an off feature is not a reason to
+    # refuse: the reply is returned as is (a meaningless zero; the typed `dvm()` / `counter()` report None then). In those runs the
+    # source channel was NOT read (the default source, presumably on). The gates refuse, whatever the feature state, when the source
+    # channel is OFF: never tried (an automatic precaution, worded as untested).
+    ("DVM:CURRent", "dvm"), ("COUNter:CURRent", "counter"),
     ("COUNter", None), ("COUNter:SOURce", None), ("COUNter:MODE", None),
     ("MEASure", None), ("MEASure:MODE", None), ("MEASure:SIMPle:SOURce", None), ("MEASure:ADVanced:STATus", None),
     ("DISPlay:TYPE", None), ("DISPlay:GRID", None), ("DISPlay:INTensity", None),
@@ -112,6 +198,10 @@ READ_ALLOW: tuple[tuple[str, str | None], ...] = (
     ("DISPlay:COLor", None),
     ("DIGital", None), ("DIGital:THReshold", None), ("DECode", None), ("SEARch", None), ("MTESt", None),
     ("FUNCtion<1>", None), ("FUNCtion<1>:OPERation", None), ("FUNCtion<1>:SOURce", None),
+    # Cursors: only the four that answered with cursors OFF. NO cursor value query is here (X1, X2, XDELta, Y1, Y2, YDELta, MODE,
+    # SOURce1/2, ...): none was ever seen answering, with cursors on or off (TODO-VERIFY), and one with cursors OFF hung the unit.
+    # `Scope.query` still reads `:CURSor?` before any cursor value query as defence in depth for the typed methods.
+    ("CURSor", None), ("CURSor:TAGStyle", None), ("CURSor:XREFerence", None), ("CURSor:YREFerence", None),
     # (TRIGger:PATTern:INPut and TRIGger:DELay:SOURce are readable through the generated, type-gated entries;
     # their setters hung the instrument and are denied above)
 )
@@ -211,8 +301,9 @@ def check_raw(command: str) -> tuple[list[str], bool, str | None]:
     confirm on the scope before the query is sent."""
     if "\n" in command or "\r" in command or "\x00" in command:
         raise NotAllowed("raw commands are one line: no line breaks")
-    if not re.fullmatch(r"[\x20-\x7e\t]*", command):
-        raise NotAllowed("raw commands may contain printable ASCII, spaces and tabs only")
+    if not _ONE_LINE.fullmatch(command):
+        raise NotAllowed("refused, nothing was sent: a command is exactly one line of printable ASCII (no line break, NUL, tab or "
+                         "other control character)")
     if ";" in command:
         raise NotAllowed("raw commands are one command: no ';' separators")
     if not command.isascii():
@@ -221,8 +312,8 @@ def check_raw(command: str) -> tuple[list[str], bool, str | None]:
     if not mnemonics:
         raise NotAllowed("empty command")
     shown = command.strip().split()[0]
-    if not is_query and "?" in re.sub(r'"[^"]*"', "", args):
-        raise NotAllowed(f"{shown}: a '?' outside a quoted string in a write is ambiguous (a detached "
+    if not is_query and "?" in args:
+        raise NotAllowed(f"{shown}: a '?' anywhere in a write (quoted or not) is ambiguous (a detached "
                          "query mark); refused")
     if shown.startswith("::"):
         raise NotAllowed(f"{shown}: more than one leading colon; refused")
@@ -249,8 +340,8 @@ def check_raw(command: str) -> tuple[list[str], bool, str | None]:
                 return mnemonics, True, gate
         raise NotAllowed(
             f"{shown} is not in the raw query allow-list (queries seen answered by the probe, spelt in "
-            "full or in the standard short form). This firmware hangs on some queries it does not "
-            "expect: use the specific tools")
+            "full or in the standard short form). An unknown query gets no reply and costs a full "
+            "timeout (and this firmware has hung on one it did not expect): use the specific tools")
     if any(_entry_matches(entry, parsed, mnemonics) for entry in WRITE_ALLOW):
         return mnemonics, False, None
     raise NotAllowed(f"{shown} is not in the raw write allow-list (the driver's own configuration setters "

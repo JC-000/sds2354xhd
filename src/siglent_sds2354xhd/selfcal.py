@@ -395,7 +395,7 @@ class SelfCalMixin:
                              f"be, so that a cut-off close-out is never followed by a second `*IDN?`): {record_path()} is not writable "
                              "(see docs/mcp-tools.md for the recovery)")
         try:
-            self._send("*IDN?", window, mark=False)
+            self._send("*IDN?", window, mark=False, selfcal_close_out_idn=True)  # the one query allowed through the write path
         except InstrumentUnresponsive as e:
             self._unanswered(rec)
             raise InstrumentUnresponsive(

@@ -89,7 +89,7 @@ CMDS: dict[str, tuple[str, str]] = {
     "query.advanced_statistics.other_types": ("unverified", "CURRent, MAXimum, MINimum, STDev, COUNt: never sent (only MEAN)"),
     "query.search_count.other_modes": ("unverified", ":SEARch:COUNt? in a mode other than EDGE: never sent"),
     "query.advanced_statistics": ("verified", ":MEASure:ADVanced:P<n>:STATistics? MEAN answered a number with more digits (8.93229E-04); other types not sent"),
-    "query.cursor_values": ("unverified", ":CURSor:X1?/X2?/XDELta?/Y1?/Y2?/YDELta? (tested last; IXDelta?/MITem? never)"),
+    "query.cursor_values": ("unverified", ":CURSor:X1?/X2?/XDELta?/Y1?/Y2?/YDELta?: never sent with cursors ON (TODO-VERIFY); MITem? was sent only with cursors OFF and hung the unit (3 of 3 single sends); IXDelta? was sent only with cursors OFF, logged -200 twice and the unit kept answering (2026-12-07); no tool sends either. Every cursor value query is preceded by an automatic `:CURSor?` read and not sent unless it answers ON"),
     "query.mask_counts": ("unverified", ":MTESt:COUNt?"),
     "query.search_count": ("verified", ":SEARch:COUNt? answered an integer (0 on an open input) with search on, EDGE mode, source on"),
     "query.search_event": ("unverified", ":SEARch:EVENt?: the guide defines it with the acquisition stopped; a flat trace may have no events (needs a signal)"),

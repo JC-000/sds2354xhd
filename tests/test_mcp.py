@@ -244,13 +244,15 @@ def test_raw_tools_and_allow_list(fake):
     assert not fake.wedged
 
 
-def test_raw_gated_queries_need_the_feature_on(fake):
-    with pytest.raises(ToolError, match="DVM is on"):
-        call("sds_raw_query", command=":DVM:CURR?")
+def test_raw_queries_of_off_features_answer_what_the_unit_answered_and_the_untried_ones_stay_gated(fake):
+    # observed on the real unit (2026-12-08): both answered 0.00E+00 with the feature off / under another trigger type
+    assert data(call("sds_raw_query", command=":DVM:CURR?"))["reply"] == "0.00E+00"
     fake.state["TRIGger:TYPE"] = "PULSe"
-    with pytest.raises(ToolError, match="type is EDGE"):
-        call("sds_raw_query", command=":TRIG:EDGE:LEV?")
+    assert data(call("sds_raw_query", command=":TRIG:EDGE:LEV?"))["reply"] == "0.00E+00"
+    with pytest.raises(ToolError, match="type is EDGE"):  # never tried under another type: an automatic precaution
+        call("sds_raw_query", command=":TRIG:EDGE:SOUR?")
     assert not fake.wedged
+    fake.state["TRIGger:TYPE"] = "EDGE"
     data(call("sds_dvm", enable=True))
     assert data(call("sds_raw_query", command=":DVM:CURR?"))["reply"] == "1.23E+00"
 

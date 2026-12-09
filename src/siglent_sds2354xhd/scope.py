@@ -11,12 +11,23 @@ Two firmware behaviours shape the design:
 
 * A query the firmware does not know gets no reply (and `-113` in the error
   queue): `NoReply`, with the error-queue text attached.
-* A value query for a feature that is switched off can hang the whole SCPI
+* A cursor value query sent while cursors are off hangs the whole SCPI
   processor, display and front panel included, until it is forcibly powered off
-  (seen with cursor queries while cursors were off). So no method here asks
-  for a computed value without first confirming the owning feature is on, and a
-  scope that stops answering is reported as `InstrumentUnresponsive` once, after
-  which this object refuses to send anything more.
+  (one `:CURSor:MITem?` was enough, 3 of 3 times on this unit; the USBTMC abort
+  does not help). `query` therefore reads `:CURSor?` itself immediately before
+  ANY cursor value query, whoever asks (typed methods, anything), and
+  refuses unless the answer is exactly ON: nothing cursor-valued goes on the wire
+  otherwise, and nothing can switch that off. `query`, `_query_bytes` and `_send`
+  refuse text that is not one printable-ASCII line, and `_send` refuses every
+  query (no write can leave a reply queued for the guard's read to mistake for its
+  own). The raw path has no cursor value query. Value queries of other features
+  that are off were tried five times and did not hang (`:DVM:CURRent?`,
+  `:MEASure:SIMPle:VALue? PKPK`, `:MEASure:ADVanced:P1:VALue?`,
+  `:TRIGger:EDGE:LEVel?` under trigger type PULSe, `:COUNter:CURRent?`: they
+  answered zeros or "The number of measurements is zero"); the ones never tried
+  keep an automatic feature-on check, which is a precaution, not a finding.
+  A scope that stops answering is reported as `InstrumentUnresponsive` once,
+  after which this object refuses to send anything more.
 
 Every setter drains the error queue afterwards and raises `CommandRejected`
 if the scope queued anything.
@@ -38,7 +49,7 @@ from typing import Any, Callable, ClassVar, Iterator
 from .blocks import extract_png, parse_block
 from .errors import (TransportError, WriteTimeout, hang_guidance, BlockError, CommandRejected, InstrumentUnresponsive, NoReply, NotAllowed, NotConfirmed,
                      ScopeError, SdsError)
-from .safety import check_raw
+from .safety import check_raw, is_cursor_value_query, require_one_line
 from .scpi import (MEASURE_ITEMS, ScpiError, canon_reply, choose, fmt_num, onoff, parse_bool, parse_error,
                    parse_float, parse_float_or_none, parse_int, quote, unquote)
 
@@ -287,12 +298,13 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
         if self.out_of_step:
             raise ScopeError(self.out_of_step)
 
-    def _mark_out_of_step(self, exc: BaseException) -> None:
-        """Called for an interrupt: from here on this object sends nothing until `sync()`."""
+    def _mark_out_of_step(self, exc: BaseException, what: str | None = None) -> None:
+        """Called for an interrupt, or for a transfer that failed mid-reply (`what` says which): from here on this object sends nothing
+        until `sync()`."""
         if self.out_of_step is None:
             self.out_of_step = (
-                f"refused, nothing was sent: an earlier call on this Scope was interrupted ({type(exc).__name__}) and a command may have "
-                "been in flight with its reply unread, so the next replies could answer the wrong queries. "
+                f"refused, nothing was sent: an earlier call on this Scope {what or f'was interrupted ({type(exc).__name__})'} and a "
+                "command may have been in flight with its reply unread, so the next replies could answer the wrong queries. "
                 + (self._hang_warning() + " Only if it is alive: call" if self._missed_reply else "Call")
                 + " sync() on this Scope (it puts the reply stream in step), or close it and connect() again; then read back what the "
                 "interrupted call may have left changed")
@@ -323,11 +335,23 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
         return not (head.startswith("*CLS") or head.startswith("WAV"))
 
     @_in_flight
-    def _send(self, command: str, timeout: float, mark: bool = True) -> None:
+    def _send(self, command: str, timeout: float, mark: bool = True, *, selfcal_close_out_idn: bool = False) -> None:
         """transport.write, with a USB write timeout latched as a hang (the second observed hang class). THE choke point for
         every write the driver makes (typed setters, the settings engine and area tools, trigger/decode/math, raw writes,
         autoset, recall default, run/stop/single/force): the change is recorded BEFORE the command is sent, so a write that
-        fails half way still counts as a change. `mark=False` is for the driver's own plumbing (measurement items)."""
+        fails half way still counts as a change. `mark=False` is for the driver's own plumbing (measurement items).
+
+        Nothing that is not one printable-ASCII line goes out, and NO query goes out through here: ANY `?` anywhere in the text, quoted
+        or not, is refused (whether the firmware reads a `?` or a `;` inside a quoted string as a query or a separator is unknown, so
+        quotes hide nothing). A query sent as a write leaves its reply unread, and the next read (the cursor guard's `:CURSor?` among
+        them) would take that stale reply for its own. Queries go through `query()`. The one named exemption is the self-calibration
+        close-out `*IDN?` (selfcal.py), which is written here with a deadline-derived timeout and then read by `_read_patient`:
+        `selfcal_close_out_idn=True`, and only for exactly `*IDN?`."""
+        require_one_line(command)
+        if "?" in command and not (selfcal_close_out_idn and command == "*IDN?"):
+            raise NotAllowed(f"refused, nothing was sent: {command!r} contains a query mark (a '?' anywhere, even inside a quoted "
+                             "string, is refused); queries go through query() (a query sent as a write would leave its reply "
+                             "unread for the next read to mistake for its own)")
         if mark and self._affects_readings(command):
             self._mark_changed()
         if self._changes_depth(command):
@@ -373,9 +397,38 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
                              "so it may only be slow: the setting may or may not have been applied, "
                              "read it back") from e
 
+    def _require_cursors_on(self, command: str) -> None:
+        """The cursor guard, automatic and unconditional (no flag, no environment switch): before a cursor value query is sent, read
+        `:CURSor?` now, in this session, and refuse unless it answers ON. A single `:CURSor:MITem?` with cursors off hung the unit
+        for good (docs/protocol-notes.md, "Cursor hang"). Not atomic: a person at the front panel can switch cursors off between
+        this read and the query. TODO-VERIFY: cursor value queries with cursors ON were never sent."""
+        # A real request-reply pair: no write can leave a reply queued (`_send` refuses every query), and `_guard()` has just refused
+        # a Scope that is dead or out of step after an interrupt. Anything but a clean ON (silence, text that is not ON/OFF, a stale
+        # or foreign reply) refuses, and nothing more is sent: NoReply goes up as it is, with the driver's usual liveness check only.
+        self._guard()
+        reply = self.query(":CURSor?")  # a safe query (answered with cursors off): it is not itself guarded
+        if reply.strip().upper() != "ON":
+            raise NotAllowed(f"the query was not sent: {command!r} is a cursor value query and `:CURSor?` just answered "
+                             f"{reply.strip()[:40]!r}, not a clean ON. With cursors off such a query hangs this scope's whole SCPI processor "
+                             "until a forced power-off (observed 3 of 3 times). Switch the cursors on first (sds_cursors / "
+                             "cursor_config(enabled=True))")
+
+    @staticmethod
+    def _require_single_query(command: str) -> None:
+        """Compound queries (`;`) are not supported through the driver: the firmware may answer each part as its own message, and the
+        extra reply would sit unread for the next read (the cursor guard's `:CURSor?` among them) to take as its own. No driver caller
+        sends one."""
+        if ";" in command:
+            raise NotAllowed(f"refused, nothing was sent: {command!r} contains ';': compound queries are not supported through the "
+                             "driver (send one query at a time)")
+
     @_in_flight
     def query(self, command: str, *, timeout: float | None = None) -> str:
         self._guard()
+        require_one_line(command)
+        self._require_single_query(command)
+        if is_cursor_value_query(command):
+            self._require_cursors_on(command)
         try:
             return self.transport.query(command, timeout or self.timeout)
         except WriteTimeout:
@@ -383,10 +436,17 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
             raise InstrumentUnresponsive(self.dead) from None
         except NoReply as e:
             raise self._no_reply(command, e) from None
+        except TransportError as e:  # a transfer that failed part way (not silence, not a write timeout): the rest of the reply may still come
+            self._mark_out_of_step(e, f"failed mid-transfer ({type(e).__name__}: {e})")
+            raise
 
     @_in_flight
     def _query_bytes(self, command: str, timeout: float) -> bytes:
         self._guard()
+        require_one_line(command)
+        self._require_single_query(command)
+        if is_cursor_value_query(command):
+            self._require_cursors_on(command)
         try:
             return self.transport.query_bytes(command, timeout)
         except WriteTimeout:
@@ -394,6 +454,9 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
             raise InstrumentUnresponsive(self.dead) from None
         except NoReply as e:
             raise self._no_reply(command, e) from None
+        except TransportError as e:
+            self._mark_out_of_step(e, f"failed mid-transfer ({type(e).__name__}: {e})")
+            raise
 
     def _is_idn(self, text: str) -> bool:
         """An `*IDN?` reply: the exact identity seen earlier in this session when
@@ -1738,11 +1801,11 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
                 leave_on: bool = False, check_acquisition: bool = True) -> dict:
         """Simple-mode measurements of `items` on `source`.
 
-        A value query for a measurement that is switched off may hang the scope,
-        so before any value is asked for this confirms that the channel is on,
+        With measurement switched off a value query is not a hang (`:MEAS:SIMP:VAL? PKPK` answered "The number of measurements is
+        zero", one run, 2026-12-08) but it gives no value, so this confirms that the channel is on,
         that the simple measurement mode is selected and that measurement is
-        enabled (`:MEAS?`; with `enable=True` it is switched on for the read
-        and off again), and it switches each item on (`:MEAS:SIMP:ITEM
+        enabled (`:MEAS?`; if it is off the call stops with an error unless `enable=True`, which switches it on for the read
+        and off again: that flag is about not changing what the user sees, not about a hang), and it switches each item on (`:MEAS:SIMP:ITEM
         <item>,ON`). Items cannot be queried, so what was on before is unknown:
         afterwards the items are switched off again unless `leave_on` (an item the
         user already had on the screen is therefore switched off too). The
@@ -1806,8 +1869,8 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
         try:
             if not self._b(":MEAS?"):
                 if not enable:
-                    raise ScopeError("measurement is switched off: asking an off measurement for values can hang "
-                                     "the scope. Pass enable=True to switch it on for the read (and off again)")
+                    raise ScopeError("measurement is switched off, so there is no value to read (the unit answers 'The number of "
+                                     "measurements is zero'). Pass enable=True to switch it on for the read (and off again)")
                 touched["enable"] = True
                 why, had_old = self._measure_record(names, src, None, True)  # BEFORE the first write that changes anything
                 record_notes += [why] if why else []
@@ -1983,7 +2046,9 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
 
     # ------------------------------------------------------------ DVM, counter
     def dvm(self) -> dict:
-        """The value is only asked for while the DVM is on."""
+        """The value is only asked for while the DVM is on and its source channel is on. This is not a hang precaution (`:DVM:CURRent?`
+        with the DVM off answered `0.00E+00` and the unit stayed alive, one run, 2026-12-08): it makes the result honest, `value` is None
+        instead of that meaningless zero."""
         enabled = self._b(":DVM?")
         out = {"enabled": enabled, "source": self.query(":DVM:SOUR?"),
                "mode": self._k(":DVM:MODE?", DVM_MODES), "value": None}
@@ -2017,7 +2082,8 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
         return out
 
     def counter(self) -> dict:
-        """The value is only asked for while the counter is on.
+        """The value is only asked for while the counter is on and its source channel is on (not a hang precaution: `:COUNter:CURRent?`
+        with the counter off answered `0.00E+00` and the unit stayed alive, one run, 2026-12-08; `value` is None instead of that zero).
         Measured: `:COUN:CURR?` answers 0.0 on an open input."""
         enabled = self._b(":COUN?")
         out = {"enabled": enabled, "source": self.query(":COUN:SOUR?"),
@@ -2066,8 +2132,8 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
                        restore: bool = True, check_acquisition: bool = True) -> Waveform:
         """Read a channel's waveform memory in chunks.
 
-        The channel must be on (reading an off channel is not attempted: value
-        queries for disabled features can hang the scope). Sequence: remember
+        The channel must be on (reading an off channel is not attempted: selecting an off channel as the waveform source
+        switches it on, measured). Sequence: remember
         `:WAV:SOUR/WIDT/STAR/POIN/INT`, set source, width, interval 1 (and, for
         WORD, byte order LSB if the scope accepts it), `:WAV:STAR`/`:WAV:POIN`,
         then `:WAV:PRE?` (346-byte WAVEDESC) and `:WAV:DATA?` pieces of at most
@@ -2392,25 +2458,36 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
 
     # ------------------------------------------------------------ raw access
     def _gate(self, gate: str | None) -> None:
+        """Automatic preconditions of a raw query. None of these is a manual step. Which are findings and which precautions: the cursor
+        gate is a finding (enforced in `query`, so it holds on every path, not here); the others are precautions for fields that were
+        never queried with their feature off or under another trigger type (the five off-feature queries that WERE tried answered
+        zeros and are not gated)."""
         if gate == "trig_edge" and self.query(":TRIG:TYPE?").strip().upper() != "EDGE":
-            raise NotAllowed("edge-trigger settings are only queried while the trigger type is EDGE")
+            raise NotAllowed("edge-trigger settings are only queried while the trigger type is EDGE (untested under another type; "
+                             "an automatic precaution)")
+        if gate == "trig_level":
+            ttype = self.query(":TRIG:TYPE?").strip().upper()
+            if ttype not in ("EDGE", "PULSE", "PULS"):
+                raise NotAllowed(f":TRIGger:EDGE:LEVel? is only queried under trigger type EDGE (verified) or PULSe (answered once); "
+                                 f"the type is {ttype!r}, which is untested (an automatic precaution, not a known hang)")
         if gate and gate.startswith("trigtype:"):
             want = gate.split(":", 1)[1].upper()
             if self.query(":TRIG:TYPE?").strip().upper() not in (want, want[:4]):
-                raise NotAllowed(f"{want.lower()} trigger settings are only queried while that trigger type is selected")
+                raise NotAllowed(f"{want.lower()} trigger settings are only queried while that trigger type is selected "
+                                 "(untested under another type; a precaution)")
         if gate and gate.startswith("on:"):
             if not self._b(f":{gate.split(':', 1)[1]}?"):
-                raise NotAllowed(f"{gate.split(':', 1)[1]} is off: its settings are only queried while it is on")
-        if gate == "dvm":
-            if not self._b(":DVM?"):
-                raise NotAllowed("the DVM reading is only queried while the DVM is on")
-            if not self._source_on(self.query(":DVM:SOUR?")):
-                raise NotAllowed("the DVM reading is only queried while its source channel is on")
-        if gate == "counter":
-            if not self._b(":COUN?"):
-                raise NotAllowed("the counter reading is only queried while the counter is on")
-            if not self._source_on(self.query(":COUN:SOUR?")):
-                raise NotAllowed("the counter reading is only queried while its source channel is on")
+                raise NotAllowed(f"{gate.split(':', 1)[1]} is off: its settings are only queried while it is on "
+                                 "(untested with it off; a precaution)")
+        # The reading itself: an OFF feature answered 0.00E+00 (one run each, source channel not read, presumably the default one, on);
+        # a source channel that is OFF, whatever the feature state, was never tried.
+        if gate == "dvm" and not self._source_on(self.query(":DVM:SOUR?")):
+            raise NotAllowed("the DVM source channel is off: that combination is untested, so the reading was not queried (an "
+                             "automatic precaution, not a known hang)")
+        if gate == "counter" and not self._source_on(self.query(":COUN:SOUR?")):
+            raise NotAllowed("the counter source channel is off: that combination is untested, so the reading was not queried (an "
+                             "automatic precaution, not a known hang)")
+        # (no cursor gate: the raw path has no cursor value query; `query` still reads `:CURSor?` before any, as defence in depth)
 
     def raw_query(self, command: str, timeout: float | None = None) -> str:
         """A query that passed the raw allow-list (safety.py), after any

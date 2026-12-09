@@ -3,8 +3,12 @@ history results, internal storage, clock, self-calibration, wavegen status.
 
 Every setter here is looked up in `status.CMDS` and refused until it has been verified live on this unit
 (or `Scope.allow_unverified` is set by a live-test script). Every value, result or mode-specific query is
-preceded by a read of the owning feature's on/off (and mode, and source channel) and refused if it is
-not in force: on this firmware a computed-value query of a feature that is off can hang the instrument.
+preceded by a read of the owning feature's on/off (and mode, and source channel) and not sent if it is
+not in force. The reasons differ (docs/safety.md): for cursor value queries it is a finding (one such query with
+cursors off hung the instrument, and `Scope.query` enforces it on every typed path); for the five off-feature
+queries that were tried (DVM, counter, simple and advanced measurement value, edge level under trigger
+type PULSe) it only keeps the result honest, they answered zeros; for mask, search, history, decode and
+the statistics it is an untested precaution (the cursor case shows the failure mode exists).
 """
 
 from __future__ import annotations
@@ -119,9 +123,8 @@ class ExtrasMixin(AreasMixin):
 
     def _advanced_gate(self, n: int) -> str:
         """Everything that must hold before a value of item n is asked for, equal to the state the query was verified in:
-        measurement on, ADVanced mode, the item on, ONE analog source that is on and no second source. Returns the source."""
-        if not self._b(":MEAS?"):
-            raise NotAllowed("measurement is switched off: a value query for an off measurement can hang the scope")
+        measurement on (checked by the caller, which reports it as "off" rather than refusing), ADVanced mode, the item on, ONE
+        analog source that is on and no second source. Returns the source."""
         if not self.query(":MEAS:MODE?").strip().upper().startswith("ADV"):
             raise NotAllowed("measurement mode is not ADVanced")
         if not self._b(f":MEAS:ADV:P{n}?"):
@@ -158,7 +161,14 @@ class ExtrasMixin(AreasMixin):
                 self._require_verified("query.advanced_statistics.other_types")
         out: dict[str, Any] = {"values": {}, "statistics": {}, "skipped": {}}
         if stat_types and not self._b(":MEAS:ADV:STATistics?"):
-            raise NotAllowed("statistics are switched off: a statistics query for an off feature can hang the scope")
+            raise NotAllowed("statistics are switched off: not queried (never tried with them off; a precaution, since a cursor "
+                             "value query with its feature off hung this unit)")
+        if not self._b(":MEAS?"):
+            # `:MEAS:ADV:P1:VAL?` with measurement off answered 0.000000E+00 and the unit stayed alive (one run, 2026-12-08): no hang,
+            # but the zero is not a measurement, so it is reported as "off" instead of being passed on as a value.
+            for n in want:
+                out["skipped"][f"P{n}"] = "measurement is switched off: no value was asked for (the unit would answer a meaningless 0)"
+            return out
         for n in want:
             try:
                 src = self._advanced_gate(n)
@@ -239,11 +249,14 @@ class ExtrasMixin(AreasMixin):
 
     def cursor_values(self) -> dict:
         """Manual-cursor positions and deltas, asked for only while cursors are on, in manual mode, with
-        both cursor sources on (this firmware hung on cursor value queries with cursors off). The
-        `:CURSor:IXDelta?` and `:CURSor:MITem?` queries are never sent by this method."""
+        both cursor sources on (a cursor value query with cursors off hangs this firmware for good). The explicit check below is
+        for a clear message; `Scope.query` independently reads `:CURSor?` before EACH cursor value query it sends, so the guard does not
+        depend on this method. The `:CURSor:IXDelta?` and `:CURSor:MITem?` queries are never sent by this method. TODO-VERIFY: cursor
+        value queries with cursors ON have never been sent on this unit (docs/protocol-notes.md)."""
         self._require_verified("query.cursor_values")
         if not self._b(":CURS?"):
-            raise NotAllowed("cursors are off: cursor value queries can hang the scope (switch them on first)")
+            raise NotAllowed("cursors are off: cursor value queries hang this scope (observed 3 of 3 times), so none was sent "
+                             "(switch the cursors on first)")
         mode = self.query(":CURS:MODE?").strip()
         if not mode.upper().startswith("MAN"):
             raise NotAllowed(f"cursor mode is {mode!r}: only manual-cursor values are read here")
@@ -301,7 +314,7 @@ class ExtrasMixin(AreasMixin):
         """Pass/fail counts, asked for only while mask test is on and its source channel is on."""
         self._require_verified("query.mask_counts")
         if not self._b(":MTES?"):
-            raise NotAllowed("mask test is switched off: its counters can hang the scope when it is off")
+            raise NotAllowed("mask test is switched off: its counters were not queried (never tried with it off; a precaution)")
         src = self.query(":MTES:SOUR?").strip()
         if not self._source_on(src):
             raise NotAllowed(f"the mask test source {src!r} is not a channel that is on")
@@ -326,7 +339,7 @@ class ExtrasMixin(AreasMixin):
         if include_event:
             self._require_verified("query.search_event")
         if not self._b(":SEAR?"):
-            raise NotAllowed("search is switched off: its result queries can hang the scope")
+            raise NotAllowed("search is switched off: its results were not queried (never tried with it off; a precaution)")
         mode = canon_reply(self.query(":SEAR:MODE?"), ("EDGE", "SLOPe", "PULSe", "INTerval", "RUNT"))
         if mode != "EDGE":
             self._require_verified("query.search_count.other_modes")  # verified in EDGE mode only
@@ -349,7 +362,7 @@ class ExtrasMixin(AreasMixin):
         if timestamp:
             self._require_verified("query.history_time")
         if not self._b(":HISTory?"):
-            raise NotAllowed("history is switched off: its frame and time queries can hang the scope")
+            raise NotAllowed("history is switched off: its frame and time were not queried (never tried with it off; a precaution)")
         was_running = self.trigger_status().strip().lower() not in ("stop", "fstop")
         if frame is not None:
             if isinstance(frame, bool) or int(frame) < 1:
