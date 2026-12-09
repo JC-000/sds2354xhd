@@ -51,7 +51,7 @@ class PanelMixin:
         command = ":SYSTem:REMote OFF"
         self._send(command, self.timeout)
         try:
-            new = self.drain_errors()
+            new = self.drain_errors(after_write=True)  # the confirmation of the write just sent: no checkpoint between them
             queue_note = None
         except NoReply:
             new, queue_note = [], "the error queue could not be read after the write"

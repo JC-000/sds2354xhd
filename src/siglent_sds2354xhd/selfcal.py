@@ -442,9 +442,10 @@ class SelfCalMixin:
         back = any(write_record(dict(rec)) for _ in range(2))
         try:
             errors = [e.to_dict() for e in self.drain_errors()]
-        except Exception as e:
+        except (Exception, KeyboardInterrupt) as e:  # an interrupt or a stop request too: it is re-raised after the note
             e.add_note("the scope had answered the close-out `*IDN?` with its identity before this error: "
-                       + ("call sds_self_cal_finish again to close the calibration out" if back else
+                       + ("the calibration is NOT yet closed out and its record is kept (sds_status is refused until then): call "
+                           "sds_self_cal_finish again to close it out" if back else
                           "but the record could not be moved back from 'asking', so the next finish refuses until the person at "
                           "the instrument has cleared it"))
             raise
@@ -473,6 +474,13 @@ class SelfCalMixin:
                 out["note"] += " The remote lock was OFF; the finished dialog needs a touch at the screen."
         except (ScopeError, NoReply) as e:
             out["panel"] = {"error": str(e)}
+        except BaseException as e:
+            if self._is_interrupt(e):  # a stop or Ctrl-C at the panel-release exchanges: the close-out itself was complete
+                e.add_note("the calibration HAD been closed out before this stop (the scope answered `*IDN?`, the record was removed, "
+                           f"so do NOT call sds_self_cal_finish again); the error queue read then was {errors!r}, and this result is "
+                           "otherwise lost. Not checked: whether the remote lock is ON. Look at the screen: a red 'Remote' label "
+                           "means sds_release_panel; the 'Self Cal finished' dialog needs a touch. sds_status works now")
+            raise
         if late:
             out["late_check"] = "finish was called after the deadline: the scope was given only a short window"
         return out

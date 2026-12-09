@@ -48,9 +48,9 @@ value queries with cursors ON were never tested.
   `:COUNter:CURRent?` (counter off) answered a zero (`0.00E+00`) or, for the simple measurement
   value, the text "The number of measurements is zero". So these need no approval and no flag. The typed tools still report an off feature as
   off (`dvm`/`counter` give `value: null`, `sds_measure_advanced_values` lists the item
-  under `skipped`, `sds_measure` needs `enable=true` to switch measurement on for the
-  read) because a zero is not a measurement, not because of a hang; `enable=true` is
-  about not changing what the user sees. The raw path answers the DVM, counter and edge
+  under `skipped`) because a zero is not a measurement, not because of a hang. `sds_measure` with measurement off
+  switches it on for the read, off again afterwards, and says so in the result (`measurement_switched_on`; owner's decision
+  2026-12-09, no flag to pass any more). The raw path answers the DVM, counter and edge
   level readings (the measurement values are not on the raw allow-list).
 - **Never tried, checked automatically as a precaution** (the cursor case shows the failure
   mode exists; none of these is a finding): advanced statistics, mask counts, search
@@ -286,8 +286,11 @@ self-calibration status query `:SYSTem:SELFCal?` were never exercised on this un
     3600 s after the file was last written (its modification time stands in for the start). If the `unanswered` mark itself cannot be
     written, this process still sends no second `*IDN?` (another process would not know). The CLI `devices` command is gated too: it
     reads USB descriptors, which is USB traffic.
-  - Ctrl-C cannot interrupt the long USB read: stopping means killing the process, and after any stop nothing is sent until
-    the owner has confirmed the screen.
+  - Ctrl-C cannot interrupt the long USB read (the close-out's patient `*IDN?` read, up to the calibration deadline): SIGINT and
+    SIGTERM wait for it, a second signal does not shorten it, and stopping at once means SIGKILL (the record then stays `asking`: the next
+    session is refused and no second `*IDN?` is sent). After any stop nothing is sent until the owner has confirmed the screen. Since 2026-12-09 the CLI's `self-cal` also ends at once on SIGINT or SIGTERM during the quiet
+    period (the quiet-period loop is a plain sleep, nothing is in flight; "Signals", below): the record stays in the phase it had, so
+    every session is refused until `self-cal-finish`. Nothing about the calibration itself changes.
   - The result says plainly that completion is inferred from `*IDN?` answering and an empty error queue, that the scope shows a
     "Self Cal finished" dialog that needs a touch or key at the panel (it answers SCPI while that dialog is up), and that the
     status query was not used.
@@ -525,7 +528,79 @@ silence, more strictly:
 - `sync()` discards the unread reply and, if `*ESE` still reads the token that the leftover record holds, puts the recorded original
   back. That holds for this object, for a new session and for another process alike (the original used to be remembered only in
   the interrupted object, and a new session then kept the token for good).
-- The MCP server runs the driver in a worker thread, where no interrupt is delivered; this is about the CLI and library use.
+- The MCP server runs the driver in a worker thread, where no interrupt is delivered; for SIGINT and SIGTERM it has its own, cooperative
+  path ("Signals", below). This section is about the CLI and library use.
+
+## Signals (SIGINT, SIGTERM)
+
+Handlers exist only in the entry points (`cli.main`, `mcp_server.main`), are installed only in the main thread, are put back when the
+entry point ends, and are never installed at import: a program that uses `Scope` as a library keeps its own handlers
+(`src/siglent_sds2354xhd/signals.py`). A handler never writes to the scope; it raises in the main thread, or sets a flag and starts the
+stop thread. A signal that was ignored (SIG_IGN) when the entry point started, such as SIGINT in a background job of a non-interactive
+shell, stays ignored: the entry point does not take it over.
+
+- **CLI:** the first SIGINT or SIGTERM raises `StopRequested` (a `KeyboardInterrupt`) in the main thread, so everything above applies
+  unchanged (a Ctrl-C and a SIGTERM now end the same way): nothing more is sent, the object is out of step, the session closes as
+  "interrupted" in the leftover record, an acquisition the command had stopped stays stopped and on record. The command prints what it
+  left changed and exits with 128 + the signal number (130, 143).
+- **MCP server:** the tool call runs in a worker thread that cannot be interrupted, so the handler only records the signal and starts a
+  stop thread. The call in flight stops at its next CHECKPOINT: the start of the next request-reply exchange (`Scope._guard`), the top of
+  the session sync (so a signal during the lock wait or the USB open stops before the sync writes anything), and a missed reply (after it
+  is noted and before the liveness check is sent), never inside an exchange, so no reply is left unread by the stop itself. The
+  confirmation of a write is part of the write's exchange and has no checkpoint: the error-queue read after it, `slow_write`'s `*OPC?`
+  wait, and the error-queue read of the panel release (its read-back of the lock is a new exchange, and a checkpoint). It then ends exactly as an interrupted CLI command does (`StopRequested` through the same
+  paths; the session is closed and recorded as "interrupted"), and the client is sent an error reply (best effort: the process ends
+  right after). The stop thread waits until the tool lock is free, keeps it (no new call opens a session; a call that arrives meanwhile is
+  refused with "the server is stopping", sending nothing), and ends the process with 128 + the signal number without waiting for the
+  stdin reader thread, which cannot be interrupted (that wait is why the server used to stay alive until its client closed stdin).
+- **Idle server:** it exits at once, no session was open and nothing is written.
+- **Between two pages of a fetch:** the signal is acted on at the next exchange; the pages already read are lost (the fetch writes its
+  file only at the end), the acquisition stays stopped and on record, the `:WAV:` pointers stay as the fetch left them (recorded).
+- **After a missed reply:** if the stop was already asked for when the miss is noted, the call stops at once at the checkpoint after it:
+  the liveness check (about a dozen commands, two of them `*ESE` writes, tens of seconds of read timeouts on a silent scope) is NOT
+  run. (A signal that arrives after the check has started does not stop it: see "Waits that remain long", below.) The Scope ends out of step (this is
+  so on the write-confirmation path too), the leftover
+  record says the session was "interrupted, reply outstanding" (the scope had not answered a command; whether it still answers was
+  not determined), and the interrupt note carries the hang warning (look at the screen first). Without a pending stop nothing changes:
+  a scope that stops answering is still checked, latched and reported, and the rule "stop and tell the user" stands.
+- **In the middle of an exchange (a pending read):** the read is never cut short. A signal is acted on at the next checkpoint, after the
+  read returns or times out: a read's timeout (5 s by default, `PREAMBLE_TIMEOUT_S` 10 s, `WAVEFORM_TIMEOUT_S` 30 s per page) is the usual
+  bound, but not the only one. **Waits that remain long** (the one list; README.md and docs/mcp-tools.md refer to it):
+  - the patient read of the self-calibration close-out (up to the calibration deadline, 1800 s by default and up to 3600 s);
+  - a read that is itself a patient wait (the session sync's `*IDN?` check on a silent scope, about 22 s);
+  - a liveness check that has already started when the signal comes (after a missed reply, on a silent scope): it runs to its end,
+    about 45 to 50 s in the offline model (a dozen commands, two `*ESE` writes; a figure from the fake scope, not a property of the
+    instrument). The call then ends with the hang report (the server latches) and the session is closed normally, not as
+    "interrupted";
+  - a call that waits for the cross-process lock: it waits until it gets it or gives up, up to its 20 s limit (no checkpoint in that
+    wait).
+
+  Further signals do not shorten any wait; only SIGKILL ends such a process at once, and the next session then
+  finds a record that says "killed or crashed" (for the self-calibration, `asking`: fail closed) and syncs first. Observed once (stage 3, run 3a2, one unit): a SIGINT 1 s into a 5 s wait for a query the scope
+  never answers ended the process 4.0 s later. The same holds for the CLI: the Python handler cannot run while libusb is blocked in
+  `bulk_read`. The transport is deliberately not changed for this (shorter read slices would change the timing the verified exchanges rely on).
+- **During the cleanup:** the cleanup sends nothing (it writes the record and closes the USB interface). A second signal while a stop
+  is under way is IGNORED, with a line on stderr naming it, so the cleanup is not skipped; the exit status is the first signal's.
+  SIGKILL still ends a stuck process at once and leaves "killed or crashed".
+- **Self-calibration:** nothing changes in the calibration's own protocol. In the CLI's quiet period (a sleep loop, no traffic) a signal ends
+  the command at once, as Ctrl-C did before; the self-cal record stays in its phase and every session is refused until `self-cal-finish`.
+  In the MCP server the quiet period is between two tool calls, so a signal then meets an idle server (exit, record untouched on disk);
+  a signal during `sds_self_cal_start` is acted on only before the start command is written (once it is, the call ends without
+  another exchange), and during `sds_self_cal_finish` before the close-out `*IDN?` is asked, or after the scope has answered it, at the
+  error-queue read (the record has been moved back from `asking` by then, so the next finish may close it out). The close-out's
+  write-and-read of that `*IDN?` itself has no checkpoint, and its patient read is not interruptible (above): SIGINT and SIGTERM wait
+  for it, only SIGKILL ends the process at once. What a stop in `sds_self_cal_finish` loses, by where it lands: (a) at the error-queue
+  read, the calibration is NOT yet closed out and the record is kept: the error says to call `sds_self_cal_finish` again, which is the
+  only call that works then (the calibration gate refuses `sds_status` while a record is left, so the stop text does not point at it);
+  nothing is lost but time. (b) At the panel-release exchanges (after the record was removed) the calibration IS closed out and must
+  not be finished again: the lost items are the call's result (the error-queue content is put in the error's note) and the check of
+  the remote lock, so the person at the instrument looks at the screen (a red "Remote" label: `sds_release_panel`; the "Self Cal
+  finished" dialog needs a touch), and `sds_status` works again. The protocol itself is unchanged. (From the code and the fake; not exercised on the unit.)
+- **Evidence:** the behaviour before this change is from single live runs on one unit (stage 3, 2026-12-08): SIGINT to the CLI exited
+  at once with "interrupted" on record; SIGINT to the MCP server mid-fetch did not stop the fetch and the server stayed alive 93.1 s,
+  until stdin was closed; SIGTERM and SIGKILL left "killed or crashed" and the acquisition stopped; in every case the next session
+  synced first time. The behaviour after this change is tested offline against the fake scope (tests/test_signals.py, real signals to
+  real subprocesses); it has not been run on the instrument.
 
 ## The remote lock (front panel and touch screen)
 

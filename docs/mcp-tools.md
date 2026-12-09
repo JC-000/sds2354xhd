@@ -60,7 +60,7 @@ setup or can do anything.
 | `sds_self_cal_finish` | action | After the quiet period (default 900 s; refused earlier without opening USB): one `*IDN?`, one patient read (the reply must be this unit's identity), the error queue, then removes the record, then reads the remote lock and, if it is ON, sends `:SYSTem:REMote OFF`. Completion is inferred, the status query is never used. `clear=true` with `owner_checked_screen=true` is ONLY for the person at the instrument after looking at the screen: it sends nothing, works while the server is latched, and is refused before the deadline |
 | `sds_clear_sweeps` | action | Clear persistence and averaging |
 | `sds_wavegen` | destructive | SDG-style generator: state, basic wave (limited to 5 Vpp), output on needs `confirm_output_load` |
-| `sds_measure` | change | Simple-mode measurements of a channel that is on; needs measurement on or `enable=true` (so that the call does not change what the user sees; with measurement off the unit answers "The number of measurements is zero", it does not hang); items are switched off again unless `leave_on` |
+| `sds_measure` | change | Simple-mode measurements of a channel that is on. No flag to pass: if measurement is switched off (the unit then answers "The number of measurements is zero", it does not hang) the tool switches it on for the read and off again, and says so: `measurement_switched_on` (true if it was off), `measurement_left_on`, `items_switched_on` (every item the call commanded on, whether or not it was on before: items cannot be read), and a note that says which part, if any, could not be switched off again (an item, or measurement itself). Items are switched off again unless `leave_on`; with `leave_on` everything the call switched on stays on, measurement itself included if the call switched it on (`measurement_left_on` true, and the note says so). The old `enable` parameter was removed (owner's decision, 2026-12-09); a caller that still passes it is not refused, the value is ignored (checked against the installed `mcp` version) |
 | `sds_dvm` | change | Read or change the digital voltmeter (`value` is null while it is off, and a note says so when the source channel is off; `:DVM:CURRent?` with the DVM off answered 0.00E+00, no hang) |
 | `sds_counter` | change | Read or change the frequency counter (same rule; `:COUNter:CURRent?` with it off answered 0.00E+00) |
 | `sds_screenshot` | action | Screen as image content; optional save to a new file in the data directory |
@@ -132,9 +132,26 @@ done that and `sds_health_check` passes.
 `sds_measure` results carry `restore_problems` (what could not be put back),
 `partial_restore` and `items_left_on`; check them. When the call fails, what could not be
 put back is appended to the error text in brackets. After an interrupt (Ctrl-C in the CLI or
-in library use; it cannot reach an MCP tool call) nothing is restored: the items, the source
+in library use, or a SIGINT/SIGTERM to the CLI or to the MCP server, see "Signals" below) nothing is restored: the items, the source
 and the enable are left as they were (docs/safety.md, "Interrupts"). `sds_dvm`/`sds_counter` refuse a
 source channel that is off.
+
+## Signals (SIGINT, SIGTERM)
+
+`sds2354xhd-mcp` ends in order on SIGINT or SIGTERM (docs/safety.md, "Signals"): the tool call in flight is abandoned at its next
+checkpoint between two exchanges with the scope: the start of the next exchange, the top of the session sync (a signal during the lock
+wait or the USB open stops before anything is written) and a missed reply (the liveness check is not run; the record then says
+"interrupted, reply outstanding" and the scope may be hung: look at its screen first). A pending read is never cut short, so the stop
+waits for it (usually at most its timeout). Other waits remain long, all listed in docs/safety.md ("Signals", "Waits that remain
+long"): the self-calibration close-out read (up to the calibration deadline), a liveness check that had already started when the signal
+came (it runs to its end, about 45 to 50 s in the offline model; the call then ends with the hang report and the session is closed
+normally, not as "interrupted"), and a call waiting for the cross-process lock (up to its 20 s limit). A second
+signal does not shorten any wait, only SIGKILL does (the next session then finds "killed or crashed" and syncs first). The
+session is closed and recorded as "interrupted" (nothing more is sent: an acquisition the call had stopped stays stopped, and
+`sds_status` says so under `leftover`), the client gets an error reply for that call (best effort), the tool lock is kept so no further
+call opens a session, and the process exits with 128 + the signal number WITHOUT waiting for the client to close stdin. An idle server
+exits at once. A second signal while this is under way is ignored (a line on stderr says so). SIGKILL cannot be handled. The server
+answers a call that arrives after the signal with "the server is stopping" and sends nothing.
 
 ## Setter status
 

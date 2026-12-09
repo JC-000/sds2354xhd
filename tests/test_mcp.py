@@ -149,21 +149,96 @@ def test_timebase_acquisition_trigger_tools(fake):
 
 def test_measure_dvm_counter(fake):
     fake.state["CHANnel2:SWITch"] = True
-    with pytest.raises(ToolError, match="switched off"):
-        call("sds_measure", source="C2")
-    m = data(call("sds_measure", source="C2", items=["PKPK", "FREQ"], enable=True))
+    m = data(call("sds_measure", source="C2", items=["PKPK", "FREQ"]))  # measurement is off: the tool switches it on itself
     assert m["values"] == {"PKPK": 2.0, "FREQ": 1000.0}
     with pytest.raises(ToolError, match="unknown measurement"):
         call("sds_measure", items=["NOPE"])
     with pytest.raises(ToolError, match="channel C3 is off"):
-        call("sds_measure", source="C3", enable=True)
-    assert data(call("sds_measure", enable=True))["values"].keys() == {"PKPK", "MEAN", "FREQ"}
+        call("sds_measure", source="C3")
+    assert data(call("sds_measure"))["values"].keys() == {"PKPK", "MEAN", "FREQ"}
     assert data(call("sds_dvm"))["enabled"] is False
     d = data(call("sds_dvm", enable=True, source="C2", mode="PKPK"))
     assert d["enabled"] and d["source"] == "C2" and d["value"] == 1.23
     assert data(call("sds_counter"))["enabled"] is False
     assert data(call("sds_counter", enable=True))["value"] == 1000.0
     assert not fake.wedged
+
+
+def test_measure_needs_no_enable_flag_and_reports_what_it_switched_on(fake):
+    """The owner's decision (2026-12-09): no manual approval step. Measurement off: the tool switches it on for the read, switches it
+    off again, and says so in the result."""
+    assert fake.state["MEASure"] is False
+    m = data(call("sds_measure", items=["PKPK", "FREQ"]))
+    assert m["measurement_switched_on"] is True and m["items_switched_on"] == ["PKPK", "FREQ"]
+    assert any("measurement was switched off: it was switched on for this read and switched off again" in n for n in m["notes"])
+    assert m["partial_restore"] is False and fake.state["MEASure"] is False  # as found
+    assert ":MEAS ON" in fake.commands() and ":MEAS OFF" in fake.commands()
+
+
+def test_measure_with_measurement_already_on_switches_nothing_on_and_says_so(fake):
+    fake.state["MEASure"] = True
+    m = data(call("sds_measure", items=["PKPK"]))
+    assert m["measurement_switched_on"] is False and m["items_switched_on"] == ["PKPK"]
+    assert not any("measurement was switched off" in n for n in m["notes"])
+    assert ":MEAS ON" not in fake.commands() and fake.state["MEASure"] is True
+
+
+def _reject_on_write(fake, rejected: str) -> None:
+    """The fake rejects exactly this written command with -222 (after the usual handling of it)."""
+    real = fake.write
+
+    def write(command, timeout=None):
+        real(command, timeout)
+        if (command.decode() if isinstance(command, bytes) else command).strip() == rejected:
+            fake.push_error(-222, "Data out of range")
+
+    fake.write = write
+
+
+def test_measure_note_says_an_item_switch_off_failed_not_that_measurement_switch_off_did(fake):
+    _reject_on_write(fake, ":MEAS:SIMP:ITEM PKPK,OFF")
+    m = data(call("sds_measure", items=["PKPK", "FREQ"]))
+    assert fake.state["MEASure"] is False and m["measurement_left_on"] is False  # :MEAS OFF went out and was accepted
+    assert m["items_left_on"] == ["PKPK"] and m["partial_restore"] is True
+    note = next(n for n in m["notes"] if "measurement was switched off" in n)
+    assert "switched on for this read and switched off again" in note
+    assert "some items could not be switched off" in note and "did not complete" not in note and "FAILED" not in note
+
+
+def test_measure_note_says_measurement_switch_off_failed_when_that_was_rejected(fake):
+    _reject_on_write(fake, ":MEAS OFF")
+    m = data(call("sds_measure", items=["PKPK"]))
+    assert m["measurement_left_on"] is True and m["items_left_on"] == []  # reported from the rejection (the fake executes it anyway)
+    note = next(n for n in m["notes"] if "measurement was switched off" in n)
+    assert "switching it off again FAILED" in note and "measurement may still be on" in note and "some items" not in note
+
+
+def test_measure_leave_on_leaves_measurement_on_when_the_tool_switched_it_on_and_says_so(fake):
+    m = data(call("sds_measure", items=["PKPK"], leave_on=True))
+    assert fake.state["MEASure"] is True and ":MEAS OFF" not in fake.commands() and ":MEAS:SIMP:ITEM PKPK,OFF" not in fake.commands()
+    assert m["measurement_switched_on"] is True and m["measurement_left_on"] is True and m["items_left_on"] == ["PKPK"]
+    assert m["partial_restore"] is False
+    note = next(n for n in m["notes"] if "measurement was switched off" in n)
+    assert "LEFT ON as asked" in note and "measurement is left on" in note and "items stay on" in note
+
+
+def test_measure_leave_on_with_measurement_already_on_changes_nothing_about_it(fake):
+    fake.state["MEASure"] = True
+    m = data(call("sds_measure", items=["PKPK"], leave_on=True))
+    assert m["measurement_switched_on"] is False and m["measurement_left_on"] is False and fake.state["MEASure"] is True
+    assert ":MEAS OFF" not in fake.commands()
+
+
+def test_measure_without_leave_on_switches_everything_off_again(fake):
+    m = data(call("sds_measure", items=["PKPK"]))
+    assert fake.state["MEASure"] is False and m["measurement_left_on"] is False and m["items_left_on"] == []
+
+
+def test_measure_enable_is_no_longer_a_parameter_and_an_old_caller_passing_it_is_not_refused(fake):
+    props = next(t for t in asyncio.run(srv.mcp.list_tools()) if t.name == "sds_measure").input_schema["properties"]
+    assert "enable" not in props and "leave_on" in props
+    m = data(call("sds_measure", enable=False))  # an old caller: neither refused nor believed, the tool needs no flag
+    assert m["measurement_switched_on"] is True
 
 
 def test_screenshot_returns_image_and_saves_inside_the_data_dir(fake, tmp_path):

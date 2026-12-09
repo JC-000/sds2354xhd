@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 from contextlib import contextmanager
 from typing import Any, Callable, Literal
 
@@ -24,6 +25,7 @@ from .errors import hang_guidance, with_notes, InstrumentUnresponsive, NoReply, 
 from .files import CSV_MAX_POINTS, resolve_output, save_png, save_waveform
 from .groups import describe
 from . import selfcal as selfcal_mod
+from . import signals
 from .scope import Scope, connect
 from .surface import DECODE_FORMATS, DECODE_PROTOCOLS, TRIGGER_TYPES
 
@@ -93,9 +95,11 @@ def session(wait_s: float = 20, allow_latched: bool = False, selfcal: str = "ref
     passes to the client. A scope found unresponsive, or USB transfers that keep
     failing, are latched: later calls fail at once until sds_health_check passes."""
     global _unresponsive, _transport_failures
+    _refuse_if_stopping()
     if not _lock.acquire(timeout=wait_s):
         raise ToolError("the scope is busy with another tool call; try again")
     try:
+        _refuse_if_stopping()  # a stop asked for while this call waited for the lock
         if _unresponsive and not allow_latched:
             raise ToolError(f"{_unresponsive} (latched: no further commands are sent until the scope answers "
                             "again and sds_health_check passes)")
@@ -103,10 +107,26 @@ def session(wait_s: float = 20, allow_latched: bool = False, selfcal: str = "ref
         try:
             with connect(lock_timeout=max(10.0, wait_s), selfcal=selfcal) as scope:
                 opened = scope
+                signals.checkpoint()  # a stop asked for during the open and the sync: abandon the call before it starts
                 yield scope
             _transport_failures = 0
         except ToolError:
             raise
+        except signals.StopRequested as e:
+            # SIGINT/SIGTERM, raised by `signals.checkpoint()` between two exchanges: the connect() above has already closed the
+            # session (the leftover record says "interrupted", nothing was sent after the interrupt). The call is answered with an
+            # error; the exit thread (`_exit_after_idle`) ends the process once the lock is free.
+            outstanding = ""
+            if opened is not None and opened._missed_reply:
+                outstanding = (f" The scope had not answered {opened._missed_reply} when the stop came, and whether it still answers "
+                               "was not checked: look at its screen before using it again.")
+            text = with_notes(e)
+            # A stop inside sds_self_cal_finish carries its own advice (the calibration gate refuses sds_status while a record is
+            # left, so that pointer is left out; where the record was already removed the note says sds_status works).
+            pointer = ("" if "sds_self_cal_finish" in text else
+                       "; read back what the call may have left changed (sds_status shows `leftover`)")
+            raise ToolError(f"{text}: the call was abandoned between two exchanges with the scope and nothing more was sent "
+                            f"to it{pointer}." + outstanding) from None
         except SdsError as e:
             if isinstance(e, InstrumentUnresponsive) or (opened is not None and opened.dead):
                 _unresponsive = str(e)
@@ -127,6 +147,26 @@ def session(wait_s: float = 20, allow_latched: bool = False, selfcal: str = "ref
             raise ToolError(with_notes(e)) from e
     finally:
         _lock.release()
+
+
+def _refuse_if_stopping() -> None:
+    sig = signals.requested()
+    if sig is not None:
+        raise ToolError(f"the server is stopping ({signals.signal_name(sig)} was received): nothing was sent to the scope")
+
+
+REPLY_GRACE_S = 0.3  # after the scope is released on a stop: time for the reply of the call that just ended to leave the process
+
+
+def _exit_after_idle(signum: int) -> None:
+    """The stop thread (started by the signal handler, which only starts it). Waits until no tool call holds the scope, i.e. the
+    call in flight has ended at its next checkpoint between exchanges and its session is closed (record written, USB released,
+    lock released), then ends the process without waiting for the stdin reader, which cannot be interrupted. The tool lock is kept
+    on purpose: no new call can open a session. A second signal in the meantime is ignored (signals.py)."""
+    if not _lock.acquire(blocking=False):
+        _lock.acquire()
+    time.sleep(REPLY_GRACE_S)  # always: a call that has only just ended may still be writing its reply (best effort)
+    signals.exit_now(signum)
 
 
 def _blocking(fn: Callable[[Scope], Any]) -> Any:
@@ -354,16 +394,19 @@ async def sds_measure(
     source: Literal["C1", "C2", "C3", "C4"] = "C1",
     items: list[str] = Field(default_factory=lambda: ["PKPK", "MEAN", "FREQ"],
                              description="Measurement items, e.g. PKPK MAX MIN MEAN RMS FREQ PER DUTY RISE FALL"),
-    enable: bool = Field(default=False, description="Switch measurement on for the read if it is off (and off again)"),
-    leave_on: bool = Field(default=False, description="Leave the items switched on (on the screen) afterwards"),
+    leave_on: bool = Field(default=False, description="Leave everything this call switched on, still on afterwards: the items (on the screen) and, if it was off, "
+                                                                        "measurement itself"),
     check_acquisition: bool = Field(default=True, description="Check that the scope is acquiring and flag the values if it is not"),
 ) -> dict[str, Any]:
     """Read scope measurements (simple measurement mode) of a channel, which must
-    be on. Refuses if measurement is switched off unless enable=true (with it off the unit has
-    no value to give; that flag is about not changing what the user sees, it is not a hang
-    precaution). The items are switched on
+    be on. If measurement itself is switched off (the unit then has no value to give; it
+    answers "The number of measurements is zero", it does not hang) the tool switches it on for
+    the read and off again, with no flag to pass; the result says so: `measurement_switched_on`
+    (true if it was off), `measurement_left_on` and `items_switched_on` (every item the call switched on, whether or not it was
+    on before: items cannot be read), and a note when measurement was switched on. The items are switched on
     for the reads and off again unless leave_on (items cannot be queried: one the
-    user already had on the screen is switched off too); the simple-measurement
+    user already had on the screen is switched off too). With leave_on everything the call switched on stays on, measurement
+    itself included if the call switched it on, and the result says so; the simple-measurement
     source is switched to `source` for the reads and put back. If the call fails,
     every restore step is still tried and the error text says in brackets what could
     not be put back (nothing is sent once the scope has stopped answering).
@@ -378,8 +421,25 @@ async def sds_measure(
     OVSN FPRE OVSP RPRE PER FREQ TMAX TMIN PWID NWID DUTY NDUTY WID NBWID DELAY
     TIMEL RISE FALL RISE20T80 FALL80T20 CCJ PAREA NAREA AREA ABSAREA CYCLES
     REDGES FEDGES EDGES PPULSES NPULSES PACAREA NACAREA ACAREA ABSACAREA."""
-    return await _run(lambda s: s.measure(source, items, enable=enable, leave_on=leave_on,
-                                                check_acquisition=check_acquisition))
+    def act(s: Scope):
+        out = s.measure(source, items, enable=True, leave_on=leave_on, check_acquisition=check_acquisition)
+        if out["measurement_switched_on"]:
+            problems = out["restore_problems"]
+            master_failed = any(p.startswith("measurement left switched on") for p in problems)
+            items_failed = any(p.startswith("item ") for p in problems)
+            if leave_on:
+                text = ("measurement was switched off: it was switched on for this read and LEFT ON as asked (leave_on): "
+                        "measurement is left on" + (", and the items stay on" if out["items_left_on"] else ""))
+            elif master_failed:
+                text = ("measurement was switched off: it was switched on for this read, and switching it off again FAILED: "
+                        "measurement may still be on (see restore_problems)")
+            else:
+                text = "measurement was switched off: it was switched on for this read and switched off again"
+            if items_failed and not leave_on:
+                text += "; some items could not be switched off (see restore_problems and items_left_on)"
+            out["notes"].append(text)
+        return out
+    return await _run(act)
 
 
 @mcp.tool(annotations=SAFE_CHANGE)
@@ -888,8 +948,17 @@ async def sds_recall_default(confirm: bool = False) -> dict[str, Any]:
     return await _run(act)
 
 
+def _start_exit(signum: int) -> None:
+    threading.Thread(target=_exit_after_idle, args=(signum,), name="sds-stop", daemon=True).start()
+
+
 def main() -> None:
-    mcp.run("stdio")
+    # The handlers are installed here, by the entry point, and nowhere else (docs/safety.md, "Signals"). They only record the signal
+    # and start `_exit_after_idle`; the in-flight call stops at its next checkpoint. Installing our own SIGINT handler also keeps the
+    # asyncio runner from installing its own (it only does so over the default one), which cancelled the main task but left the
+    # process waiting on the stdin reader thread.
+    with signals.installed("flag", on_request=_start_exit):
+        mcp.run("stdio")
 
 
 if __name__ == "__main__":

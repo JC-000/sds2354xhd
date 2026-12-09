@@ -58,6 +58,7 @@ from .liveness import LivenessMixin
 from .panel import Bracket, PanelMixin, RecordingTransport, debug_target
 from . import leftover as _leftover
 from . import selfcal as _selfcal
+from . import signals as _signals
 from .selfcal import SelfCalMixin
 from .state import PROCESS as _PROCESS_STATE, RECOVERY, SharedState
 from .transport import Transport, open_transport
@@ -110,6 +111,9 @@ MEASURE_SETTLE_S = 1.5  # live check: a measurement 0.3 s after a range change s
 DVM_SETTLE_S = 1.5  # the DVM reading lags a mode change by about 1 s
 TIMEBASE_MIN = 1e-9  # 1 ns/div, the smallest the unit offers
 COUNTER_BELOW_RANGE = 1.0  # the counter answers 1.0 when the frequency is below its range (the screen shows < 2.0 Hz)
+
+
+END_REPLY_OUTSTANDING = "interrupted, reply outstanding"  # the session record's end when a stop came after a missed reply
 
 
 def _in_flight(fn):
@@ -287,12 +291,23 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
     # Live-test switch (status.py): lets the spec-driven setters that are not yet verified be sent. No tool
     # sets it; known-hang setters stay refused regardless.
     allow_unverified: bool = field(default=False, init=False)
+    # True only while `slow_write`'s `*OPC?` wait runs: that query's `_guard()` takes no checkpoint (it belongs to the write's exchange).
+    _no_checkpoint: bool = field(default=False, init=False, repr=False)
     # Per process: once the `*ESE` sentinel has failed to read back (or the scope rejected it),
-    # it is not tried again by any Scope in this process. The reason is in `sync_info`.
+    # it is not tried again by any Scope in this process. The reason is in `sync_info`. No safety reason for the process-wide scope is
+    # written down anywhere (docs/safety.md, docs/protocol-notes.md); it is the simplest "do not retry a method that failed". A later
+    # session of the same process says in its note that it made no `*ESE` exchange (stage 3, 2026-12-08: the old note read like a new finding).
     _ese_disabled: ClassVar[str | None] = None
 
     # ------------------------------------------------------------ low level
-    def _guard(self) -> None:
+    def _guard(self, checkpoint: bool = True) -> None:
+        # The orderly-stop checkpoint of an entry point that asked for one (`signals.py`, the MCP server): at the START of an exchange,
+        # before anything of it is written, never in the middle of one. A no-op for a program that installed no handlers.
+        # `checkpoint=False` for the error-queue read that confirms a write (and for `slow_write`'s `*OPC?` wait, and the panel release's
+        # confirmation): the write and its confirmation are one exchange.
+        skip, self._no_checkpoint = self._no_checkpoint, False  # one-shot: only the first guard after it was set (the `*OPC?` query's)
+        if checkpoint and not skip:
+            _signals.checkpoint()
         if self.dead:
             raise InstrumentUnresponsive(self.dead)
         if self.out_of_step:
@@ -364,7 +379,7 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
 
     def _confirm(self, command: str) -> None:
         try:
-            errors = self.drain_errors()
+            errors = self.drain_errors(after_write=True)
         except NoReply as e:
             dead = self._alive_after_miss(command, shown=f"the error-queue read (':SYST:ERR?') after {command!r}")
             if dead:
@@ -389,7 +404,13 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
         answering, read the error queue anyway (a rejection is reported as such)
         and say the completion was not seen."""
         try:
-            self.query("*OPC?", timeout=timeout)
+            # part of the write's exchange: no checkpoint between the write and this wait (R30-3). The query's own signature is pinned
+            # (the cursor guard has no flag), so the one `_guard()` of this call is told through a field that is reset right after.
+            self._no_checkpoint = True
+            try:
+                self.query("*OPC?", timeout=timeout)
+            finally:
+                self._no_checkpoint = False
         except NoReply as e:  # still answering (else InstrumentUnresponsive), just not done
             self._confirm(command)
             raise ScopeError(f"{command!r} was sent but the scope did not report completion within "
@@ -478,6 +499,14 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
         """`_alive` after a reply to `command` was missed. The command is remembered while the check runs: if an interrupt stops the
         check before its verdict, the refusal and the note say that the scope had already stopped answering (it may be hung)."""
         self._missed_reply = shown or repr(command)
+        # A stop already asked for ends the call here (flag mode only; a no-op elsewhere): nothing of the check is sent. The mark stays
+        # set and the object is marked out of step (this path has no `_in_flight` frame to do it, e.g. a write's confirmation), so the
+        # session record says "interrupted, reply outstanding". Without a pending stop the check runs exactly as before.
+        try:
+            _signals.checkpoint()
+        except BaseException as e:
+            self._mark_out_of_step(e)
+            raise
         try:
             dead = self._alive(what or command)
         except Exception:
@@ -605,6 +634,7 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
         if `*ESE?` still reads exactly the recorded token, and the mark is cleared ONLY IF the
         sync succeeds. A sync that fails (a transport error, a sentinel that fails with the fallback forbidden, a bad mode, a second
         interrupt) leaves the object marked."""
+        _signals.checkpoint()  # a stop asked for during the open (lock wait, USB open) ends the call before the sync writes anything
         if self.dead:
             raise InstrumentUnresponsive(self.dead)
         mode = self.sync_mode
@@ -628,7 +658,11 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
         self._flush_quiet()
         if mode != "idn":
             if Scope._ese_disabled and mode == "auto":
-                self.sync_info["notes"].append(f"*ESE sentinel skipped: {Scope._ese_disabled}")
+                # The verdict is per PROCESS (a class attribute), so this session may be a later one than the one that reached it:
+                # say that no `*ESE` exchange was made here, and what the earlier one found.
+                self.sync_info["notes"].append(
+                    f"*ESE sentinel not tried in this sync: it was disabled earlier in this process ({Scope._ese_disabled}); "
+                    "this sync made no *ESE exchange")
             elif self._sync_ese():
                 self.sync_method = self.sync_info["method"] = "ese"
                 return "ese"
@@ -723,7 +757,10 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
                 if stray:
                     notes.append("error queue after the *ESE exchange: "
                                  + "; ".join(f"{e.code}: {e.message}" for e in stray))
-                    self._disable_ese("the scope queued errors during the *ESE exchange")
+                    # the queue is not read before the exchange, so an entry queued earlier (an unknown query of a killed process,
+                    # stage 3 run 3a2) is found here too: the exchange itself is not shown to have failed
+                    self._disable_ese("the error queue held entries after the *ESE exchange (it is not read before it, so they may "
+                                      "have been queued earlier, by another process; the exchange itself is not shown to have failed)")
                     return False
             except (NoReply, SdsError, ValueError):
                 self._disable_ese("the error queue could not be read after the *ESE exchange")
@@ -882,9 +919,10 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
             out.append(err)
         return out
 
-    def drain_errors(self, limit: int = 32) -> list[ScpiError]:
-        """Pop the error queue until it reports 0 (`0,"No error"`)."""
-        self._guard()
+    def drain_errors(self, limit: int = 32, *, after_write: bool = False) -> list[ScpiError]:
+        """Pop the error queue until it reports 0 (`0,"No error"`). `after_write` (the confirmation of a write, internal) takes no
+        stop checkpoint: a write and its error-queue check are one exchange, and a stop lands at the next one."""
+        self._guard(checkpoint=not after_write)
         return self._drain(self.timeout, limit)
 
     def _f(self, cmd: str) -> float:
@@ -1220,7 +1258,8 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
         if clean:
             self._leftover_update(lambda d: d.pop(_leftover.SESSION, None))
         else:
-            self._leftover_update(lambda d: d.get(_leftover.SESSION, {}).__setitem__("end", "interrupted"))
+            end = END_REPLY_OUTSTANDING if self._missed_reply else "interrupted"
+            self._leftover_update(lambda d: d.get(_leftover.SESSION, {}).__setitem__("end", end))
 
     def leftover_report(self, trigger_status: str | None = None) -> dict:
         """What earlier sessions (or this one) are known to have left changed, for `sds_status`, `sds_identify` and the CLI status.
@@ -1307,7 +1346,10 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
             shown = not prev.get("shown")
             n = int(prev.get("count") or 1)
             out["previous_session"] = {
-                "ended": "interrupted (Ctrl-C or an exit in mid-session)" if prev.get("end") else "not cleanly: killed or crashed (no end was recorded)",
+                "ended": ("interrupted with a reply outstanding (the scope had not answered a command when the stop came; whether it is "
+                          "still answering was not determined)" if prev.get("end") == END_REPLY_OUTSTANDING
+                          else "interrupted (Ctrl-C, SIGINT or SIGTERM, or an exit in mid-session)" if prev.get("end")
+                          else "not cleanly: killed or crashed (no end was recorded)"),
                 "age_s": round(_leftover.age(prev, now, mono), 1), "pid": prev.get("pid"), "operation": prev.get("op"), "count": n,
                 "note": ("an earlier session did not end cleanly" + (f" ({n} of them; this is the first)" if n > 1 else "")
                          + ": a command may have been cut off in mid-flight. The session sync has put the reply stream in step; settings "
@@ -1808,7 +1850,9 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
         and off again: that flag is about not changing what the user sees, not about a hang), and it switches each item on (`:MEAS:SIMP:ITEM
         <item>,ON`). Items cannot be queried, so what was on before is unknown:
         afterwards the items are switched off again unless `leave_on` (an item the
-        user already had on the screen is therefore switched off too). The
+        user already had on the screen is therefore switched off too); with `leave_on` everything this call switched on stays on, the
+        measurement master switch too if this call switched it on (`measurement_left_on`; `items_switched_on` lists every item the
+        call commanded on, whether or not it was on before: items cannot be read). The
         simple-measurement source is pointed at `source` and put back.
         After an ordinary error every restore step is still tried and what could
         not be put back is added to the error as a note. After an interrupt
@@ -1855,11 +1899,13 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
                 left.append("measurement may be left switched ON (it was off)")
             return left
 
-        def restore() -> list[str]:
+        def restore(keep_enable: bool = False) -> list[str]:
             # Driven by `touched` (set BEFORE each write), not by what was confirmed: a switch-on that was reported rejected, or whose
             # confirmation failed, may have taken effect all the same. A source that was never written is not written back.
+            # `keep_enable` (`leave_on`, once the items were reached): whatever this call switched on stays on, the measurement master
+            # switch included, so the items are not left on a measurement that is off.
             try:
-                return self._restore_measure(original if touched["source"] else src, src, touched["enable"],
+                return self._restore_measure(original if touched["source"] else src, src, touched["enable"] and not keep_enable,
                                              [] if leave_on else list(touched["items"]))
             except BaseException as e:
                 if self._is_interrupt(e):  # it landed in the restore itself: the restore ends there
@@ -1963,27 +2009,32 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
         # of an ordinary Exception. An interrupt (Ctrl-C and its kind) reaches neither: a command may be half in flight, so nothing
         # more is sent, and the items, the source and the enable are left as they were at that moment.
         except Exception as e:
-            problems = restore()
+            problems = restore(leave_on)
             if problems:
                 e.add_note("measurement restore incomplete: " + "; ".join(problems))
             else:
                 self._measure_done(names, had_old)
+            if leave_on and touched["enable"]:
+                e.add_note("leave_on: measurement was switched on by this call and was left switched on")
             raise
         except BaseException as e:
             self._interrupted(e, "a measurement", left_behind())
             raise
-        problems = restore()
+        problems = restore(leave_on)
         if not problems:
             self._measure_done(names, had_old)  # with `leave_on` too: the items then stay on by the caller's choice
         for why in record_notes:
             mnotes.append(f"what this measurement switched could not be recorded before it was sent ({why}): had it been cut off, "
                           "a later session could not have been told what was left on")
         left_on = [n for n in switched if leave_on or any(f"item {n} " in x for x in problems)]
+        meas_left_on = touched["enable"] and (leave_on or any(x.startswith("measurement left switched on") for x in problems))
         if invalid:
             mnotes.append("some items returned error text instead of a measurement: they are in `invalid` and their value is null "
                           "(measured: the scope answers this for a while after a range change)")
         return {"source": src, "values": values, "raw": raw, "invalid": invalid, "off_screen_or_stale": implausible,
-                "settled": settled and not invalid, "acquiring": acquiring, "evidence": evidence, "notes": mnotes, "items_left_on": left_on, "restore_problems": problems, "partial_restore": bool(problems)}
+                "settled": settled and not invalid, "acquiring": acquiring, "evidence": evidence, "notes": mnotes, "items_left_on": left_on, "restore_problems": problems, "partial_restore": bool(problems),
+                "measurement_switched_on": touched["enable"], "measurement_left_on": meas_left_on,
+                "items_switched_on": list(switched)}
 
     def _implausible(self, src: str, values: dict) -> dict[str, str]:
         """Voltage-type values that do not fit the current screen range are reported (never dropped or altered): either legitimately off

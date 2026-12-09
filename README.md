@@ -47,12 +47,24 @@ uv run sds2354xhd raw ":TIM:SCAL?"
 Output files go inside the data directory (`SDS2354XHD_DATA_DIR`, default a
 `sds2354xhd` directory under the system temp directory); other paths are refused.
 
+Ctrl-C (SIGINT) and SIGTERM end a command in order: the session is closed and recorded as
+interrupted, nothing more is sent to the scope (an acquisition the command had stopped stays
+stopped; `status` says so), and the exit status is 130 or 143. A signal during a pending read
+is acted on when the read returns (usually at most its timeout later; the patient read that closes out a
+self-calibration can last up to its deadline). A second signal does not shorten a wait; only SIGKILL ends the
+process at once. A signal that was ignored when the command started stays ignored. See docs/safety.md, "Signals".
+
 ## MCP server
 
 `sds2354xhd-mcp` speaks MCP over stdio and opens the scope per tool call. Tools
 are named `sds_*`; see [docs/mcp-tools.md](docs/mcp-tools.md) and
 [docs/safety.md](docs/safety.md). Waveforms are saved to files and returned as
-summary statistics, never as raw samples.
+summary statistics, never as raw samples. On SIGINT or SIGTERM the server abandons the call
+in flight at its next checkpoint (between two exchanges with the scope) and exits (status 130 or 143)
+without waiting for the client to close stdin; it releases the scope once the call reaches that checkpoint. Some waits
+remain long (a read's timeout, a liveness check already under way, the cross-process lock wait of up to 20 s, the
+self-calibration close-out read up to its deadline; the list is in docs/safety.md, "Signals"); a second signal does not
+shorten them, only SIGKILL does.
 
 ## Library
 

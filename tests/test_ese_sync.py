@@ -165,7 +165,7 @@ def test_the_masked_scope_is_probed_once_per_process_then_the_method_stays_off(m
     n = [c for c, _ in fake.log].count("*ESE?")
     with connect(timeout=0.05) as s:
         assert s.sync_info["method"] == "idn"
-        assert any("skipped" in x for x in s.sync_info["notes"])
+        assert any("not tried in this sync" in x and "this sync made no *ESE exchange" in x for x in s.sync_info["notes"])
     assert [c for c, _ in fake.log].count("*ESE?") == n  # not tried again
     # a missed reply later in the process uses the fallback too
     with connect(timeout=0.05) as s:
@@ -367,3 +367,26 @@ def test_cost_of_each_method_in_commands(monkeypatch):
     # connect() = sync + *IDN? (verify). ese: *ESE?, *ESE n, *ESE?, *ESE orig, :SYST:ERR?, *IDN? = 6;
     # idn: *IDN?, :SYST:ERR?, *IDN? = 3 (the same fake round trips; the 0.2 s quiet window is shared)
     assert counts["ese"] == 6 and counts["idn"] == 3, counts
+
+
+def test_an_entry_queued_before_the_session_is_not_blamed_on_the_ese_exchange_and_later_sessions_say_they_made_none(monkeypatch):
+    """Stage 3 (2026-12-08, run 3a2 and later): a killed process's unknown query left -113 in the queue; the next session's `*ESE`
+    exchange found it, disabled the route for the process and said the scope queued errors DURING the exchange; every later session
+    of that process then repeated the reason as if it were a fresh finding, though its wire log shows no `*ESE` exchange."""
+    fake = FakeScope()
+    fake.push_error(-113, "Undefined header;:MEASure:DITMe1:EDGE1?")
+    open_(fake, monkeypatch)
+    with connect(timeout=0.05) as s:
+        assert s.sync_method == "idn"
+        first = list(s.sync_info["notes"])
+    assert "may have been queued earlier" in Scope._ese_disabled and "not shown to have failed" in Scope._ese_disabled
+    assert not any("queued errors during" in n for n in first)
+    assert any(n.startswith("*ESE sentinel disabled for this process") for n in first)
+    ese_writes = [c for c in fake.commands() if c.startswith("*ESE")]
+    with connect(timeout=0.05) as s:
+        assert s.sync_method == "idn"
+        later = list(s.sync_info["notes"])
+    assert [c for c in fake.commands() if c.startswith("*ESE")] == ese_writes  # this session sent nothing on `*ESE`
+    note = next(n for n in later if "not tried in this sync" in n)
+    assert "disabled earlier in this process" in note and "this sync made no *ESE exchange" in note
+    assert not any("queued errors during" in n or "skipped" in n for n in later)

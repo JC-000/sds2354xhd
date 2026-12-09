@@ -47,6 +47,10 @@ belong in `CLAUDE.local.md`, which is not committed.
   event"): never send either. Live
   checks of a new setter: syntax against the guide and the shape of its query reply first, one at a time,
   `*IDN?` after each.
+- Signal handlers (SIGINT, SIGTERM) exist only in the entry points (`cli.main`, `mcp_server.main`), in the main thread, via
+  `signals.py`; never install one in the library; a signal that was SIG_IGN stays ignored. A handler only raises in the main thread,
+  or sets a flag and starts the stop thread, and never writes to the scope; the MCP server's call stops at a checkpoint at the start
+  of an exchange (`Scope._guard`, the top of `Scope.sync`, a missed reply), never inside one (docs/safety.md, "Signals").
 - Changing settings alters what the user sees: read state first, leave the
   instrument as found unless asked.
 - No serial numbers, IP or MAC addresses, usernames or machine paths in

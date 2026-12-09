@@ -10,6 +10,7 @@ import sys
 from .errors import SdsError, with_notes
 from .files import save_png, save_waveform
 from .safety import check_raw
+from . import signals
 from .scope import Scope, connect
 
 
@@ -99,6 +100,33 @@ def _run(args, scope: Scope) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
+    # SIGINT and SIGTERM end the command in order: the first raises `StopRequested` (a KeyboardInterrupt) in this thread, so the
+    # interrupt paths of the driver run (nothing more is sent, the session is closed as "interrupted"); a second signal while that
+    # is going on is ignored with a line on stderr. Installed here, by the entry point, never by the library (signals.py).
+    with signals.installed("raise"):
+        try:
+            code = _main(args)
+        except signals.StopRequested as e:
+            _report_stop(args, e)
+            return 128 + e.signum
+        sig = signals.requested()
+        if sig is not None:  # the signal came but a handler in the driver absorbed the exception: the command still counts as stopped
+            print(f"stopped by {signals.signal_name(sig)}", file=sys.stderr)
+            return 128 + sig
+        return code
+
+
+def _report_stop(args, e: signals.StopRequested) -> None:
+    print(f"{e}: the command was abandoned, the session was closed and nothing more was sent to the scope. "
+          "A command that had stopped the acquisition leaves it stopped (`sds2354xhd status` shows `leftover`).", file=sys.stderr)
+    for note in getattr(e, "__notes__", ()):
+        print(f"  {note}", file=sys.stderr)
+    if args.cmd == "self-cal":
+        print("  If the self-calibration had been started, its record stays and every session is refused until `self-cal-finish` has "
+              "closed it out (after the quiet period); leave the scope alone until then.", file=sys.stderr)
+
+
+def _main(args) -> int:
     try:
         if args.cmd == "devices":
             from .selfcal import gate

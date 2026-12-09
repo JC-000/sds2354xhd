@@ -57,6 +57,15 @@ disagree, the probe wins.
     previous token (a scope that does not implement bits 1 and 6 still reads them
     back). If the original value is one a crashed sentinel could have left, it is
     noted and restored as found.
+  - **The `*ESE` route is switched off for the whole PROCESS** (a class attribute) by the first problem it meets: a later session of
+    the same process, or a later sync in the same session, makes no `*ESE` exchange and its note says so ("`*ESE` sentinel not tried in
+    this sync: it was disabled earlier in this process (<reason>); this sync made no `*ESE` exchange"). No safety reason for the process-wide scope
+    is written down anywhere; it is the plain "do not retry a method that failed". The error-queue reason is worded as what is
+    known: the queue is not read before the exchange, so an entry queued earlier (stage 3, 2026-12-08, run 3a2: the `-113` of a killed
+    process's unknown query) is found after it and also switches the route off, and the exchange itself is not shown to have failed.
+    The old note ("the scope queued errors during the `*ESE` exchange") was repeated by every later session of the runner process
+    although their wire logs show no `*ESE` exchange (stage 3, runs 3b, 3c1-3c3). Consequence for a long-lived process (the MCP
+    server): one stray entry costs it the `*ESE` route until it is restarted (the `*IDN?` route is used instead).
   - **An interrupt (Ctrl-C, `SystemExit`) inside the exchange is the one case where
     the original is NOT written back**: a command may be in flight, so nothing more is
     sent (docs/safety.md, "Interrupts"). `*ESE` then holds the token (32 plus any of
@@ -358,7 +367,7 @@ on C1. Every setter was read back and restored; the final state matched the foun
   from AUTO the driver puts AUTO back. While armed (`Ready`) `:WAV:PRE?` has a non-finite
   horizontal interval, so the driver reports "armed and waiting for a trigger" instead.
 - **DVM, counter, measure:** `:DVM ON` + all five modes and `:COUN ON` read `0.0` with the
-  input open; `:MEAS?` answers `OFF`; `sds_measure` with `enable=True` returned
+  input open; `:MEAS?` answers `OFF`; `sds_measure` with measurement switched on for the read (then `enable=True`) returned
   `0.000000E+00` for PKPK/MEAN/FREQ/RMS (the reply has six decimals) and the restore left
   `:MEAS?` OFF and the source C1 with no error.
 - **Autoset (open input):** `*OPC?` waited 3.46 s, no error-queue entry; it changed the
