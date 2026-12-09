@@ -31,7 +31,7 @@ from siglent_sds2354xhd.scope import Scope, connect
 
 CHILD = Path(__file__).with_name("signal_child.py")
 PROMPT_S = 20.0  # an orderly end takes about 1.5 s here (the slow page is 1 s); the old server waited for stdin: minutes
-STOP_OP = "a multi-page waveform read"
+STOP_OP = "a waveform read"
 
 
 class Child:

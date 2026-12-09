@@ -263,6 +263,21 @@ class FakeScope(Transport):
         # DEAD ACQUISITION (observed for hours on the real unit): every status and setting looks normal, but nothing is acquired: the
         # counter is flat at 0, a run leaves the status at `Arm`, and a forced or single trigger never completes. It survives a reset.
         self.acq_dead = False
+        # THE FINDING OF 2026-12-09 (one unit, 4 of 4): a waveform fetch of a RUNNING acquisition leaves the unit apparently fine, but
+        # the next stop followed by a run never acquires again (dead acquisition, until a power cycle). `poisoned` is set by a
+        # `:WAV:DATA?` answered while running; the next `:TRIG:STOP` turns it into `acq_dead`. Which `:WAV:` command does it is not
+        # known: the fake models the data query only.
+        self.poisoned = False
+        self.running_data_reads = 0  # how many `:WAV:DATA?` the fake answered while running
+        # Observed once (2026-12-09 11:59:49-50, fresh boot): the REMOTE lock switched ON at the fetch of a running acquisition. The fake
+        # switches `SYSTem:REMote` ON when `:WAV:DATA?` is answered while running; every fetch test asserts it stays OFF.
+        # `stop_ignored`: `:TRIG:STOP` is accepted and changes nothing (a stop that did not take). `after_data_hook(fake)`: called after
+        # every `:WAV:DATA?` answer (a test can restart the unit mid-read with it). `counter_settle_s`: after `:COUN ON` the counter reads
+        # 0.0 for this long (virtual seconds; observed on the real unit: 0.0 at 0.3 s, the real value two seconds later).
+        self.stop_ignored = False
+        self.after_data_hook = None
+        self.counter_settle_s = 0.0
+        self._counter_on_vt: float | None = None
         # The counter may SATURATE: it read 9644 on a live unit, the same number `:HISTory:FRAMe?` read later. The fake caps it, so a healthy,
         # long-running fake reads flat at the cap. `numacq_script`: the next replies, first to last (tests: a restart, a reset).
         self.numacq_cap = 9644
@@ -523,7 +538,11 @@ class FakeScope(Transport):
             self.numacq = 0  # measured: it reads 0 after a run
             return None
         if header_matches("TRIGger:STOP", mnemonics) and not is_query:
+            if self.stop_ignored:
+                return None
             self.trigger_status = "Stop"
+            if self.poisoned:
+                self.acq_dead = True  # the unit looks fine until this stop; the run after it never acquires
             return None
         if header_matches("TRIGger:STATus", mnemonics) and is_query:
             if self.trigger_status == "Ready" and not self.acq_dead:
@@ -587,6 +606,11 @@ class FakeScope(Transport):
             return b"0.00E+00\n"  # observed (2026-12-08): answered with the DVM off, no hang
         if header_matches("COUNter:CURRent", mnemonics) and is_query and not self.state["COUNter"]:
             return b"0.00E+00\n"  # observed (2026-12-08): answered with the counter off, no hang
+        if header_matches("COUNter:CURRent", mnemonics) and is_query and self._counter_on_vt is not None \
+                and self._vt < self._counter_on_vt + self.counter_settle_s:
+            return b"0.00E+00\n"  # observed (2026-12-09): 0.0 at once and 0.3 s after switching the counter on
+        if header_matches("COUNter", mnemonics) and not is_query and args.strip().upper() in ("ON", "1"):
+            self._counter_on_vt = self._vt  # (the entry below still sets it)
         for pattern, kind, writable in self.entries:
             if self._matches(pattern, mnemonics):
                 return self._entry(pattern, kind, writable, command, is_query, args)
@@ -909,7 +933,8 @@ class FakeScope(Transport):
             vertical_offset=float(self.state[f"CHANnel{n}:OFFSet"]),
             probe_attenuation=float(self.state[f"CHANnel{n}:PROBe"]),
             # measured: while armed and waiting for a trigger the descriptor has no finite interval
-            horizontal_interval=(float("nan") if self.trigger_status in ("Ready", "Arm")
+            # (and in the dead acquisition state, observed 2026-12-09 12:02:38: "preamble field horizontal_interval is not finite")
+            horizontal_interval=(float("nan") if self.trigger_status in ("Ready", "Arm") or self.acq_dead
                                  else 1.0 / float(self.state["ACQuire:SRATe"])),
             wave_source=n - 1,
         )
@@ -919,6 +944,10 @@ class FakeScope(Transport):
         off = self._off_channel_reply()
         if off is not None:
             return off
+        if self.trigger_status not in ("Stop", "FStop"):
+            self.poisoned = True
+            self.running_data_reads += 1
+            self.state["SYSTem:REMote"] = True  # the lock switched ON at the running fetch (observed once)
         n = self.source_index()
         word = self.state["WAVeform:WIDTh"] == "WORD"
         start = int(self.state["WAVeform:STARt"])
@@ -931,4 +960,7 @@ class FakeScope(Transport):
             data = struct.pack(f"<{len(codes)}h", *[(c << 8) | (((start + i) % 16) << 4) for i, c in enumerate(codes)])
         else:
             data = struct.pack(f"<{len(codes)}b", *codes)
-        return b"#" + str(len(str(len(data)))).encode() + str(len(data)).encode() + data + b"\n\n"
+        reply = b"#" + str(len(str(len(data)))).encode() + str(len(data)).encode() + data + b"\n\n"
+        if self.after_data_hook is not None:
+            self.after_data_hook(self)
+        return reply

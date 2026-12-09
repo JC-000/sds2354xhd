@@ -16,7 +16,6 @@ def _isolated_env(monkeypatch, tmp_path):
 
     monkeypatch.setattr(state_mod, "_RESOLVED", {})  # the lock path is resolved once per process: not across tests
     monkeypatch.setitem(state_mod.PROCESS, "changed_at", None)  # the process-wide memory must not leak between tests
-    monkeypatch.setitem(state_mod.PROCESS, "depth_at", None)
     import siglent_sds2354xhd.liveness as liveness_mod
 
     monkeypatch.setattr(liveness_mod, "_CACHE", {})

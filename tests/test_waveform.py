@@ -73,8 +73,10 @@ def test_fetch_start_and_points(scope, fake):
 
 
 def test_fetch_word_matches_byte_volts():
-    fake, s = mk(points=2000)
+    fake = FakeScope(points=2000)
+    s = Scope(fake, sleep=lambda x: None, wallclock=fake.now, liveness_timeout=0.01)
     byte = s.fetch_waveform("C1")
+    fake.advance(10)  # the first fetch stopped the running acquisition and ran it again: a write, so a "recent change" for 5 s
     word = s.fetch_waveform("C1", width="word")
     assert word.width == "WORD" and word.warnings == [] and word.alignment == "n/a"
     assert word.gain == pytest.approx(1.0 / 7680)

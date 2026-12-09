@@ -8,7 +8,7 @@ import json
 import sys
 
 from .errors import SdsError, with_notes
-from .files import save_png, save_waveform
+from .files import check_waveform_output, resolve_output, save_png, save_waveform
 from .safety import check_raw
 from . import signals
 from .scope import Scope, connect
@@ -41,7 +41,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--width", choices=("BYTE", "WORD"), default="BYTE")
     p.add_argument("--start", type=int, default=0)
     p.add_argument("--points", type=int)
-    p.add_argument("--stop", action="store_true", help="stop the acquisition first (left stopped)")
+    p.add_argument("--stop", action="store_true", help="stop the acquisition first and leave it stopped (without it a RUNNING AUTO or NORMal acquisition is stopped for the read and run again; any other running state is refused)")
     p.add_argument("--no-acquisition-check", action="store_true", help="skip the acquisition-liveness check")
     p.add_argument("--overwrite", action="store_true")
     p = sub.add_parser("self-cal", help="self-calibration in ONE process: start, no traffic for the quiet period, then `*IDN?` and the error "
@@ -58,6 +58,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("raw", help="send one SCPI line (the deny-list applies); prints the reply to a query")
     p.add_argument("line")
     return ap
+
+
+def _channel(text: str) -> str:
+    """`1` or `c1` or `C1` -> `C1` (only to name the default file; the driver validates the source itself)."""
+    return text.upper() if text.upper().startswith("C") else f"C{text}"
 
 
 def _run(args, scope: Scope) -> int:
@@ -142,6 +147,11 @@ def _main(args) -> int:
 
             _print(clear_record(args.owner_checked_screen))
             return 0
+        # a bad or existing output file is refused BEFORE the scope is opened: nothing is sent, nothing is stopped for a save that cannot happen
+        if args.cmd == "screenshot":
+            resolve_output(args.output, "screenshot", "png", args.overwrite)
+        elif args.cmd == "waveform":
+            check_waveform_output(args.output, f"waveform-{_channel(args.channel)}", args.format, args.overwrite)
         with connect(serial=args.serial, timeout=args.timeout,
                      selfcal="finish" if args.cmd == "self-cal-finish" else "refuse") as scope:
             return _run(args, scope)

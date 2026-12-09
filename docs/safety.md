@@ -62,6 +62,10 @@ value queries with cursors ON were never tested.
   off; the refusals say "untested", not "hangs". No confirmation flag exists for them either.
 - Not a hang theory, still checked: `fetch_waveform` needs the channel on *before it sends
   `:WAV:SOUR`* (selecting an off channel and reading it switched it on, measured).
+- **Not a hang, but unrecoverable without a power cycle: a waveform fetch of a RUNNING acquisition** (4 of 4 on one unit; see the fetch policy paragraph below and
+  docs/protocol-notes.md, "Dead acquisition"). The driver stops first and sends no `:WAV:` command unless it reads a stopped status at that moment. The raw path has no `:WAV:DATA?`
+  or `:WAV:PRE?`, but it does have `:WAV:` pointer queries and three setters: it reads `:TRIG:STAT?` itself before ANY `WAVeform:` command (automatic, no flag) and refuses unless
+  the unit reads Stop or FStop. Never work around it.
 - **Raw queries are allow-listed** (below), not deny-listed: a spelling nobody
   thought of is refused.
 - **Busy is not dead.** Slow operations (autoset, reset, recall default,
@@ -165,7 +169,9 @@ directory (`SDS2354XHD_DATA_DIR`, default a `sds2354xhd` directory under the
 system temp directory). A path is resolved and must stay inside it; `..`, absolute
 paths elsewhere and any symlink on the way are refused. Files are written to a
 temporary name and linked into place, so they appear whole or not at all; an
-existing file is never replaced over MCP (the CLI has `--overwrite`); a data file
+existing file is never replaced over MCP (`sds_screenshot` and `sds_waveform` have no `overwrite` argument; the error text says to choose another path or omit it; the CLI has `--overwrite`).
+An existing data file or `<file>.json` is found BEFORE anything is sent to the scope (MCP and CLI), so nothing is stopped for a save that cannot happen.
+`sds_screenshot(return_image=false)` without a `path` saves to a new timestamped file and returns its path; a data file
 may not end in `.json` (the sidecar is `<file>.json`); nothing is written if the
 metadata cannot be built. These tools are annotated as writing files (not
 read-only).
@@ -340,10 +346,23 @@ docs/mcp-tools.md.
 (docs/protocol-notes.md) every label, rate and count looked normal while nothing was acquired. The counter it uses may saturate on a healthy unit, so
 only "flat at 0 through a long wait while running in AUTO at a fast timebase" is called false; a flat non-zero counter, a fall, and every state where a flat
 counter is legitimate are "unknown". `sds_measure` flags its values and `sds_waveform` returns `acquiring` and `live_data` at the top level when it is false;
-neither is refused for it (the memory can still be read). `sds_health_check` does not carry the check. Fetch policy: a multi-page fetch of a running acquisition
-in AUTO or NORMal trigger mode stops it and sets it running again (also when the stop itself is reported rejected: it may have taken effect, and a run
-that then fails is added to the error), except after silence (a missed reply, a transport error: no `:TRIG:RUN`) or an interrupt (next section); the
-history read's stop and run follow the same rule, without the trigger-mode condition; a fetch of a running acquisition within 5 s of a memory-depth change is refused (a precaution, not a finding).
+neither is refused for it (the memory can still be read). `sds_health_check` does not carry the check. **Fetch policy: no waveform command is sent unless the unit reads stopped at that moment (the exchanges between that read and the command remain; below).**
+On one unit (one firmware, one signal, one timebase, 2026-12-09) a waveform fetch of a RUNNING acquisition left it unable to acquire after the next stop
+and run, until a power cycle: 4 of 4 (docs/protocol-notes.md, "Dead acquisition"). Which `:WAV:` command does it is not known, so none goes out before the
+stop, not even a pointer query. **Fail closed:** only a status the driver knows (stopped: Stop, FStop; running: Auto, Trig'd, Ready, Arm, Roll) leads to a stop, a fetch or a run; an
+empty, garbled or unknown reply is refused with nothing waveform-related sent. Already stopped (`Stop`/`FStop`): the fetch reads and leaves it stopped. Running in AUTO or NORMal trigger mode: the driver stops it,
+confirms by a status read that it reads Stop/FStop, reads (any page count) and sets it running again, and the result says so in `notes` (also when the stop itself is reported rejected: it may have taken effect, and a run
+that then fails is added to the error and the note says it was left stopped), except after silence (a missed reply, a transport error: no `:TRIG:RUN`) or an interrupt (next section). The restore after the fetch starts with a status read of its own:
+the pointer restore and the run go out only if it reads Stop/FStop; otherwise nothing is sent and the result or error says what was read and what was left. In AUTO the status is
+then watched for up to 2 s and the result says whether it reached Auto or Trig'd; if it stays Arm the result says that the acquisition has not been seen to restart: that is how the dead state looked on this unit at 200 us/div, and at a slow timebase Arm can simply mean that the next acquisition is still filling (inferred, not observed); no retry and no second run.
+Any other running state (SINGle armed and waiting, forced trigger, roll), and sequence mode ON while running (untested), is refused before anything waveform-related is sent and before any stop, with the reason and the way out (stop it
+first, or wait for the single to complete). `stop_first` stops and leaves it stopped (and its stop is confirmed by a status read too). **The status is read again** before the first `:WAV:` command, before `:WAV:MAXP?`, before the pointer
+settings, before `:WAV:PRE?`, before every `:WAV:DATA?` page and at the top of the restore; if it no longer reads stopped (the front panel or another client restarted it), the fetch is abandoned before that command: no further `:WAV:` command
+(the pointer restore included) and no run are sent, and the error says what was left. **The window that remains:** a key press between a status read and the command that follows it (the `:WAV:STAR`/`:WAV:POIN`
+writes of a later page and the data query: milliseconds), and a restart during the transfer of a page (up to about 1 s for a 1M-point page) until the next page's check (after the last page: until the restore's check), are not caught. The controls that stayed alive were separate calls
+(stop, fetch, run each a session of their own); the driver's own stop, read and run in one call, milliseconds apart, has not been run on the unit. The history read's stop and run follow the stop-and-run rule, without the
+trigger-mode condition (a history read is not a waveform read; it was not part of the finding). The earlier refusal of a fetch within 5 s of a memory-depth change
+is gone: its only reason was a suspicion that the running fetch explains better, and with no running fetch it guards nothing.
 
 ## The leftover record
 
@@ -353,7 +372,7 @@ memory. It holds six entries. Four are report only (`stop`, `session`, `previous
 because of them. Two (`ese`, `wav`) make the next sync or the next waveform read put an original back, under the rule below.
 
 - **`stop`: the driver stopped the acquisition and has not confirmed a run since.** Written BEFORE `:TRIG:STOP` goes out for a
-  multi-page waveform read or a history read; removed after the confirmed `:TRIG:RUN`. A later `sds_status`, `sds_identify` or CLI
+  waveform read of a running acquisition or a history read; removed after the confirmed `:TRIG:RUN`. A later `sds_status`, `sds_identify` or CLI
   `status` says `leftover.stopped_by_driver`: which operation, how long ago, and that nothing is restarted automatically. There is
   **never an automatic run**: the person decides. The entry goes:
   - when the trigger status no longer reads stopped, that is when it is POSITIVELY one of `Auto`, `Arm`, `Ready`, `Trig'd`, `Roll`
@@ -460,7 +479,7 @@ because of them. Two (`ese`, `wav`) make the next sync or the next waveform read
 - **Fail closed: only a file that does not exist means "nothing is recorded".** A file that is there but not clean (corrupt, hard-linked,
   a symlink, a directory, oversized, another user's, dated more than 5 s ahead of the clock) is `record: "odd"`: leftovers are UNKNOWN, nothing is concluded from it, and no session replaces, merges or repairs it. What
   that does, by harm:
-  - the driver **does not stop a running acquisition by itself**: a multi-page waveform read and a history read of a running acquisition
+  - the driver **does not stop a running acquisition by itself**: a waveform read and a history read of a running acquisition
     are refused, with the way out (`stop_first=true`, or stop it yourself); the same when the record cannot be written (an unwritable
     directory, a write that does not read back). No record, no automatic stop;
   - the session sync and the check after a missed reply **keep the `*ESE` sentinel and go ahead**: the token is a reply nothing else
@@ -473,7 +492,7 @@ because of them. Two (`ese`, `wav`) make the next sync or the next waveform read
   - the driver never makes the record unreadable itself: what it is about to write is checked with the reader's own rules and for
     size BEFORE the file is replaced, and a reply that does not fit an entry (too long, not a valid value) is simply not recorded,
     the call following its tier above;
-  - everything else works: single-page reads, `stop_first` reads, settings, explicit run and stop;
+  - everything else works: reads of an acquisition that is already stopped, `stop_first` reads, settings, explicit run and stop;
   - the session still opens (its marker is then not written, and status says so under `leftover.problem`).
 - **Clearing is the person's explicit act:** `sds_status(clear_leftover=true)` or `status --clear-leftover` removes the entries (an
   unreadable record included) before the snapshot is taken, and returns what they said (`leftover.cleared.removed`: operation, age,
@@ -600,7 +619,11 @@ shell, stays ignored: the entry point does not take it over.
   at once with "interrupted" on record; SIGINT to the MCP server mid-fetch did not stop the fetch and the server stayed alive 93.1 s,
   until stdin was closed; SIGTERM and SIGKILL left "killed or crashed" and the acquisition stopped; in every case the next session
   synced first time. The behaviour after this change is tested offline against the fake scope (tests/test_signals.py, real signals to
-  real subprocesses); it has not been run on the instrument.
+  real subprocesses) and was observed in the live session of 2026-12-09 (12:07:55-12:08:15, the committed driver, a full-record fetch of a
+  STOPPED 2M-point record, MCP stdin left open; observed in the live session, not in the MCP log): MCP server SIGINT -> the error reply was delivered, exit status 130
+  about 0.5 s after the signal; MCP server SIGTERM -> 143 after about 0.45 s; CLI SIGINT -> 130 and CLI SIGTERM -> 143 within about 0.01 s. The next session synced by the
+  `*ESE` route with an empty error queue, the leftover record showed the interrupted sessions and the `:WAV:` pointers left, the next fetch restored the pointers, and a run then
+  read `Arm` (12:08:21) and the liveness check a moment later `Trig'd` (the sessions at 12:08:01 and 12:08:19-12:08:22 are in the log). One unit, one run each; stopped acquisition only (a fetch of a running one is not signalled in these runs).
 
 ## The remote lock (front panel and touch screen)
 

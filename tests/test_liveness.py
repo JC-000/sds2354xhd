@@ -9,6 +9,7 @@ import json
 from contextlib import contextmanager
 
 import pytest
+from mcp.server.mcpserver.exceptions import ToolError
 
 import siglent_sds2354xhd.mcp_server as srv
 import siglent_sds2354xhd.scope as scope_mod
@@ -221,12 +222,17 @@ def test_a_check_that_fails_is_unknown_and_never_breaks_the_call_it_guards(monke
 # ------------------------------------------------------------------------------------------ the fetch
 def test_the_fetch_result_says_acquiring_and_live_data_at_the_top_level():
     fake, s, _ = mk(dead=True)
+    fake.numacq_script = [0] * 60  # a counter flat at 0 while the record itself is readable (the dead state of the real unit fails at the preamble)
+    fake.acq_dead = False
     wf = s.fetch_waveform("C1", points=100)
     assert wf.acquiring is False and wf.live_data is False and any("NOT ACQUIRING" in w for w in wf.warnings)
     assert wf.metadata()["acquiring"] is False and wf.metadata()["live_data"] is False
-    live = mk()[1].fetch_waveform("C1", points=100)
+    f2, s2, _ = mk()
+    f2.advance(60)  # (the first fetch's stop and run were changes, noted process-wide on the same virtual clock)
+    live = s2.fetch_waveform("C1", points=100)
     assert live.acquiring is True and live.live_data is True and not any("NOT ACQUIRING" in w for w in live.warnings)
-    f3, s3, _ = mk(dead=True)
+    f3, s3, _ = mk()
+    f3.numacq_script = [0] * 60  # (a counter that would read flat: it is not read at all)
     stopped = s3.fetch_waveform("C1", points=100, stop_first=True)  # stopped on purpose: nothing to flag, no counter read
     assert stopped.acquiring == "unknown" and stopped.live_data is None and ":ACQ:NUMACq?" not in f3.commands()
 
@@ -238,7 +244,7 @@ def test_a_multi_page_fetch_of_a_running_acquisition_stops_it_and_sets_it_runnin
     cmds = fake.commands()
     assert cmds.count(":TRIG:STOP") == 1 and cmds.count(":TRIG:RUN") == 1 and cmds.index(":TRIG:STOP") < cmds.index(":WAV:DATA?") < cmds.index(":TRIG:RUN")
     assert fake.trigger_status == "Auto" and wf.count == 100
-    assert any("3 pages" in n and "stopped for the fetch" in n for n in wf.notes)
+    assert any("stopped for the read and set running again" in n for n in wf.notes)
 
 
 def test_a_multi_page_fetch_of_a_stopped_acquisition_does_not_touch_the_run_state():
@@ -249,50 +255,13 @@ def test_a_multi_page_fetch_of_a_stopped_acquisition_does_not_touch_the_run_stat
     assert ":TRIG:RUN" not in fake.commands() and fake.trigger_status == "Stop" and wf.count == 100
 
 
-def test_a_single_page_fetch_of_a_running_acquisition_goes_ahead_with_a_note():
+def test_a_single_page_fetch_of_a_running_acquisition_stops_it_too_and_says_so():
     fake, s, _ = mk()
-    wf = s.fetch_waveform("C1", points=100)
-    assert ":TRIG:STOP" not in fake.commands() and any("single page" in n for n in wf.notes)
-
-
-def test_a_running_fetch_right_after_a_depth_change_is_refused_with_the_reason_and_nothing_is_read():
-    fake, s, _ = mk()
-    s.set_acquisition(memory_depth="2M")
-    n = len(fake.commands())
-    with pytest.raises(ScopeError, match="was changed .* ago.*front panel.*leading \\(unproven\\) suspect.*stop_first"):
-        s.fetch_waveform("C1", points=100)
-    assert not any(c.startswith(":WAV:") for c in fake.commands()[n:])
-
-
-def test_the_depth_change_is_remembered_across_scope_objects_like_one_shot_mcp_calls():
-    fake, s, _ = mk()
-    s.set_acquisition(memory_depth="2M")
-    fake.advance(2)
-    other = Scope(fake, sleep=fake.advance, wallclock=fake.now, monoclock=fake.now, liveness_timeout=0.01)  # a new call, a new Scope
-    with pytest.raises(ScopeError, match="was changed"):
-        other.fetch_waveform("C1", points=100)
-
-
-def test_the_refusal_ends_after_five_seconds_and_does_not_apply_to_a_stopped_acquisition_or_stop_first():
-    fake, s, _ = mk()
-    s.set_acquisition(memory_depth="2M")
-    s.stop()
-    assert s.fetch_waveform("C1", points=100).count == 100  # stopped: fine at once
-    s.run()
-    with pytest.raises(ScopeError, match="was changed"):
-        s.fetch_waveform("C1", points=100)
-    assert s.fetch_waveform("C1", points=100, stop_first=True).count == 100  # stop_first: fine
-    s.run()
-    fake.advance(liveness_after := 5.1)
-    assert s.fetch_waveform("C1", points=100).count == 100
-
-
-@pytest.mark.parametrize("op", ["reset", "recall_factory_default"])
-def test_a_reset_or_factory_default_counts_as_a_depth_change(op):
-    fake, s, _ = mk()
-    getattr(s, op)(confirm=True)
-    with pytest.raises(ScopeError, match="was changed"):
-        s.fetch_waveform("C1", points=100)
+    wf = s.fetch_waveform("C1", points=100)  # one page
+    cmds = fake.commands()
+    assert cmds.count(":TRIG:STOP") == 1 and cmds.count(":TRIG:RUN") == 1 and cmds.index(":TRIG:STOP") < cmds.index(":WAV:DATA?") < cmds.index(":TRIG:RUN")
+    assert fake.trigger_status == "Auto" and wf.count == 100 and fake.running_data_reads == 0
+    assert any("stopped for the read and set running again" in n and "power cycle" in n for n in wf.notes)
 
 
 def test_the_dead_state_survives_a_factory_default_in_the_fake_as_it_did_on_the_unit():
@@ -328,8 +297,9 @@ def test_the_mcp_tools_show_it_and_expose_the_flag(tools):
     assert call("sds_status", {"check_acquisition": False})["acquiring"] == "unknown"
     assert call("sds_measure", {"enable": True, "items": ["PKPK"]})["acquiring"] is False
     assert call("sds_measure", {"enable": True, "items": ["PKPK"], "check_acquisition": False})["acquiring"] == "unknown"
-    w = call("sds_waveform", {"points": 50})
-    assert w["acquiring"] is False and w["live_data"] is False and any("NOT ACQUIRING" in x for x in w["warnings"])
+    # in the dead state the real unit fails the fetch at the preamble (12:02:38): the error carries the verdict
+    with pytest.raises(ToolError, match=r"(?s)horizontal_interval is not finite.*NOT ACQUIRING"):
+        call("sds_waveform", {"points": 50})
     assert "acquiring" not in call("sds_health_check", {})
 
 
@@ -340,38 +310,6 @@ def test_the_cli_has_the_flag():
     assert _build_parser().parse_args(["waveform", "C1", "--no-acquisition-check"]).no_acquisition_check
     assert not _build_parser().parse_args(["status"]).no_acquisition_check
 
-
-# ------------------------------------------------------------------------------------------ round 18b
-@pytest.mark.parametrize("make", [
-    lambda s: s.write(":ACQ:MDEP 2M"),  # what sds_raw_write does
-    lambda s: s.write(":ACQ:MMAN FMDepth"),
-    lambda s: s.set_channel(2, enabled=True),  # the depth set depends on the channels that are on
-    lambda s: s.set_channel(2, enabled=True) or s.set_channel(2, enabled=False),
-])
-def test_every_route_to_a_depth_or_channel_set_change_arms_the_refusal(make):
-    fake, s, _ = mk()
-    make(s)
-    other = Scope(fake, sleep=fake.advance, wallclock=fake.now, monoclock=fake.now, liveness_timeout=0.01)  # another call
-    with pytest.raises(ScopeError, match="was changed .* ago"):
-        other.fetch_waveform("C1", points=100)
-
-
-def test_a_query_or_an_unrelated_write_does_not_arm_it():
-    fake, s, _ = mk()
-    s.query(":ACQ:MDEP?")
-    s.write(":TIM:SCAL 1e-6")
-    s.set_channel(1, scale=0.5)
-    assert s._depth_change_age() is None
-    fake.advance(10)
-    assert s.fetch_waveform("C1", points=100).count == 100
-
-
-@pytest.mark.parametrize("head,expected", [
-    (":ACQ:MDEP 20M", True), (":ACQuire:MDEPth 2M", True), (":ACQ:MMAN AUTO", True), (":CHAN3:SWIT ON", True), (":CHANnel1:SWITch OFF", True),
-    ("*RST", True), (":RECall:FDEFault", True), (":REC:SET INT,1", True), (":ACQ:MDEP?", False), (":ACQ:SRAT?", False),
-    (":TIM:SCAL 1e-3", False), (":CHAN1:SCAL 1", False), (":TRIG:RUN", False), ("*CLS", False)])
-def test_which_writes_count_as_a_depth_change(head, expected):
-    assert Scope._changes_depth(head) is expected
 
 
 def test_no_run_is_sent_after_silence_during_a_multi_page_fetch(monkeypatch):
@@ -413,9 +351,10 @@ def test_a_single_trigger_is_never_turned_into_continuous_running():
     fake2, s2, _ = mk(**{"TRIGger__MODE": "SINGle"})
     fake2.stop_after_polls = 100
     fake2.trigger_status = "Ready"  # armed, waiting for a trigger
-    with pytest.raises(ScopeError, match="armed and waiting"):
+    with pytest.raises(ScopeError, match="SINGle.*Stop it first.*wait for the single"):
         s2.fetch_waveform("C1", points=100, max_chunk=40, check_acquisition=False)
     assert ":TRIG:STOP" not in fake2.commands() and ":TRIG:RUN" not in fake2.commands()
+    assert not any(c.startswith(":WAV:") for c in fake2.commands())  # nothing waveform-related was sent to the armed acquisition
 
 
 def test_history_on_is_a_legitimate_flat_reason():
@@ -519,14 +458,15 @@ def test_nothing_is_sent_after_an_interrupt_in_the_middle_of_a_multi_page_fetch(
     assert "left STOPPED" in notes and "nothing more was sent" in notes  # the person at the keyboard is told what was left behind
 
 
-def test_an_interrupt_in_a_single_page_fetch_sends_nothing_more_and_does_not_claim_a_stop():
+def test_an_interrupt_in_a_single_page_fetch_sends_nothing_more_and_says_the_acquisition_was_left_stopped():
     fake, s, _ = mk()
     fired = interrupt_after(fake, ":WAV:DATA?", KeyboardInterrupt)
     with pytest.raises(KeyboardInterrupt) as info:
         s.fetch_waveform("C1", points=100)
-    assert fake.commands()[fired[0]:] == [] and ":TRIG:STOP" not in fake.commands() and fake.trigger_status == "Auto"
+    # a single page stops a running acquisition too now: the interrupt leaves it stopped (no run after an interrupt), and says so
+    assert fake.commands()[fired[0]:] == [] and ":TRIG:RUN" not in fake.commands() and fake.trigger_status == "Stop"
     notes = " ".join(getattr(info.value, "__notes__", []))
-    assert "nothing more was sent" in notes and "STOPPED" not in notes and ":WAV:" in notes
+    assert "nothing more was sent" in notes and "STOPPED" in notes and ":WAV:" in notes
 
 
 @pytest.mark.parametrize("where", [":WAV:SOUR C1", ":TRIG:RUN"])

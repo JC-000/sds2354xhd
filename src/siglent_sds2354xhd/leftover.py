@@ -9,7 +9,7 @@ cross-process lock (`<lock path>.leftover`) and holds ENTRIES:
                     so the other one is gone).
   previous_session  that trace, kept until a status call has shown it (it is marked shown as the last step of that call, and
                     dropped when the next session opens: a status call that fails cannot use it up).
-  stop              the driver stopped the acquisition (for a multi-page fetch or a history read) and has not confirmed a
+  stop              the driver stopped the acquisition (for a waveform fetch or a history read) and has not confirmed a
                     `:TRIG:RUN` since. Report only: nothing is ever restarted from this record.
   ese               the original `*ESE` and the sentinel token about to be written. The next sync that reads EXACTLY that token
                     writes the original back; any other value is taken as found and the entry is dropped.

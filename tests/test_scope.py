@@ -366,13 +366,16 @@ def test_timebase_scale_that_never_applies_is_an_error(scope, fake):
         scope.set_timebase(scale=2e-6)
 
 
-def test_reading_an_armed_acquisition_explains_itself(scope, fake):
-    fake.stop_after_polls = 100  # (the fetch reads the status itself before it reads the preamble)
+def test_reading_an_armed_acquisition_is_refused_before_anything_is_sent(scope, fake):
+    fake.stop_after_polls = 100  # (the fetch reads the status itself first)
     scope.single()  # armed, waiting for a trigger that never comes
     assert fake.trigger_status == "Ready"
-    with pytest.raises(ScopeError, match="armed and waiting for a trigger"):
-        scope.fetch_waveform("C1", check_acquisition=False)  # (the liveness check would poll the armed status itself)
-    assert fake.state["WAVeform:SOURce"] == "C1"  # pointers restored all the same
+    n = len(fake.commands())
+    with pytest.raises(ScopeError, match="running.*SINGle.*unable to acquire until a power cycle.*Stop it first.*wait for the single"):
+        scope.fetch_waveform("C1", check_acquisition=False)
+    sent = fake.commands()[n:]
+    assert not any(c.startswith(":WAV:") or c.startswith(":TRIG:STOP") or c.startswith(":TRIG:RUN") for c in sent)
+    assert fake.trigger_status == "Ready" and fake.running_data_reads == 0
 
 
 @pytest.mark.parametrize("op,buzzer", [("reset", True), ("recall_factory_default", False)])

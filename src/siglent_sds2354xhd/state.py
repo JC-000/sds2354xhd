@@ -32,7 +32,7 @@ DEFAULT_LOCK = "/tmp/sds2354xhd.lock"
 # change this process made, and whether writing the state file has ever failed here.
 # `write_failed` maps a state path to (message, changed_at the process had when the write failed): per path, and cleared by the next
 # successful write to that path.
-PROCESS: dict[str, Any] = {"changed_at": None, "depth_at": None, "write_failed": {}}
+PROCESS: dict[str, Any] = {"changed_at": None, "write_failed": {}}
 WRITE_TRIES = 3
 RECOVERY = ("to recover, remove the state file (see the path above) if you own the directory, or point SDS2354XHD_LOCK at a lock "
             "file in a directory you own (the state file lives next to it), then restart the MCP server (a running process cannot "

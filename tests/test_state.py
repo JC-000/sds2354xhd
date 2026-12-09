@@ -170,6 +170,7 @@ def test_every_kind_of_write_marks_a_change(name, call):
 
 def test_waveform_pointers_and_measurement_plumbing_do_not_mark_a_change():
     fake, s = vmk()
+    fake.trigger_status = "Stop"  # (a fetch of a running acquisition stops and runs it: those writes do mark a change)
     s.fetch_waveform("C1", points=10)
     s.measure("C1", ["PKPK"], enable=True)
     assert s._change_age() is None

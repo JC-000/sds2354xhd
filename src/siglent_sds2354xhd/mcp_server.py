@@ -22,7 +22,7 @@ from mcp.types import ToolAnnotations
 from pydantic import Field
 
 from .errors import hang_guidance, with_notes, InstrumentUnresponsive, NoReply, SdsError, TransportError, WriteTimeout
-from .files import CSV_MAX_POINTS, resolve_output, save_png, save_waveform
+from .files import CSV_MAX_POINTS, check_waveform_output, resolve_output, save_png, save_waveform
 from .groups import describe
 from . import selfcal as selfcal_mod
 from . import signals
@@ -71,6 +71,14 @@ mcp = MCPServer(
 )
 
 _lock = threading.Lock()
+
+
+def _precheck(check: Callable[..., Any], *args: Any) -> None:
+    """A file check made before the scope is opened: the driver's error becomes the ToolError the client sees."""
+    try:
+        check(*args)
+    except SdsError as e:
+        raise ToolError(str(e)) from None
 
 READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False)
 SAFE_CHANGE = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False)
@@ -223,7 +231,7 @@ async def sds_status(channels: list[int] | None = None, check_acquisition: bool 
     `channels` limits the channel list, e.g. [1, 2]. `check_acquisition=false` skips the acquisition check (it costs a wait of 0.3 to
     3 s the first time and is reused for 15 s while nothing changes).
     `leftover` is what the driver knows earlier sessions left changed (a file next to the scope lock, not a query): `stopped_by_driver`
-    means the driver stopped the acquisition for a multi-page read or a history read and never set it running again (an
+    means the driver stopped the acquisition for a waveform read or a history read and never set it running again (an
     interrupted or killed call): tell the user, and use sds_control run only if they want it running; nothing is restarted
     automatically. `previous_session` means an earlier session was killed or interrupted in mid-command (shown once).
     `wav_pointers_left` and `ese_left` mean a cut-off read or sync left the `:WAV:` readout pointers or `*ESE` changed: the next
@@ -463,7 +471,9 @@ async def sds_counter(
 ) -> dict[str, Any]:
     """Hardware frequency counter: with no arguments, read it; otherwise change
     it. The value is only read while it is enabled; with it off, `value` is null (the unit would
-    answer a meaningless 0.00E+00; that is not a hang)."""
+    answer a meaningless 0.00E+00; that is not a hang). A counter this call switches ON read, in two switch-ons on the
+    live unit, 0.0 at once and 0.3 s later, and 0.0 at once and the real value about 2.3 s later, so the call waits (up to 2.5 s) and reports `settled_after_s`; a value that is still
+    0.0 then comes with a note that it may not have settled. A counter that was already on is not waited for."""
     return await _run(lambda s: s.set_counter(enabled=enable, source=source, mode=mode)
                       if any(v is not None for v in (enable, source, mode)) else s.counter())
 
@@ -821,15 +831,19 @@ async def sds_screenshot(
                                                       "(a relative path is taken inside it; existing files are never replaced)"),
     return_image: bool = True,
 ) -> list[Image | str]:
-    """Capture the screen. Returns the PNG as image content (unless
-    return_image is false) and, if `path` is given, also saves it there (a new
-    file inside the data directory). Takes about two seconds."""
+    """Capture the screen. Returns the PNG as image content (unless return_image is
+    false) and, if `path` is given, also saves it there (a new file inside the data
+    directory; an existing file is never replaced: choose another path or omit it). With
+    return_image=false and no `path` the PNG is saved to a new timestamped file in the
+    data directory, and its path is returned in `saved_to` (a screenshot is never captured
+    and thrown away). Takes about two seconds."""
+    save = path is not None or not return_image
+    if save:
+        _precheck(resolve_output, path, "screenshot", "png")  # refuse a bad or existing path before anything is sent to the scope
     def act(s: Scope):
-        if path is not None:
-            resolve_output(path, "screenshot", "png")  # refuse a bad path before capturing
         png = s.screenshot()
         info: dict[str, Any] = {"bytes": len(png)}
-        if path is not None:
+        if save:
             info["saved_to"] = str(save_png(png, path))
         return png, info
     png, info = await _run(act)
@@ -852,24 +866,36 @@ async def sds_waveform(
                                                       "The metadata goes to <file>.json"),
     format: Literal["csv", "npy"] = "csv",
     preview_points: int = Field(default=0, ge=0, le=500, description="Also return up to this many [time, volts] pairs"),
-    stop_first: bool = Field(default=False, description="Stop the acquisition first (it is left stopped)"),
+    stop_first: bool = Field(default=False, description="Stop the acquisition first and leave it stopped. (Without it a RUNNING AUTO/NORMal "
+                                                       "acquisition is stopped for the read and set running again.)"),
     check_acquisition: bool = Field(default=True, description="Check that the scope is acquiring and say so in the result (acquiring, live_data)"),
 ) -> dict[str, Any]:
-    """Read a channel's waveform memory. The result has `acquiring` and `live_data` at the top level (see sds_status; `live_data: false` means the
-    scope was running but not acquiring, so the record may be old). A multi-page read of a RUNNING acquisition in AUTO or NORMal
-    trigger mode stops it for the read and sets it running again (pages of a running acquisition can come from different acquisitions;
-    never after a missed reply or a transport error: it is then left stopped and the error is returned); a single-page read goes ahead
-    with a note. The stop is recorded on disk before it is sent, so sds_status can later say that the driver left the acquisition
-    stopped; if that record is unreadable or cannot be written the multi-page read of a running acquisition is refused (use
-    stop_first=true, or see `leftover` in sds_status). A read of a running acquisition within 5 s of a memory-depth change is refused (a suspect, not a finding: wait or use stop_first). The samples are saved to a file
+    """Read a channel's waveform memory. No waveform command is sent unless the unit reads stopped at that moment: on the one unit tried
+    (one firmware, one signal, one timebase), a waveform fetch of a running acquisition left it unable to acquire after the next stop and run, until a
+    power cycle, 4 of 4 (docs/protocol-notes.md, "Dead acquisition"). So the status is read first and no waveform command goes out unless it reads
+    Stop/FStop at that moment (read again before the size query, the pointer settings, the preamble, every data page and the pointer restore after the
+    last page; if it no longer reads stopped the read is abandoned there, nothing more is sent and no run). Already stopped = read and leave it stopped; running in AUTO or
+    NORMal trigger mode = the driver stops it, confirms the stop, reads (any page count) and sets it running again, and the result's `notes` say so
+    and whether the acquisition restarted (a warning if it stayed Arm: not seen to restart, as the dead state looked at 200 us/div; never
+    set running again after a missed reply, a transport error or an interrupt: it is then left stopped and the error says so); any other running state
+    (SINGle armed, forced, roll), sequence mode ON while running (untested), or a status the driver does not know (empty, garbled) = refused before anything is
+    sent: stop it first (stop_first=true, or sds_control stop) or wait for the single to complete. Cost of a read of a RUNNING acquisition: the acquisition
+    restarts (the counter and any averaging start over; in NORMal trigger mode there is a blind window for the length of the read); to read several
+    times from one frozen record use stop_first=true and then sds_control run. The stop is recorded on disk before it is sent, so sds_status can later say that the driver left the acquisition
+    stopped; if that record is unreadable or cannot be written the read of a running acquisition is refused (use
+    stop_first=true, or see `leftover` in sds_status). The result has `acquiring` and `live_data` at the top level (see sds_status;
+    `live_data: false` means the scope was running but not acquiring, so the record may be old). The samples are saved to a file
     (CSV of time and volts, or NPY of raw codes, each with a JSON metadata file)
     and never returned inline: the result has the file paths, sample count and
     rate, time and voltage scaling, min/max/mean/rms/peak-to-peak and an
     optional small decimated preview. Records can be millions of points; CSV is
-    limited to 5 million points (use npy). The channel must be on. New files only:
-    nothing is overwritten."""
+    limited to 5 million points (use npy). The channel must be on. New files only: an
+    existing data file or metadata file is never replaced (choose another path or omit it);
+    this is checked before anything is sent to the scope."""
+    # refuse a bad path, an existing data file or an existing metadata file BEFORE anything is sent to the scope (nothing is stopped for a
+    # save that cannot happen)
+    _precheck(check_waveform_output, path, f"waveform-{source}", format)
     def act(s: Scope):
-        resolve_output(path, f"waveform-{source}", format)  # refuse a bad path before reading
         limit = CSV_MAX_POINTS if format == "csv" else None
         wf = s.fetch_waveform(source, width=width, start=start, points=points, stop_first=stop_first,
                               max_points=limit, check_acquisition=check_acquisition)
@@ -895,7 +921,8 @@ async def sds_raw_query(
 ) -> dict[str, Any]:
     """Send one SCPI query from a short allow-list of state and setting queries
     (the ones seen answered). Results, lists, statistics, binary replies and every other
-    query not on the list are refused. Of the cursor queries only `:CURSor?`, `TAGStyle?`, `XREFerence?` and
+    query not on the list are refused. A `WAVeform:` query is sent only while the unit reads Stop or FStop (the driver reads
+    the status first; a waveform fetch of a running acquisition has left this unit unable to acquire). Of the cursor queries only `:CURSor?`, `TAGStyle?`, `XREFerence?` and
     `YREFerence?` (answered with cursors off) are allowed; every cursor VALUE query
     (`MODE?`, `SOURce1/2?`, `X1?` `X2?` `XDELta?` `Y1?` `Y2?` `YDELta?`) is refused here, as
     any query never seen answered is (use `sds_cursor_values`), and `:CURSor:IXDelta?` and
@@ -918,7 +945,7 @@ async def sds_raw_write(command: str = Field(description="One SCPI command, not 
     """Send one SCPI command that is not a query. Only measurement-configuration
     subsystems are allowed (acquire, channel, timebase, trigger, display, DVM,
     counter, measure, function, decode, digital, search, history, mask test,
-    waveform pointers, buzzer); autoset, 50 ohm, reset, recall, save, system,
+    waveform pointers (sent only while the unit reads Stop or FStop: the status is read first), buzzer); autoset, 50 ohm, reset, recall, save, system,
     network, firmware and the legacy command dialect are refused. The error queue
     is checked afterwards and any entry is reported as an error. Prefer the
     specific tools."""

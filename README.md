@@ -45,7 +45,15 @@ uv run sds2354xhd raw ":TIM:SCAL?"
 ```
 
 Output files go inside the data directory (`SDS2354XHD_DATA_DIR`, default a
-`sds2354xhd` directory under the system temp directory); other paths are refused.
+`sds2354xhd` directory under the system temp directory); other paths are refused,
+and an existing file is replaced only with `--overwrite` (the MCP tools never replace a file; the check is made before anything is sent to the scope).
+
+A waveform fetch is never sent to an acquisition that does not read stopped: on the one unit tried, reading a running one
+left it unable to acquire until a power cycle. `waveform` stops a running AUTO or
+NORMal acquisition, reads, and sets it running again (`--stop` leaves it stopped); a
+single armed and waiting, a forced trigger, roll, sequence mode or a trigger status the driver does not know is refused
+before anything is sent; no waveform command goes out unless the status reads stopped at that moment, and that includes `raw`
+(docs/protocol-notes.md, "Dead acquisition").
 
 Ctrl-C (SIGINT) and SIGTERM end a command in order: the session is closed and recorded as
 interrupted, nothing more is sent to the scope (an acquisition the command had stopped stays

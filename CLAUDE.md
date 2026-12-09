@@ -51,6 +51,11 @@ belong in `CLAUDE.local.md`, which is not committed.
   `signals.py`; never install one in the library; a signal that was SIG_IGN stays ignored. A handler only raises in the main thread,
   or sets a flag and starts the stop thread, and never writes to the scope; the MCP server's call stops at a checkpoint at the start
   of an exchange (`Scope._guard`, the top of `Scope.sync`, a missed reply), never inside one (docs/safety.md, "Signals").
+- Never fetch waveform data from a running acquisition: it left the unit unable to acquire until a power cycle (4 of 4, one unit). The driver
+  stops first (AUTO/NORMal; any other running state is refused), and no `:WAV:` command goes out, typed or raw, unless `:TRIG:STAT?` reads a known
+  stopped status at that moment (read again before `:WAV:MAXP?`, the pointer settings, `:WAV:PRE?`, every data page and the pointer restore; the run goes out only
+  if it reads stopped right before it; an unknown status is refused); keep it so
+  (docs/protocol-notes.md, "Dead acquisition").
 - Changing settings alters what the user sees: read state first, leave the
   instrument as found unless asked.
 - No serial numbers, IP or MAC addresses, usernames or machine paths in

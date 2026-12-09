@@ -197,6 +197,7 @@ def test_raw_allow_list_never_wedges_in_the_worst_state():
     fake.state["TRIGger:TYPE"] = "A429"  # a type with no settings group: every trigger-type gate fails
     for n in (1, 2, 3, 4):
         fake.state[f"CHANnel{n}:SWITch"] = False
+    fake.trigger_status = "Stop"  # the raw :WAV: queries are only sent to a unit that reads stopped (tests/test_running_fetch.py)
     for pattern, gate in READ_ALLOW:
         cmd = _example(pattern, True)
         if gate:  # every gate fails here (type A429, channels off: a source channel that is off is untested)

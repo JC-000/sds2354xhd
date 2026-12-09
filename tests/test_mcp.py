@@ -17,7 +17,10 @@ def fake(monkeypatch):
 
     @contextmanager
     def connect(**kw):
-        yield Scope(fake, sleep=lambda s: None, liveness_timeout=0.01)
+        # virtual time, 10 s further on at every call: a driver run or stop that ended the previous call is not a "recent change" for the
+        # next one (the fake's point count is fixed, so it could never satisfy the settle check that follows a recent change)
+        fake.advance(10)
+        yield Scope(fake, sleep=lambda s: None, wallclock=fake.now, liveness_timeout=0.01)
 
     monkeypatch.setattr(srv, "connect", connect)
     monkeypatch.setattr(srv, "_unresponsive", None)
@@ -78,7 +81,9 @@ def test_file_writing_and_raw_tools_are_not_read_only():
     for name in ("sds_screenshot", "sds_waveform", "sds_raw_query"):
         assert tools[name].annotations.read_only_hint is False
     for name in ("sds_screenshot", "sds_waveform"):
+        # never replaced over MCP: there is no overwrite argument (the error text says to choose another path or omit it)
         assert "overwrite" not in tools[name].input_schema["properties"]
+        assert tools[name].annotations.destructive_hint is False
 
 
 def test_instructions_cover_safe_use_without_hard_coding_a_unit():

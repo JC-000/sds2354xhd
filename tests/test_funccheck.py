@@ -226,6 +226,7 @@ def test_previous_source_that_is_off_is_one_informational_note_not_a_warning():
     fake, s = mk()
     fake.state["WAVeform:SOURce"] = "C2"
     wf = s.fetch_waveform("C1", points=10)
-    assert wf.warnings == [] and "left at C1" in wf.notes[0]
-    assert [n for n in wf.notes if "left at C1" not in n] == [wf.notes[1]] and "single page" in wf.notes[1]
+    assert wf.warnings == [] and sum("left at C1" in n for n in wf.notes) == 1
+    other = [n for n in wf.notes if "left at C1" not in n]  # the fake is running: the fetch stopped it and ran it again, and says so
+    assert len(other) == 1 and "stopped for the read and set running again" in other[0]
     assert wf.metadata()["notes"] == wf.notes

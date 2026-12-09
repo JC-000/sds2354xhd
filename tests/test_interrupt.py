@@ -70,7 +70,8 @@ def test_the_same_scope_refuses_commands_after_a_caught_interrupt_until_it_is_sy
             call()
     assert fake.commands()[fired[0]:] == []  # and none of the refusals sent anything
     assert s.sync() == "ese" and s.out_of_step is None
-    assert s.trigger_status() == "Auto" and s.query(":ACQ:MDEP?") == "20M" and s.query(":TRIG:MODE?") == "AUTO"
+    # (the fake was running, so the interrupted fetch had stopped it first; an interrupt sends nothing more, so it stays stopped)
+    assert s.trigger_status() == "Stop" and s.query(":ACQ:MDEP?") == "20M" and s.query(":TRIG:MODE?") == "AUTO"
 
 
 def test_an_interrupt_in_a_plain_query_marks_the_object_too():
@@ -307,8 +308,14 @@ def test_a_fetch_whose_stop_is_reported_rejected_sends_run_and_leaves_the_acquis
     with pytest.raises(CommandRejected, match=":TRIG:STOP") as info:
         s.fetch_waveform("C1", points=100, max_chunk=40, check_acquisition=False)
     cmds = fake.commands()
-    assert cmds.count(":TRIG:RUN") == 1 and cmds.index(":TRIG:STOP") < cmds.index(":TRIG:RUN")
-    assert fake.trigger_status == "Auto" and not notes_of(info) and s.out_of_step is None
+    if really_stops:
+        assert cmds.count(":TRIG:RUN") == 1 and cmds.index(":TRIG:STOP") < cmds.index(":TRIG:RUN")
+        assert not notes_of(info)
+    else:
+        # the stop was refused: the unit reads running at the restore, so NO run (and no pointer restore) goes out; it is running as found
+        assert ":TRIG:RUN" not in cmds
+        assert "no pointer restore and no run were sent" in notes_of(info)
+    assert fake.trigger_status == "Auto" and s.out_of_step is None
 
 
 def test_a_run_that_fails_after_a_failed_stop_is_reported_on_the_error_and_shown_by_the_front_ends():

@@ -151,7 +151,7 @@ def test_the_stop_is_recorded_before_it_is_sent_and_removed_after_the_confirmed_
     hook(fake, on_write)
     wf = s.fetch_waveform("C1", points=100, max_chunk=40)
     status, data = seen["at_stop"]
-    assert status == leftover.OK and data["stop"]["op"] == "a multi-page waveform read"  # already on disk when the stop went out
+    assert status == leftover.OK and data["stop"]["op"] == "a waveform read"  # already on disk when the stop went out
     assert "stop" in seen["at_data"][1]
     assert wf.count == 100 and fake.trigger_status == "Auto" and on_disk(fake) == (leftover.ABSENT, {})
 
@@ -187,7 +187,7 @@ def test_a_later_session_is_told_that_the_driver_left_the_acquisition_stopped_an
         assert "the stop is recorded" in " ".join(info.value.__notes__)
     fake.write = real
     fake.replies.clear()
-    assert fake.trigger_status == "Stop" and on_disk(fake)[1]["stop"]["op"] == "a multi-page waveform read"
+    assert fake.trigger_status == "Stop" and on_disk(fake)[1]["stop"]["op"] == "a waveform read"
 
     fake.advance(60)
     _, later = mk(fake)  # a new session: nothing in memory
@@ -195,7 +195,7 @@ def test_a_later_session_is_told_that_the_driver_left_the_acquisition_stopped_an
     mark = len(fake.log)
     snap = later.snapshot(check_acquisition=False)
     told = snap["leftover"]["stopped_by_driver"]
-    assert told["operation"] == "a multi-page waveform read" and 150 < told["age_s"] < 400 and told["trigger_status"] == "Stop"
+    assert told["operation"] == "a waveform read" and 150 < told["age_s"] < 400 and told["trigger_status"] == "Stop"
     assert "THE DRIVER STOPPED THE ACQUISITION" in told["note"] and "Nothing is restarted automatically" in told["note"]
     assert ":TRIG:RUN" not in fake.commands()[mark:] and fake.trigger_status == "Stop"  # report only
     assert "stopped_by_driver" in later.snapshot(check_acquisition=False)["leftover"]  # it stays until something changes
@@ -285,7 +285,6 @@ def test_with_an_unreadable_record_the_driver_does_not_stop_a_running_acquisitio
         assert instead in str(info.value) and "clear_leftover" in str(info.value) and "UNKNOWN" in str(info.value)
     assert ":TRIG:STOP" not in fake.commands() and fake.trigger_status == "Auto" and open(path()).read() == "garbage"
     # everything that does not need the driver to stop the acquisition still works
-    assert s.fetch_waveform("C1", points=100).count == 100
     assert s.measure("C1", ["PKPK"], enable=True, check_acquisition=False)["values"]
     assert s.fetch_waveform("C1", points=100, max_chunk=40, stop_first=True).count == 100  # stopped on the caller's instruction
     s.run()  # an explicit run works; it cannot clear an odd record and does not try to write over it
@@ -498,8 +497,8 @@ def test_a_multi_page_read_through_the_cli_that_is_interrupted_is_reported_by_th
     opened.closed = False
     assert cli.main(["status", "--no-acquisition-check"]) == 0
     left = json.loads(capsys.readouterr().out)["leftover"]
-    assert left["stopped_by_driver"]["operation"] == "a multi-page waveform read"
-    assert left["previous_session"]["ended"].startswith("interrupted") and left["previous_session"]["operation"] == "a multi-page waveform read"
+    assert left["stopped_by_driver"]["operation"] == "a waveform read"
+    assert left["previous_session"]["ended"].startswith("interrupted") and left["previous_session"]["operation"] == "a waveform read"
 
 
 # ============================================================================== round 22
@@ -1026,11 +1025,12 @@ def test_when_the_pointers_cannot_be_recorded_the_read_goes_ahead_with_a_warning
     """The tier for the pointers."""
     fake, s = mk()
     found = pointers(fake)
+    fake.trigger_status = "Stop"  # (a running acquisition would be stopped, and a stop that cannot be recorded is refused)
     if why == "odd":
         put("garbage")
     else:
         monkeypatch.setattr(leftover, "write", lambda *a, **k: False)
-    wf = s.fetch_waveform("C1", points=50, check_acquisition=False)
+    wf =s.fetch_waveform("C1", points=50, check_acquisition=False)
     assert wf.count == 50 and pointers(fake) == found
     assert any("could not be recorded before they were changed" in w for w in wf.warnings)
 
@@ -1370,6 +1370,7 @@ def test_a_planted_pointer_value_in_the_record_makes_it_odd_and_is_never_written
     put(json.dumps({"v": 1, "wav": {"at": 1.0, "saved": {"SOUR": "C1;:SYST:REB", "WIDT": "BYTE"},
                                     "left": {"exact": {"SOUR": "C1"}, "STAR": [0], "POIN": [50]}}}))
     assert on_disk(fake)[0] == leftover.ODD
+    fake.trigger_status = "Stop"  # (a running acquisition would be stopped, and a stop that cannot be recorded is refused)
     wf = s.fetch_waveform("C1", points=50, check_acquisition=False)
     assert not any("REB" in c for c in fake.commands()) and any("could not be recorded" in w for w in wf.warnings)
 

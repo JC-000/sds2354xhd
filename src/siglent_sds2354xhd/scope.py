@@ -51,7 +51,7 @@ from .errors import (TransportError, WriteTimeout, hang_guidance, BlockError, Co
                      ScopeError, SdsError)
 from .safety import check_raw, is_cursor_value_query, require_one_line
 from .scpi import (MEASURE_ITEMS, ScpiError, canon_reply, choose, fmt_num, onoff, parse_bool, parse_error,
-                   parse_float, parse_float_or_none, parse_int, quote, unquote)
+                   parse_float, parse_float_or_none, parse_int, quote, unquote, header_matches)
 
 from .extras import ExtrasMixin
 from .liveness import LivenessMixin
@@ -93,16 +93,35 @@ STOPPED_STATES = ("STOP", "FSTOP")
 # The trigger statuses that mean "not stopped" (`trigger_status`), lower case. A stop entry of the leftover record is dropped only on one
 # of these. TODO-VERIFY: the full vocabulary of `:TRIG:STAT?` on this unit was not collected (docs/protocol-notes.md).
 RUNNING_STATES = ("auto", "arm", "ready", "trig'd", "roll")
+STOPPED_STATES_LOWER = ("stop", "fstop")
+POST_RUN_CHECK_S = 2.0  # after the driver's own run in AUTO: how long to watch for the acquisition to restart
+COUNTER_SETTLE_S = 2.5  # two switch-ons (2026-12-09): 0.0 at once and 0.3 s later; 0.0 at once and 1000.0 about 2.3 s later
+
+
+class WaveformStopLost(ScopeError):
+    """The unit no longer reads stopped where a waveform command was about to be sent (or the driver's stop did not take effect). Raised
+    BEFORE that command; the handler of `fetch_waveform` then sends nothing at all: no further `:WAV:` command (so no pointer restore) and no run.
+    `status` is the text the unit answered and `kind` its class (`_status_class`: "running", or None for a word the driver does not know)."""
+
+    status: str = ""
+    kind: str | None = None
+
+
+def _status_class(text: str) -> str | None:
+    """"stopped", "running" or None (not positively known: empty, garbled, an uncatalogued word). Fail closed: only a known
+    status leads anywhere."""
+    s = text.strip().lower()
+    if s in STOPPED_STATES_LOWER:
+        return "stopped"
+    if s in RUNNING_STATES:
+        return "running"
+    return None
 
 # Measured on hardware (function check part A): the memory depths the unit accepts depend on the channels that are on.
 DEPTHS_FAST = ("20k", "200k", "2M", "20M")  # one channel, or C1+C3, C2+C4, C1+C4, C2+C3: 2 GSa/s per channel
 DEPTHS_SLOW = ("10k", "100k", "1M", "10M")  # C1+C2, C3+C4, or three or four channels: 1 GSa/s per channel
 FAST_PAIRS = ((1, 3), (2, 4), (1, 4), (2, 3))
 ACQ_SETTLE_S = 3.0  # :ACQ:SRAT? / :ACQ:POIN? lag a depth change by 1-1.5 s even after *OPC? (38 of 48 cases)
-# A fetch on a RUNNING acquisition this soon after a memory-depth change is refused. The reason is a suspicion, not a finding: the unit was last
-# seen acquiring just before a batch (timebase, depth 2M, a 100-point fetch while running, depth 20M, another fetch, timebase) and was found not
-# acquiring a few seconds later. Revise or drop this when the cause is known (docs/protocol-notes.md, "Dead acquisition").
-RUNNING_FETCH_AFTER_DEPTH_S = 5.0
 RECENT_CHANGE_S = 5.0  # a setting changed by this driver less than this long ago may not have reached the readings yet
 MEASURE_LAG_WINDOW_S = 10.0  # after a change the readout can lag for several seconds (stale for 8 s in one experiment)
 MEASURE_REREAD_S = 0.4  # a second read this long after the first: values that do not change between reads are not evidence of freshness
@@ -369,8 +388,6 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
                              "unread for the next read to mistake for its own)")
         if mark and self._affects_readings(command):
             self._mark_changed()
-        if self._changes_depth(command):
-            self._note_depth_change()  # whoever sends it (typed setter, raw write, channel switch): recorded BEFORE it goes out
         try:
             self.transport.write(command, timeout)
         except WriteTimeout:
@@ -1271,7 +1288,7 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
         status, data = _leftover.read(now)
         out: dict[str, Any] = {"record": status}
         if status == _leftover.ODD:
-            out["note"] = (_leftover.odd_text() + ". Until it is cleared a multi-page waveform read or a history read of a RUNNING "
+            out["note"] = (_leftover.odd_text() + ". Until it is cleared a waveform read or a history read of a RUNNING "
                            "acquisition is refused (the driver does not stop an acquisition it cannot record). To clear it: "
                            + _leftover.CLEAR_HOW + ".")
             if self._ese_unrecorded:
@@ -1468,40 +1485,6 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
                      "unread). " + (self._hang_warning() + " " if self._missed_reply else "")
                      + "This Scope refuses further commands until sync(); a new session syncs first."
                      + (" Left as it was at that moment: " + "; ".join(left) + "." if left else ""))
-
-    @staticmethod
-    def _changes_depth(command: str) -> bool:
-        """Does this write change (or may it change) the memory depth or what the record looks like? `:ACQ:MDEP`, `:ACQ:MMAN`, a channel
-        switch (the depth set depends on the channels that are on), `*RST` and `:RECall...`. Changes made at the front panel cannot be seen."""
-        head = command.strip().split(" ")[0].lstrip(":").upper()
-        if "?" in head:
-            return False
-        if head.startswith(("*RST", "REC")):
-            return True
-        parts = head.split(":")
-        if len(parts) == 2 and parts[0].startswith("ACQ") and parts[1].startswith(("MDEP", "MMAN")):
-            return True
-        return len(parts) == 2 and parts[0].startswith("CHAN") and parts[1].startswith("SWIT")
-
-    def _note_depth_change(self) -> None:
-        """Remember (in this process and in the shared state, so the next MCP call or CLI run sees it) that the memory depth is being
-        changed now. Recorded BEFORE the change is sent, like every other mark."""
-        now = self.wallclock()
-        _PROCESS_STATE["depth_at"] = now
-        self._state().update(depth_at=now)
-
-    def _depth_change_age(self) -> float | None:
-        """Seconds since the last known memory-depth change; None if none is known. The absolute difference is used, so a clock that
-        stepped back reads as recent."""
-        now = self.wallclock()
-        ages = []
-        if isinstance(_PROCESS_STATE.get("depth_at"), (int, float)):
-            ages.append(abs(now - _PROCESS_STATE["depth_at"]))
-        status, data = self._state().read()
-        d = data.get("depth_at") if status == "ok" else None
-        if isinstance(d, (int, float)) and not isinstance(d, bool) and math.isfinite(d):
-            ages.append(abs(now - d))
-        return min(ages) if ages else None
 
     def _run_recent(self, within: float = 30.0) -> bool:
         status, data = self._state().read()
@@ -2164,11 +2147,24 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
             if not re.fullmatch(r"[A-Za-z]{3,12}", mode):
                 raise ValueError(f"invalid counter mode {mode!r}")
             cmds.append(f":COUN:MODE {mode}")
+        was_on = self._b(":COUN?") if enabled else True  # only a counter this call switches ON is waited for
         if enabled is not None:
             cmds.append(f":COUN {onoff(enabled)}")
         for c in cmds:
             self.write(c)
-        return self.counter()
+        out = self.counter()
+        if enabled and not was_on:
+            # measured live (2026-12-09, one unit), two switch-ons: 0.0 at once and 0.3 s later; 0.0 at once and 1000.0 (the real value) about 2.3 s later
+            waited = 0.0
+            while out.get("value") == 0.0 and waited < COUNTER_SETTLE_S:
+                self.sleep(0.5)
+                waited += 0.5
+                out = self.counter()
+            out["settled_after_s"] = waited
+            if out.get("value") == 0.0:
+                out["note"] = (f"the counter still reads 0.0 {waited:g} s after it was switched on: it may not have settled (it read 0.0 "
+                               "for at least 0.3 s on a live signal before it showed the frequency), or there is no signal; read it again")
+        return out
 
     # ------------------------------------------------------------ screenshot
     def screenshot(self, timeout: float = SCREENSHOT_TIMEOUT_S) -> bytes:
@@ -2195,9 +2191,28 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
         anything if the record is longer. With `stop_first` the acquisition is
         stopped first (left stopped): the guide advises reading a frozen frame.
 
-        Run state: a multi-page read of an acquisition that is running in AUTO or
-        NORMal mode stops it and sets it running again (also when the stop itself is
-        reported rejected: it may have taken effect). The stop is written to the
+        Run state: no waveform command is sent unless the unit reads stopped at that moment (a waveform
+        fetch of a running acquisition left this unit unable to acquire until a power
+        cycle, 4 of 4: docs/protocol-notes.md, "Dead acquisition"; one unit, one signal). Fail
+        closed: only a status the driver knows (stopped: Stop, FStop; running: Auto, Trig'd,
+        Ready, Arm, Roll) leads anywhere; an empty, garbled or uncatalogued reply is refused with
+        nothing sent. Already stopped: read, left stopped. Running in AUTO or NORMal mode
+        (any page count): the read stops it first and sets it running again afterwards (also
+        when the stop itself is reported rejected: it may have taken effect); the status
+        and trigger mode are read first and no `:WAV:` command, not even a pointer query,
+        goes out before the stop. Any other running state (SINGle armed, forced, roll), or
+        sequence mode ON while running (untested): refused before anything is sent. After
+        the stop (and after the caller's own `stop_first` stop) `:TRIG:STAT?` must read
+        Stop or FStop before the first `:WAV:` command, and it is read again before
+        `:WAV:MAXP?`, the pointer settings, `:WAV:PRE?` and every `:WAV:DATA?` page; if it does
+        not, `WaveformStopLost` is raised before that command and NOTHING more is sent (no
+        pointer restore, no run). The restore after the fetch (the last page, or any error
+        that reaches it) starts with one more status read: unless it reads stopped, neither
+        the pointer restore nor the run is sent and the result or error says what was read.
+        The window left is the exchanges between a status read
+        and the command after it. After the driver's own run in AUTO the status is watched
+        for up to 2 s and the result says whether the acquisition restarted (no retry, no
+        second run). The stop is written to the
         leftover record BEFORE it is sent and removed after the confirmed run, so a
         later session can say that the driver left the acquisition stopped; if the
         record cannot be written or is unreadable the read is refused and nothing is
@@ -2232,28 +2247,50 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
             raise ValueError("start must be >= 0, points and max_chunk at least 1")
         if not self._channel_on(int(src[1])):
             raise ScopeError(f"channel {src} is off: switch it on before reading its waveform")
+        # asked BEFORE this read's own stop: that stop is a write like any other and would make every fetch of a running acquisition look
+        # like one that follows a setting change
+        needs_settle = self._recently_changed()
         if stop_first:
             self.stop()
         saved: dict[str, str] = {}
         warnings: list[str] = []
         notes: list[str] = []
+        live_note: str | None = None  # the liveness verdict "NOT ACQUIRING", carried on any exception raised later
         acquiring: Any = "unknown"
         was_running = False
         can_autostop = False
         stopped_by_us = False
         wav_keep = wav_undecided = wav_mine = False  # the pointer entry of the leftover record: kept / cannot be judged / written by this read
 
-        def left_behind() -> list[str]:
+        def left_behind(stopped: bool = True) -> list[str]:
+            """What an interrupt or an abandoned fetch may have left. `stopped=False`: the caller words the acquisition itself."""
             left = ["the acquisition may be left STOPPED (it was running and was stopped for the fetch: set it running again with "
-                    "run; the stop is recorded, and the status of a later session says so)"] if stopped_by_us else []
+                    "run; the stop is recorded, and the status of a later session says so)"] if stopped_by_us and stopped else []
             if saved:
                 left.append("the :WAV: readout pointers (source, width, start, points, interval, byte order) may be left changed "
                             "(recorded: the next waveform read puts them back if the scope still reads what was left)")
             return left
 
-        def restore_after_fetch(run_too: bool, problems: list[str]) -> None:
-            """The pointers back, then (if the driver stopped the acquisition, and not after silence) `:TRIG:RUN`."""
+        def restore_after_fetch(run_too: bool, problems: list[str]) -> str:
+            """The pointers back, then (if the driver stopped the acquisition, and not after silence) `:TRIG:RUN`. Both are sent only if
+            `:TRIG:STAT?` reads a known stopped status right now (the pointer restore is `:WAV:` too). Returns "ran" (the run was sent
+            and confirmed), "left" (not run: the unit read stopped, or nothing was to be sent), "running" (the unit read a running
+            status: NOTHING was sent) or "unknown" (the status could not be read or is not known: NOTHING was sent)."""
+            ran = False
             try:
+                if (saved or (run_too and stopped_by_us)) and not self.dead:
+                    try:
+                        seen = self.trigger_status().strip()
+                    except SdsError as e:
+                        problems.append(f"the status could not be read after the read ({e}): no pointer restore and no run were sent, "
+                                        "and whether the acquisition is running is not known")
+                        return "unknown"
+                    kind = _status_class(seen)
+                    if kind != "stopped":
+                        problems.append(f"the unit read {seen[:30]!r} after the read ({'running' if kind == 'running' else 'not a status the driver knows'}; "
+                                        "restarted during it?): no pointer restore and no run were sent"
+                                        + ("; the :WAV: readout pointers are left as the read set them" if saved else ""))
+                        return "running" if kind == "running" else "unknown"
                 outcome = self._restore_waveform(saved, problems)
                 if outcome in ("confirmed", "rejected") and (wav_mine or wav_keep):
                     # confirmed: the pointers are as found again. REJECTED: the scope queued an error for the restore; an entry whose
@@ -2262,80 +2299,112 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
                 if run_too and stopped_by_us and not self.dead:
                     try:
                         self.run()  # put it back as it was found
+                        ran = True
                     except SdsError as e:
                         problems.append(f"the acquisition was stopped for the fetch and could not be set running again ({e})")
             except BaseException as e:
                 if self._is_interrupt(e):  # it landed in the restore itself: the restore ends there
                     self._interrupted(e, "the restore after a waveform fetch", left_behind())
                 raise
+            return "ran" if ran else "left"
+        mode_then: str | None = None
         if not stop_first:
-            was_running = self.trigger_status().strip().lower() not in ("stop", "fstop")
-            # only AUTO and NORMal come back to the state they were in with a plain RUN; SINGle armed (Ready/Arm) would become continuous
-            mode_then = self.query(":TRIG:MODE?").strip() if was_running else None
-            can_autostop = was_running and mode_then.upper().startswith(("AUTO", "NORM"))
-            age = self._depth_change_age()
-            if was_running and age is not None and age < RUNNING_FETCH_AFTER_DEPTH_S:
+            # NOTHING waveform-related (no `:WAV:` command of any kind) is sent while the acquisition runs: a waveform fetch of a RUNNING
+            # acquisition left this unit unable to acquire after the next stop and run (docs/protocol-notes.md, "Dead acquisition"), and
+            # which `:WAV:` command does it is not known. So the state is read first, a running AUTO/NORMal acquisition is stopped
+            # (and set running again at the end), and every other running state is refused here, before anything is stopped or sent.
+            status_then = self.trigger_status().strip()
+            kind_then = _status_class(status_then)
+            if kind_then is None:  # fail closed: only a status the driver knows leads to a stop, a fetch or a run
                 raise ScopeError(
-                    f"refused: the memory depth (or the channel set) was changed {age:.1f} s ago and the acquisition is still running (changes "
-                    "made at the front panel cannot be seen, so this does not cover them). A fetch on a running "
-                    f"acquisition within {RUNNING_FETCH_AFTER_DEPTH_S:g} s of a depth change is the leading (unproven) suspect for the "
-                    "acquisition that stopped on this unit a few seconds after exactly that sequence. Wait, or pass stop_first=true "
-                    "(it stops the acquisition and leaves it stopped).")
+                    f"refused, nothing was sent: `:TRIG:STAT?` answered {status_then[:30]!r}, which is not a status the driver knows "
+                    f"(stopped: Stop, FStop; running: {', '.join(RUNNING_STATES)}), so it cannot be told whether the acquisition is "
+                    "running. Nothing was stopped, read or run. Look at the screen; stop it (stop, or stop_first=true) and fetch again.")
+            was_running = kind_then == "running"
+            if was_running:
+                mode_then = self.query(":TRIG:MODE?").strip()
+                # only AUTO and NORMal come back to the state they were in with a plain RUN; SINGle armed (Ready/Arm), forced and roll would not
+                can_autostop = mode_then.upper().startswith(("AUTO", "NORM")) and status_then.lower() != "roll"
+                if not can_autostop:
+                    raise ScopeError(
+                        f"refused, nothing was sent: the acquisition is running (status {status_then}, trigger mode {mode_then}) and this "
+                        "is not a state the driver can stop and set running again as it was. A waveform fetch of a RUNNING acquisition has "
+                        "left this unit unable to acquire until a power cycle, so none is made. Stop it first (stop, or stop_first=true), or "
+                        "wait for the single acquisition to complete, then fetch.")
+                if self._b(":ACQ:SEQ?"):
+                    # a stop and a run in the middle of a sequence capture restarts it and cannot be shown to restore it as it was
+                    raise ScopeError(
+                        "refused, nothing was sent: sequence mode (`:ACQ:SEQ`) is ON and the acquisition is running. The driver has not "
+                        "been tried on a running sequence capture (UNTESTED: a stop and run may restart it), and a waveform fetch of a "
+                        "RUNNING acquisition has left this unit unable to acquire until a power cycle. Stop it first (stop, or "
+                        "stop_first=true), then fetch.")
             if check_acquisition:
                 lv = self._liveness_or_unknown()
                 acquiring = lv["acquiring"]
                 if acquiring is False:  # flagged, not refused: the record in memory can be read, but it is not live data
                     warnings.append(lv["note"])
-        if restore:
-            # `:WAV:BYT?` answers (measured on hardware), so byte order is restored too
-            replies = {k: self.query(f":WAV:{k}?").strip() for k in _leftover.WAV_KEYS}
-            # EVERY value is validated before it can be recorded or written back (`leftover.wav_value`): a stray or garbled reply
-            # must never become a `:WAV:` set command, now or in any later session. One that fails is left alone: not restored by
-            # this read, not recorded as an "original".
-            found = {k: _leftover.wav_value(k, v) for k, v in replies.items()}
-            saved = {k: v for k, v in found.items() if v is not None}
-            for k, v in found.items():
-                if v is None:
-                    notes.append(f"`:WAV:{k}?` answered {replies[k][:30]!r}, which is not a value the driver may write "
-                                 + ("(it only selects channels C1 to C4 as the source)" if k == "SOUR" else "(not a valid pointer value)")
-                                 + f": that pointer is NOT written back after the read and is left as the read sets it")
-            status, data = _leftover.read(self._leftover_now())
-            recorded = data.get(_leftover.WAV) if status == _leftover.OK else None
-            if recorded is not None and not self._wav_mine(recorded):
-                notes.append("the leftover record holds :WAV: pointer originals recorded for ANOTHER instrument on this lock path: "
-                             "they are left alone and say nothing about this one")
-            elif recorded is not None:
-                ours = self._wav_still_ours(found, recorded)
-                if ours:
-                    wav_keep = True
-                    if any(found[k] != v for k, v in recorded["saved"].items()):
-                        notes.append("an earlier waveform read was cut off before it restored the :WAV: readout pointers and the "
-                                     "scope still reads what it left: they are restored to the values recorded then ("
-                                     + ", ".join(f"{k} {v}" for k, v in recorded["saved"].items()) + "), not to what was found")
-                    saved = dict(recorded["saved"])  # the originals (validated when read): the leftovers never become "as found"
-                elif ours is None:
-                    wav_undecided = True
-                    notes.append("the leftover record holds :WAV: pointer originals from an earlier read, but a pointer reply could "
-                                 "not be read as a pointer value, so it cannot be told whether the scope still reads what that read "
-                                 "left: the entry is kept untouched and this read does not use it")
-                else:
-                    notes.append("the leftover record held :WAV: pointer originals from an earlier read, but the scope no longer "
-                                 "reads what that read left (a power cycle, another client or the front panel): the pointers are "
-                                 "taken as found and the entry is dropped")
-                    self._leftover_update(lambda d: d.pop(_leftover.WAV, None))
-            originals = dict(saved)  # for the record: the off-channel rule below is applied again at every restore
-            prev = re.fullmatch(r"C([1-4])", saved.get("SOUR", ""))
-            if prev and not self._channel_on(int(prev.group(1))):
-                # selecting a channel that is off as the source can switch it on (measured on hardware)
-                del saved["SOUR"]
-                notes.append(f"the waveform source is left at {src}: the previous source {prev.group(0)} is off and selecting an "
-                             "off channel would switch it on")
+                    live_note = lv["note"]
+        if was_running:
+            # recorded BEFORE the stop goes out (leftover.py): a later session can then say who stopped it. No record, no stop.
+            self._record_stop("a waveform read", mode_then,
+                              "pass stop_first=true (the acquisition is then stopped, and left stopped, on your instruction)")
         try:
-            if self._recently_changed() and not self._settle_acquisition():
+            if was_running:
+                stopped_by_us = True  # set BEFORE the stop goes out: an interrupt or a failure in the middle of it may have stopped it
+                self.write(":TRIG:STOP")  # not stop(): that is the explicit stop, which forgets the record
+            # The first `:WAV:` command goes out only if the unit READS stopped now (the driver's own stop, or the caller's, may not have
+            # taken; or it was restarted since the status read above). Not stopped, or a status that is not known: abandoned here.
+            self._require_stopped("the first :WAV: command", after_stop=was_running or stop_first)
+            if restore:
+                # `:WAV:BYT?` answers (measured on hardware), so byte order is restored too
+                replies = {k: self.query(f":WAV:{k}?").strip() for k in _leftover.WAV_KEYS}
+                # EVERY value is validated before it can be recorded or written back (`leftover.wav_value`): a stray or garbled reply
+                # must never become a `:WAV:` set command, now or in any later session. One that fails is left alone: not restored by
+                # this read, not recorded as an "original".
+                found = {k: _leftover.wav_value(k, v) for k, v in replies.items()}
+                saved = {k: v for k, v in found.items() if v is not None}
+                for k, v in found.items():
+                    if v is None:
+                        notes.append(f"`:WAV:{k}?` answered {replies[k][:30]!r}, which is not a value the driver may write "
+                                     + ("(it only selects channels C1 to C4 as the source)" if k == "SOUR" else "(not a valid pointer value)")
+                                     + f": that pointer is NOT written back after the read and is left as the read sets it")
+                status, data = _leftover.read(self._leftover_now())
+                recorded = data.get(_leftover.WAV) if status == _leftover.OK else None
+                if recorded is not None and not self._wav_mine(recorded):
+                    notes.append("the leftover record holds :WAV: pointer originals recorded for ANOTHER instrument on this lock path: "
+                                 "they are left alone and say nothing about this one")
+                elif recorded is not None:
+                    ours = self._wav_still_ours(found, recorded)
+                    if ours:
+                        wav_keep = True
+                        if any(found[k] != v for k, v in recorded["saved"].items()):
+                            notes.append("an earlier waveform read was cut off before it restored the :WAV: readout pointers and the "
+                                         "scope still reads what it left: they are restored to the values recorded then ("
+                                         + ", ".join(f"{k} {v}" for k, v in recorded["saved"].items()) + "), not to what was found")
+                        saved = dict(recorded["saved"])  # the originals (validated when read): the leftovers never become "as found"
+                    elif ours is None:
+                        wav_undecided = True
+                        notes.append("the leftover record holds :WAV: pointer originals from an earlier read, but a pointer reply could "
+                                     "not be read as a pointer value, so it cannot be told whether the scope still reads what that read "
+                                     "left: the entry is kept untouched and this read does not use it")
+                    else:
+                        notes.append("the leftover record held :WAV: pointer originals from an earlier read, but the scope no longer "
+                                     "reads what that read left (a power cycle, another client or the front panel): the pointers are "
+                                     "taken as found and the entry is dropped")
+                        self._leftover_update(lambda d: d.pop(_leftover.WAV, None))
+                originals = dict(saved)  # for the record: the off-channel rule below is applied again at every restore
+                prev = re.fullmatch(r"C([1-4])", saved.get("SOUR", ""))
+                if prev and not self._channel_on(int(prev.group(1))):
+                    # selecting a channel that is off as the source can switch it on (measured on hardware)
+                    del saved["SOUR"]
+                    notes.append(f"the waveform source is left at {src}: the previous source {prev.group(0)} is off and selecting an "
+                                 "off channel would switch it on")
+            if needs_settle and not self._settle_acquisition():
                 raise ScopeError("the sample rate and point count do not agree with the memory depth and timebase yet (a setting "
                                  "was changed moments ago and the scope still reports the old values): not sizing the transfer "
                                  "from them; wait a few seconds and fetch again")
             total = parse_int(self.query(":ACQ:POIN?"))
+            self._require_stopped(":WAV:MAXP?")  # the settle polls and the queries above can take seconds
             maxp = parse_int(self.query(":WAV:MAXP?"))
             srate = self._f(":ACQ:SRAT?")
             if not srate > 0:
@@ -2348,21 +2417,6 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
                 raise ScopeError(f"{want} points requested, more than the limit of {max_points}: "
                                  "ask for fewer points or another format")
             chunk = max(1, min(maxp, max_chunk, want))
-            if can_autostop and want > chunk:
-                # each `:WAV:DATA?` page reads whatever record is current: on a running acquisition pages from different acquisitions
-                # would be spliced together. Stop for the fetch and set it running again afterwards.
-                # recorded BEFORE the stop goes out (leftover.py): a later session can then say who stopped it. No record, no stop.
-                self._record_stop("a multi-page waveform read", mode_then,
-                                  "pass stop_first=true (the acquisition is then stopped, and left stopped, on your instruction)")
-                stopped_by_us = True  # set BEFORE the stop goes out: an interrupt or a failure in the middle of it may have stopped it
-                self.write(":TRIG:STOP")  # not stop(): that is the explicit stop, which forgets the record
-                notes.append(f"the acquisition was running and the fetch needs {-(-want // chunk)} pages, so it was stopped for the fetch "
-                             "and set running again afterwards (pages of a running acquisition can come from different acquisitions)")
-            elif was_running and not can_autostop and want > chunk:
-                notes.append("the trigger mode is not AUTO or NORMal (SINGle or forced): the acquisition was not stopped for this multi-page read "
-                             "(a plain run would not put it back); pages of one record are read as they are")
-            elif was_running:
-                notes.append("the acquisition was running: the record may change between the preamble and the data (single page)")
             if restore and not wav_undecided:
                 # RECORD BEFORE SEND: the originals and exactly what the driver is about to set, before the first `:WAV:` write. The
                 # tier for the pointers: if it cannot be recorded the read goes ahead, with a warning.
@@ -2374,6 +2428,7 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
                 if why:
                     warnings.append(f"the :WAV: readout pointers could not be recorded before they were changed ({why}): if this "
                                     "read is cut off they are left changed and a later read cannot put them back")
+            self._require_stopped("the :WAV: pointer settings")
             self.write(f":WAV:SOUR {src}")
             self.write(f":WAV:WIDT {width}")
             self.write(":WAV:INT 1")
@@ -2384,6 +2439,7 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
                     warnings.append("the scope does not accept :WAV:BYT; WORD byte order assumed LSB")
             self.write(f":WAV:STAR {start}")
             self.write(f":WAV:POIN {chunk}")
+            self._require_stopped(":WAV:PRE?")
             try:
                 pre = decode_preamble(parse_block(self._query_bytes(":WAV:PRE?", PREAMBLE_TIMEOUT_S)).payload)
             except BlockError as e_pre:
@@ -2395,7 +2451,8 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
                 if status.strip().upper() in ("READY", "ARM"):
                     # measured: while armed and waiting for a trigger there is no complete record and
                     # the descriptor holds a non-finite horizontal interval
-                    raise ScopeError(f"the acquisition is armed and waiting for a trigger (status {status}): "
+                    # (only reachable if it was re-armed, e.g. by the front panel, between the status read before `:WAV:PRE?` and the reply)
+                    raise ScopeError(f"the acquisition was re-armed during the read and is waiting for a trigger (status {status}): "
                                      "there is no complete record to read; wait for it to stop, force a "
                                      "trigger, or stop the acquisition first") from None
                 raise
@@ -2411,6 +2468,8 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
                 if got >= want:
                     break
                 n = min(chunk, want - got)
+                # before this page's pointer writes and its `:WAV:DATA?` (the window left is the exchanges between this read and that one)
+                self._require_stopped(f":WAV:DATA? (page {1 + (got // chunk if chunk else 0)})")
                 if wav_mine and (got or n != set_poin):
                     # before this page's pointer writes: the entry learns the exact values the pointers can now read
                     self._wav_left([set_star, start + got] if got else None, [set_poin, n] if n != set_poin else None)
@@ -2451,7 +2510,23 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
         # handler of an Exception that has been classified. An interrupt anywhere (the body, the classification, the restore itself)
         # reaches neither place, so nothing is written after it.
         except InstrumentUnresponsive as e:
-            raise InstrumentUnresponsive(f"{e}. The scope's :WAV: pointers may have been left changed.") from None
+            new = InstrumentUnresponsive(f"{e}. The scope's :WAV: pointers may have been left changed.")
+            if live_note:
+                new.add_note(live_note)
+            raise new from None
+        except WaveformStopLost as e:
+            # the unit does not read stopped where a waveform command was about to go: NOTHING more is sent (no pointer restore, which
+            # is `:WAV:` too, and no run: it is not known what state it is in or who restarted it)
+            if live_note:
+                e.add_note(live_note)
+            left = left_behind(stopped=False)
+            if stopped_by_us:  # worded from what was READ, not from what the driver did before
+                left.insert(0, f"the unit reads {e.status!r} (running): this read does not leave it stopped, and no run was sent"
+                            if e.kind == "running" else
+                            f"the unit answered {e.status!r}, which is not a status the driver knows: whether it is running is not known")
+            e.add_note("nothing was sent after this: no further :WAV: command (the pointer restore included) and no run"
+                       + (". Left as it was at that moment: " + "; ".join(left) if left else ""))
+            raise
         except Exception as e:
             # a missed reply, a transport error, or a ScopeError raised BECAUSE the error-queue read got no answer: no `:TRIG:RUN`
             try:
@@ -2461,15 +2536,89 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
                     self._interrupted(e2, "a waveform fetch", left_behind())
                 raise
             problems: list[str] = []
-            restore_after_fetch(run_too, problems)
+            after = restore_after_fetch(run_too, problems)
+            if stopped_by_us and not run_too and after == "left":
+                # no run goes out after a missed reply: the caller is told what the driver did and where it probably left the unit
+                problems.append("the driver had sent `:TRIG:STOP` for this read and no run was sent after the missed reply: the unit is "
+                                "probably left stopped (look at the screen; set it running again with run if it should run)")
             if problems:  # the warnings list dies with the exception: say it on the exception
                 e.add_note("after this error: " + "; ".join(problems))
+            if live_note:  # the verdict lived in `warnings`, which die with the exception
+                e.add_note(live_note)
             raise
         except BaseException as e:  # Ctrl-C and its kind: a command may be half in flight, so nothing at all is written after it
             self._interrupted(e, "a waveform fetch", left_behind())
             raise
-        restore_after_fetch(True, warnings)
+        after = restore_after_fetch(True, warnings)
+        if stopped_by_us:  # worded from what happened, after the run has been tried
+            if after in ("running", "unknown"):
+                notes.append("the acquisition was running and was stopped for the read; after the read " + (
+                    "the unit read as running again (see the warnings)" if after == "running"
+                    else "its status could not be read as a known one (see the warnings)")
+                    + ": no pointer restore and no run were sent, and the acquisition is left as the unit has it")
+            elif after == "ran":
+                notes.append("the acquisition was running: it was stopped for the read and set running again afterwards (a waveform "
+                             "fetch of a running acquisition has left this unit unable to acquire until a power cycle)")
+                if (mode_then or "").upper().startswith("AUTO"):
+                    self._check_restarted(notes, warnings)
+            else:
+                notes.append("the acquisition was running and was stopped for the read; it was NOT set running again (see the warnings): "
+                             "it is left STOPPED")
         return wf
+
+    def _require_stopped(self, before: str, *, after_stop: bool = False, raw: bool = False) -> None:
+        """Read `:TRIG:STAT?` and raise `WaveformStopLost` unless it positively reads Stop or FStop (anything else, an unknown word or an
+        empty reply included, counts as not stopped). Called before every waveform command of a fetch: the status is asked here, not
+        remembered. The residual window is the exchanges between this read and the command that follows (docs/safety.md)."""
+        status = self.trigger_status().strip()
+        kind = _status_class(status)
+        if kind == "stopped":
+            return
+        what = f"reads {status!r}" if kind == "running" else f"answered {status[:30]!r}, which is not a status the driver knows"
+        if raw:
+            e = WaveformStopLost(
+                f"refused, nothing was sent: {before} goes out only while the unit reads Stop or FStop, and it {what}. A waveform "
+                "fetch of a RUNNING acquisition has left this unit unable to acquire until a power cycle, and which `:WAV:` command "
+                "does it is not known. Stop the acquisition first (the stop tool or the Run/Stop key), then send it.")
+        elif after_stop:
+            e = WaveformStopLost(
+                f"the stop did not take effect: after `:TRIG:STOP` the unit {what}. Nothing waveform-related was sent, and no run was "
+                "sent. Look at the screen; stop it (the Run/Stop key or stop) and try again.")
+        else:
+            e = WaveformStopLost(
+                f"the acquisition no longer reads stopped before {before}: the unit {what} (restarted from the front panel or by another "
+                "client?). The fetch is abandoned before that command: nothing more of `:WAV:` was sent and no run was sent. If a page "
+                "was already read, do not stop and run it again before checking that it still acquires (a waveform fetch of a RUNNING "
+                "acquisition has left this unit unable to acquire until a power cycle).")
+        e.status, e.kind = status[:30], kind
+        raise e
+
+    def _check_restarted(self, notes: list[str], warnings: list[str]) -> None:
+        """After the driver's own run in AUTO: watch `:TRIG:STAT?` for up to POST_RUN_CHECK_S for Auto or Trig'd (the first reading
+        after a run is often Ready). No retry and no second run: it only reports."""
+        waited, status = 0.0, ""
+        try:
+            while True:
+                status = self.trigger_status().strip()
+                if status.lower() in ("auto", "trig'd") or waited >= POST_RUN_CHECK_S:
+                    break
+                self.sleep(0.25)
+                waited += 0.25
+        except SdsError as e:
+            warnings.append(f"the status after the run could not be read ({e}): whether the acquisition restarted is not known")
+            return
+        if status.lower() in ("auto", "trig'd"):
+            notes[-1] += (f". After the run the status read {status!r}"
+                          + (f" ({waited:.2g} s later)" if waited else "") + ": the acquisition restarted")  # (the note just written)
+        elif status.lower() == "arm":
+            warnings.append(f"the acquisition has not been seen to restart: {waited:.2g} s after the run the status still reads 'Arm'. "
+                            "That is how the dead acquisition state looked on this unit at 200 us/div (no trace, the counter flat at 0, "
+                            "cured only by a power cycle; docs/protocol-notes.md); at a slow timebase 'Arm' can simply mean that the next "
+                            "acquisition is still filling (inferred, not observed). Look at the screen. Nothing more was sent: no retry "
+                            "and no second run.")
+        else:
+            warnings.append(f"{waited:.2g} s after the run the status reads {status!r}, not Auto or Trig'd: whether the acquisition "
+                            "restarted is not known. Nothing more was sent.")
 
     def _restore_waveform(self, saved: dict[str, str], notes: list[str]) -> str:
         """Put the waveform pointers back. Skipped once the scope has stopped
@@ -2543,17 +2692,26 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
     def raw_query(self, command: str, timeout: float | None = None) -> str:
         """A query that passed the raw allow-list (safety.py), after any
         precondition (gate) has been confirmed on the scope."""
-        _, is_query, gate = check_raw(command)
+        mnemonics, is_query, gate = check_raw(command)
         if not is_query:
             raise ScopeError("raw_query needs a query (ending in '?'); use raw_write for commands")
         self._gate(gate)
+        self._gate_waveform(mnemonics)
         return self.query(command.strip(), timeout=timeout)
+
+    def _gate_waveform(self, mnemonics: list[str]) -> None:
+        """Every `WAVeform:` command of the raw path (query or set, any spelling the deny matcher covers) is sent only while the unit
+        reads Stop or FStop at that moment: automatic, no flag. A waveform fetch of a RUNNING acquisition has left this unit unable to
+        acquire until a power cycle, and which `:WAV:` command does it is not known (docs/protocol-notes.md, "Dead acquisition")."""
+        if header_matches("WAVeform", mnemonics, prefix=True, lenient=True):
+            self._require_stopped("a raw :WAV: command", raw=True)
 
     def raw_write(self, command: str) -> None:
         """A command that passed the raw allow-list; the error queue is checked afterwards."""
-        _, is_query, _ = check_raw(command)
+        mnemonics, is_query, _ = check_raw(command)
         if is_query:
             raise ScopeError("raw_write needs a command, not a query; use raw_query")
+        self._gate_waveform(mnemonics)
         head = command.strip().split(" ")[0].lstrip(":").upper().split(":")
         run_state = len(head) == 2 and head[0] in ("TRIG", "TRIGGER") and head[1] in ("RUN", "STOP")
         try:
@@ -2575,7 +2733,6 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
             raise NotConfirmed("*RST restores factory defaults and discards the current setup: pass confirm=True")
         self._guard()
         self._mark_changed()
-        self._note_depth_change()
         self.transport.write("*RST", self.timeout)
         self._await_completion("*RST", SLOW_TIMEOUT_S)  # measured: 8.3 s, *OPC? waits, no error; ESE and the :WAV: pointers are not reset
         self._confirm("*RST")

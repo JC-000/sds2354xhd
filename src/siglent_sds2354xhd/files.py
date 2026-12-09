@@ -36,6 +36,11 @@ def _base() -> tuple[Path, Path]:
     return Path(os.path.realpath(configured)), Path(os.path.normpath(configured.absolute()))
 
 
+# Over MCP a file is never replaced (there is no overwrite argument): the way out is a different name. The CLI has `--overwrite`.
+_EXISTS_HOW = ("choose another path, or leave the path out to get a new timestamped file (nothing was replaced; the MCP tools never "
+               "replace a file; the command line has --overwrite)")
+
+
 def resolve_output(path: str | None, stem: str, ext: str, overwrite: bool = False) -> Path:
     """Where to write. No path: a new timestamped file in the data directory.
     A relative path is taken inside it. The result is inside the data directory,
@@ -81,7 +86,7 @@ def _resolve_output(path: str | None, stem: str, ext: str, overwrite: bool) -> P
     if out.is_dir():
         raise ScopeError(f"{out} is a directory")
     if out.exists() and not overwrite:
-        raise ScopeError(f"{out} already exists (pass overwrite=true to replace it)")
+        raise ScopeError(f"{out} already exists: {_EXISTS_HOW}")
     return out
 
 
@@ -110,7 +115,7 @@ def _publish(tmp: Path, final: Path, overwrite: bool) -> None:
             finally:
                 tmp.unlink(missing_ok=True)
     except FileExistsError:
-        raise ScopeError(f"{final} already exists (pass overwrite=true to replace it)") from None
+        raise ScopeError(f"{final} already exists: {_EXISTS_HOW}") from None
     except OSError as e:
         tmp.unlink(missing_ok=True)
         raise ScopeError(f"cannot write {final}: {e.strerror}") from e
@@ -139,6 +144,18 @@ def npy_bytes_header(descr: str, count: int) -> bytes:
     return b"\x93NUMPY" + b"\x01\x00" + struct.pack("<H", len(d)) + d.encode("latin1")
 
 
+def check_waveform_output(path: str | None, stem: str, fmt: str, overwrite: bool = False) -> tuple[Path, Path]:
+    """(data file, sidecar) for a waveform, refusing a bad path, an existing data file AND an existing sidecar. Sends nothing and
+    creates nothing: callers use it BEFORE anything is sent to the scope (the acquisition is not stopped for a save that cannot happen)."""
+    out = resolve_output(path, stem, fmt, overwrite)
+    if out.suffix.lower() == ".json":
+        raise ScopeError("the data file may not end in .json: that is the metadata file's name")
+    side = out.with_name(out.name + ".json")
+    if os.path.lexists(side) and (side.is_symlink() or not overwrite):
+        raise ScopeError(f"{side} already exists: {_EXISTS_HOW}")
+    return out, side
+
+
 def save_waveform(wf: Waveform, path: str | None, fmt: str = "csv", overwrite: bool = False) -> dict:
     """Write the waveform and a JSON sidecar (`<data file>.json`). `csv`: time,volts
     rows. `npy`: the raw sample codes (int8/int16) loadable with numpy.load; scale
@@ -148,12 +165,7 @@ def save_waveform(wf: Waveform, path: str | None, fmt: str = "csv", overwrite: b
     if fmt == "csv" and wf.count > CSV_MAX_POINTS:
         raise ScopeError(f"{wf.count} points is too many for CSV (limit {CSV_MAX_POINTS}); use format 'npy'")
     meta = wf.metadata()  # raises for an empty record, before anything is written
-    out = resolve_output(path, f"waveform-{wf.source}", fmt, overwrite)
-    if out.suffix.lower() == ".json":
-        raise ScopeError("the data file may not end in .json: that is the metadata file's name")
-    side = out.with_name(out.name + ".json")
-    if os.path.lexists(side) and (side.is_symlink() or not overwrite):
-        raise ScopeError(f"{side} already exists" + ("" if overwrite else " (pass overwrite=true to replace it)"))
+    out, side = check_waveform_output(path, f"waveform-{wf.source}", fmt, overwrite)
     meta["data_file"] = out.name
     meta["data_format"] = fmt
 

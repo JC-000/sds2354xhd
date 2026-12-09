@@ -141,6 +141,12 @@ request timed out is lost); if it answers, the scope was busy or the query was
 unknown, and the stream is back in step. A setter whose confirming read gets no
 reply says the setting may or may not have been applied.
 
+**Just after power-on (observed once, 2026-12-09).** The unit appears on USB (the host lists it) before it answers. A `:TRIG:STAT?` sent about 5 s after the unit
+re-appeared on USB got no reply and `-200` was logged (the log shows the failure at 11:15:01, a call that took 5.38 s in all; the "about 5 s after the unit re-appeared" is the
+session's own account of the launch, not in the log), so the driver reported "probably hung" and sent nothing more; the unit was fine once it had finished booting (a health
+check at 11:34:48 was clean, and the owner confirmed it had booted). The driver does not retry, and its error text does not mention booting: a missed reply
+on a unit that was just powered on is told apart from a hang only by waiting until the trace is on the screen and trying again.
+
 ## Reply shapes
 
 - Floats: `1.00E-06`. Keywords in mixed case: `NORMal`, `RISing`, `ONEMeg`,
@@ -265,9 +271,12 @@ committed, read at 03:26), against values set at 22:11:04:
 - **No IEEE power-on bit seen:** the first `*ESR?` after boot read 0 (did not
   show bit 7; one observation). The scope came up `Auto`
   with the CH1 trace and an empty error queue.
-- Only the forced variant was run (one observation). Nothing is known about a
-  normal shutdown from this. Channel and trigger settings were already at a
+- Only the forced variant was run (one observation). Channel and trigger settings were already at a
   defaults-like baseline, so whether those persist was not tested by this run.
+- **A normal shutdown and power-on (observed 2026-12-09, owner at the bench):** the settings set that morning, 200 us/div, CH1 at 1 V/div and a trigger level of
+  1.5 V, were still set after it (`sds_status` at 11:08:42: timebase 0.0002, CH1 scale 1.0, level 1.5), and the clock was right. The acquisition came back with a trace
+  (status `Trig'd`). Whether the `*ESE` and `:WAV:` pointers survive a normal shutdown was not read. Twice (11:07, and one before 11:15:01, the call that met the boot; the settings were read back at 11:34:52); a third power cycle preceded 11:59:49 (not read back by a
+  status call); one unit.
 - The `*ESE` and `:WAV:` pointers set before the hang were therefore not kept
   across it; the driver's leftover record is what tells a later session that
   an earlier one did not end cleanly.
@@ -314,7 +323,9 @@ is off is not selected again when the pointers are restored.
 
 ## Waveform read sequence
 
-0. The channel must be on (checked first, before any `:WAV:SOUR` is sent).
+0. The channel must be on (checked first, before any `:WAV:SOUR` is sent). Then the trigger status (and, if not stopped, the mode) is read: a running AUTO or
+   NORMal acquisition is STOPPED before anything below is sent and set running again at the end, and any other running state is refused. No `:WAV:` command
+   goes to a running acquisition (see "Dead acquisition", "Fetch policy").
 1. Remember `:WAV:SOUR?`, `:WIDT?`, `:STAR?`, `:POIN?`, `:INT?`, `:BYT?`
    (restored afterwards, except a source that is off).
 2. `:ACQ:POIN?` gives the record length, `:WAV:MAXP?` the per-read limit
@@ -331,6 +342,11 @@ is off is not selected again when the pointers are restored.
    (guide EN11G p.759). `dt` = data interval / `:ACQ:SRAT?`, not the float32
    preamble interval (which drifts by 0.57 sample over 20 Mpts); a disagreement
    above 0.1 % is reported as a warning.
+7. BYTE against WORD of the same stopped record (observed 2026-12-09, 1 kHz square wave, 1 V/div, probe factor 10, 20000 points at start 1990000, both widths read
+   with the acquisition stopped and no run in between): the mean of BYTE minus the mean of WORD was -14.2 mV (BYTE 1.6127 V, WORD 1.6269 V) and -15.6 mV (1.6120 V
+   against 1.6276 V); a third pair with a run between the reads (not the same record) gave -12.3 mV. One BYTE step is 33.3 mV (1/30 V at 1 V/div). A mean BYTE value
+   below the WORD value by about half a step is what BYTE being the truncated high byte of the 12-bit sample would give (the descriptor and the WORD data fit this:
+   12-bit values left-aligned in 16 bits). That is an observation with these numbers, not a specification.
 
 ## Measured on hardware (first live session)
 
@@ -345,6 +361,9 @@ on C1. Every setter was read back and restored; the final state matched the foun
 - **Probe ratio:** `:CHANn:PROB VALue,10` and `VAL,10` accepted (read back `1.00E+01`),
   `DEFault` accepted (`1.00E+00`), the **bare number is rejected** (`-224`, "Illegal
   parameter value", no hang). With a 10x probe the scale and offset read back 10x.
+- **A probe with a sense pin sets the channel by itself (observed 2026-12-09):** connecting a stock probe to CH1 made the unit show "probe connected: channel 1" (owner's
+  report) and set the probe factor to 10 and the scale to 10 V/div with no command from the driver. The next `sds_set_channel` at 10:59:33 read back probe 10.0 and was given
+  1 V/div. So the channel settings read at the start of a session may differ from what the session left, whenever a probe is plugged in or out; read state first.
 - **Timebase:** scale, delay, `:TIM:REF:POS` (changes the delay readout), `:TIM:WIND`,
   `:TIM:WIND:SCAL` and `:TIM:WIND:DEL` accepted. A scale write was **silently ignored** (no
   error) twice in a row right after autoset, and once at the start of an unrelated session;
@@ -490,6 +509,9 @@ did no harm).
   read-back and a note when it differs from the request.
 - Setters verified live (before the hang): PULSe polarity, limit, tupper, level, coupling, nreject; SLOPe slope,
   limit, tupper, tlower, hlevel, llevel. Everything else is listed as unverified in docs/surface-status.md.
+- **The edge trigger level is clamped by the unit (observed once, 2026-12-09):** with CH1 at 1 V/div, 0 V offset and a probe factor of 10, in NORMal mode,
+  a level of 5.0 V read back 4.1 V (11:01:09); 1.5 V read back 1.5 V. The tool returns the read-back, so the result shows the clamp; the rule behind 4.1 V was not
+  investigated.
 
 ## Implemented from the guide, not yet verified on hardware (status table: docs/surface-status.md)
 
@@ -699,7 +721,9 @@ trigger-mode calls went through the typed driver methods.
 | driver `:TRIG:MODE AUTO` from FTRIG/`FStop` (the status read the setter itself returns, before the run above) | AUTO | `Arm` |
 
 - Distinct strings seen: `Auto`, `Stop`, `Ready`, `Arm`, `FStop`. `Trig'd` and `Roll` (in the guide) were not seen: with no signal nothing triggered, and no roll
-  timebase was tried.
+  timebase was tried. **Update 2026-12-09: `Trig'd` has now been seen**, for the first time, with a real signal (a probe on the 1 kHz probe-compensation
+  output, AUTO, 200 us/div): the first read of it was 10:59:33, and a running unit with a signal read `Trig'd` on the status calls and the trigger waits that day (the driver's own acquisition check gave the
+  verdict "unknown" with the counter flat at 48 on those runs). `Roll` was still not seen.
 - `Arm` and `Ready` can be one-read transients. `Arm` was the first read after a run in NORMal, after `single()` and after a forced trigger; `Ready` was the first
   read after a run in AUTO, before `Auto` took over. In the same session `Arm` was also the status in proof-of-life reads taken moments after a run in
   AUTO (during the offset sweeps). A single status read right after an action therefore does not identify the settled state.
@@ -713,7 +737,7 @@ trigger-mode calls went through the typed driver methods.
 - **`:TRIG:RUN` while already running** (AUTO, 9644 on the counter, status `Auto`): no error, status still `Auto` at the end, error queue empty. The counter read 9644 from
   0.1 s on; after a stop and run it reads 0 or low at first (see "Dead acquisition"), so this run did not reset the counter as a stop-and-run does. Whether it restarted the
   acquisition in any other sense is not shown.
-- Not tested here: `Trig'd` with a real signal, the Run/Stop key while running, any key while NORMal is waiting for a trigger.
+- Not tested here: the Run/Stop key while running, any key while NORMal is waiting for a trigger. (`Trig'd` with a real signal was seen on 2026-12-09, above.)
 
 ## Self-calibration (observed)
 
@@ -776,11 +800,71 @@ calibration equalled those measured before the move (docs/function-check/part-a-
 For about five hours the unit looked normal to every status the driver read, yet acquired nothing:
 - `:TRIG:STAT?` read `Auto`, and `Arm` after a stop/run; `:ACQ:SRAT?` and `:ACQ:POIN?` were normal; settings were accepted and read back; the error queue was empty.
 - The screen showed no trace, and `:ACQuire:NUMAcq?` was flat (48 on one read series, 0 after a run, 0 for hours).
-- It survived `:RECall:FDEFault` and `*RST`; it was not caused by the self-calibration (it began earlier), and the cause is UNKNOWN.
+- It survived `:RECall:FDEFault` and `*RST`; it was not caused by the self-calibration (it began earlier). The cause was unknown then; a fetch of a RUNNING
+  acquisition is the reproduced cause on 2026-12-09 (below), one unit.
 - A forced trigger never completed (the status did not go on to `FStop`).
 - **A hard power cycle cleared it.** The owner power-cycled the unit the next morning (2026-12-08): the acquisition was back, with a trace on
   the screen, trigger status `Auto`, factory defaults and the remote lock off. `*RST` and the factory default had not cleared it, so the only
-  known cure is a power cycle. One observation; the cause is still unknown.
+  known cure is a power cycle. One observation.
+
+### Reproduced cause: a waveform fetch of a running acquisition (observed 2026-12-09, 4 of 4)
+
+Scope of the finding: one unit, one firmware, one signal (a probe on the 1 kHz probe-compensation output, 0 to 3 V square), one timebase (200 us/div),
+20M depth with a 4M-point record, AUTO edge trigger on C1, everything through the real MCP server (live log, not committed).
+- **The sequence.** A single-page waveform fetch (20000 points, BYTE) of a RUNNING acquisition left the unit apparently fine: the trigger status read `Trig'd`
+  (in cases 2 and 3 below a status read or a trigger wait right after the fetch also read `Trig'd`; the driver's own acquisition check never passed that day: its verdict was "unknown"). The NEXT stop followed by a run never
+  acquired again: the trigger status read `Arm` and stayed there, `:ACQ:NUMACq?` read 0 (three reads over 6.3 s at the first occurrence, 11:00:52), the
+  screenshot showed no trace, a single read `Ready` for 3 s and never `Stop` (11:00:59), and a forced trigger left the status at `Arm` (11:01:09; that
+  test ran in NORMal mode with the trigger level read back as 4.1 V, above the 3.3 V maximum of the signal, so it is a weak test). The owner reported that the
+  front-panel Run/Stop key toggled `Stop`/`Arm` without a trace and that a timebase change at the panel did not revive it (owner's report, not in the log).
+  Only a power cycle (a normal one was enough) cured it. This is the dead-acquisition state of 2026-12-07 above.
+- **Reproduced 4 of 4** (the run that followed each running fetch read `Arm`; the check for a trigger found none after 5 s in case 2, 7 s in case 3 and 6 s in case 4, and
+  the counter read 0 for 6.3 s in case 1):
+  1. 10:59:37 running fetch; 10:59:59 stop; three stopped fetches; 11:00:06 run: dead.
+  2. 11:09:27 running fetch; 11:09:32 stop; 11:09:52 run: dead.
+  3. Fresh boot: 11:34:53 running fetch (the status before it read `Trig'd`, and the unit still read alive after it), stop, run: dead (a health check and an error read, then a status read, preceded it in that run; nothing else).
+  4. Fresh boot: 11:59:49 `:SYSTem:REMote?` read OFF; running fetch; 11:59:50 `:SYSTem:REMote?` read ON while a trigger wait still read `Trig'd`; `sds_release_panel` released it (read back
+     OFF); 11:59:51 stop, run: `Arm`, no trigger after 6 s (11:59:57): dead.
+- **Controls that stayed alive, 8 of 8** (each followed by a run and a check that read `Trig'd`): stop then run; stop, 20000 points BYTE at start 0,
+  run; the same at start 1990000; stop, WORD 20000 points at start 1990000, run; stop, the full 4M record BYTE in pages (about 6 s), run; and the whole sequence of
+  the first occurrence (stop, three stopped fetches, run) preceded by a screenshot (7 with stopped fetches
+  between the stop and the run: 11:08:44, 11:08:45, 11:08:46, 11:08:47-53, 11:09:16-24, 12:06:55-56 and 12:07:50-12:08:21, the last two after the
+  fourth power cycle with two channels on, 1 GSa/s and a 2M-point record; and 1 stop then run with no fetch, 11:08:43). `sds_measure` (it switches measurements on and off) and screenshots while
+  running were followed by acquisition checks and are not the cause (case 3 contained neither).
+- **Every control was made as SEPARATE tool calls** (stop, fetch and run each in a session of their own, each with its own sync, the stop at least 0.2 s before the first
+  `:WAV:` command). The driver's own stop, read and run inside ONE call, milliseconds apart, has NOT been run on the unit yet; whether the unit treats that the same is not known.
+- **The 2026-12-07 batch** that preceded the first dead state also contained fetches while running (100 points, twice). The memory-depth change that was
+  blamed then was not part of the 2026-12-09 runs, so it is not needed to produce the state.
+- **Not known:** which command inside the running fetch does it. `:WAV:DATA?` is the suspect; the source, start, point and width setters and `:WAV:PRE?` were not
+  separated from it (the finding is "a waveform fetch", not one command). Not known either: whether it happens at other timebases or depths, or with no signal on the input
+  (the 2026-12-07 batch had open inputs and was followed by the dead state, but several other things were in it); whether a running fetch that is NOT followed by a stop
+  is harmless for good (the unit looked fine after it in all four cases); and whether the lock comes on with every running fetch (read once).
+- **The remote lock.** A running fetch switched it on: on a fresh boot `:SYSTem:REMote?` read OFF just before a running
+  fetch and ON just after it, with the unit still triggering (11:59:49-11:59:50, case 4; nothing the driver sends sets it; one reading each side).
+  A screenshot taken after the first running fetch of case 1, while the unit still triggered, already showed the red "Remote" label (screenshot,
+  not the log), and the owner saw the red label at the shutdown after case 2. In the dead state it read ON after case 3 (11:36:04) but OFF in
+  case 1 (11:00:52 and 11:01:18, after a stop, three stopped fetches and a run); what switched it off there is not known. Releasing it does not
+  help: released BEFORE the stop and run (case 4, 11:59:50) the unit still died; released in the dead state (11:36:04) it did not revive it
+  (stop, run: `Arm`, 11:36:09). So the lock and the red label are a tell-tale of the running fetch, seen before the unit dies, not the mechanism.
+  On 2026-12-07/08 the lock read ON in the dead state (22:31) and the owner saw the label for hours.
+- **Recovery attempts in the dead state that did NOT cure it** (12:02-12:04, 2026-12-09), each one observation: run; timebase 500 us/div and back over USB; memory depth 2M and
+  back to 20M; acquisition type PEAK and back; CH2 on and off; auto setup, which still chose 0.5 V/div, offset -1.52 V, level 1.52 V and 500 us/div for the 0-3 V square wave,
+  so the input and trigger path still saw the signal. Earlier the same day: lock release, single, forced trigger and trigger mode changes; and, by the owner's report (not in the
+  log), the panel Run/Stop key and a timebase knob change. The owner also reported that the display kept redrawing as settings changed and the clock kept running.
+- **A fetch attempted in the dead state failed** with a non-finite horizontal interval in the preamble (12:02:38): `:WAV:PRE?` was answered, but the descriptor
+  had no finite sample interval. The driver reports that error with the "NOT ACQUIRING" finding attached when the fetch itself found the unit running and the acquisition check said NOT
+  ACQUIRING (the fake does the same in its dead state); a fetch after an explicit stop, as at 12:02:38 (stop, then the fetch), gets the bare error.
+- **The counter right after it is switched on** (live unit, healthy, 12:07-12:08), two switch-ons: `sds_counter` returned 0.0 at once and 0.3 s later (12:07:01); and 0.0 at once
+  and 1000.0 about 2.3 s later (12:07:19-21). The tool now waits for it (below).
+- **Two channels on** (12:06-12:08): 1 GSa/s, 2M points at 200 us/div, the memory depth read 10M; a second sense-pin probe set CH2 to probe 10 as well.
+- **Signals on the real unit** (12:07:55-12:08:15, committed driver 0e55895, observed in the live session, not in the MCP log; the logged sessions in and after that window are at 12:08:01 and 12:08:19-12:08:22), during a full-record fetch of a STOPPED 2M-point record with stdin left open: MCP server SIGINT -> the error reply was delivered,
+  exit status 130 about 0.5 s after the signal; MCP server SIGTERM -> 143 after about 0.45 s; CLI SIGINT -> 130 and CLI SIGTERM -> 143 within about 0.01 s. The next session synced by
+  the `*ESE` route with an empty error queue, the leftover record showed the interrupted sessions and the `:WAV:` pointers left, the next fetch restored the pointers, and a
+  run then read `Arm` (12:08:21) and the liveness check a moment later read `Trig'd` (12:08:22).
+- **What the driver does about it.** No driver path sends a waveform command, or the pointer restore, to an acquisition that does not read stopped at that moment, and none sends
+  a run unless the unit reads stopped right before it (a restart inside the window between a status read and the command after it is not caught, below): the status and trigger mode are read first, a running AUTO or NORMal acquisition is stopped, the stop is confirmed by a status read, the fetch is made (any page
+  count) and the acquisition is set running again, and every other running state is refused before anything is sent (below). Whether that is enough rests on the finding above:
+  the driver's own stop, read and run inside one call was not tried on the unit (the fix is tested offline against a fake that models the finding, including the lock).
 
 The driver now checks the one reading that showed it, with the following caution. `:ACQ:NUMACq?` read 9644 on a live unit in the mapping scan and
 `:HISTory:FRAMe?` read 9644 hours later: the counter may SATURATE at the history-frame capacity, so a healthy, long-running unit may read flat at a
@@ -794,6 +878,10 @@ Observed on 2026-12-08, healthy unit, running in AUTO, 20M depth, open inputs (t
   (points = rate x window: about 20k at 1 us/div, 100k at 5 us/div). Two points do not fix a law, but they show that 9644 is not one fixed cap. The values
   are consistent with a cap that scales inversely with the record length, as a history-capacity explanation would; `:HISTory:FRAMe?` was not read at these
   timebases, so that is not tested.
+- **A third point (2026-12-09, healthy unit with a 1 kHz signal, AUTO, 200 us/div, 20M depth, 4M-point record):** `:ACQ:NUMACq?` read 48 on both reads of each of
+  two acquisition checks (0.3 s apart, 11:08:42 and 11:34:52, the unit running and `Trig'd`). 9644 x 20000 / 4 000 000 = 48.2, so three points (20k points: 9644,
+  100k: 1964, 4M: 48) fit a cap inversely proportional to the record length; three timebases of one unit with two reads at the last do not make a law. A flat 48 was
+  also read on 2026-12-07 in the state first called dead (above); the record length then is not written down, so whether that 48 was this cap is open.
 - It climbs after a restart: a read pair at 1 us/div just after the timebase was set back from 5 us/div read 2319 then 8702. Other pairs were taken right after a driver
   fetch (stop, then run) in the offset sweeps, which ran at 5 us/div: they read `0` then 1964 (the first read after a restart can be 0), or `0` then 1837, `0` then 1861,
   1413 then 1964 (non-zero but below the flat value). One pair, 1964 then 1913, is a fall from the flat value, a reset, which `acquisition_liveness` reads as `unknown`.
@@ -813,9 +901,44 @@ when it is false, the numbers are still returned) and at the top level of the `s
 `--no-acquisition-check` (CLI) skips it. `:ACQ:NUMACq?` is a read-only field of the acquisition settings, so it has no entry in the setter status table. It is
 a detector, not a cure: what to do about a dead acquisition is for the person at the instrument.
 
-Fetch policy that came with it: a multi-page fetch of a RUNNING acquisition stops it for the read and sets it running again (pages of a running acquisition can
-come from different acquisitions); a single-page fetch goes ahead with a note; the stop and the later run happen only in AUTO and NORMal trigger mode (a SINGle trigger would turn into continuous running), and `:TRIG:RUN` is never sent after a missed reply or a transport error, nor after an interrupt (Ctrl-C or `SystemExit` in the middle of the fetch: nothing is sent after it, neither the pointer restore nor the `*ESE` put-back of a sentinel exchange it fell into, the acquisition may be left stopped, and the `Scope` object refuses further commands until `sync()`; docs/safety.md, "Interrupts"); if the stop itself is reported rejected the run is still sent, because the stop may have taken effect (what the unit does with `:TRIG:RUN` while running: measured on 2026-12-08 in AUTO, no error and the status stayed `Auto`, see "`:TRIG:STAT?` vocabulary and run control"; the counter stayed at its flat value, so that run did not reset it the way a stop and run does); a fetch of a running acquisition within 5 s of a memory-depth change (recorded in
-the shared state, so it holds across one-shot calls) is refused. The change is recorded in the driver's one write choke point for `:ACQ:MDEP`, `:ACQ:MMANagement`, a channel switch
-(the depth set depends on the channels that are on), `*RST` and `:RECall...`, whoever sends it (typed setter or raw write); a change made at the FRONT PANEL cannot be seen, so the rule does not cover it. The last rule is a precaution, not a finding: the unit was last seen acquiring just before a batch
-(timebase, depth 2M, a 100-point fetch while running, depth 20M, another fetch, timebase) and was found not acquiring seconds later. The cause is unknown; revise the
-rule when it is (`RUNNING_FETCH_AFTER_DEPTH_S` in scope.py).
+Fetch policy that came with it (rewritten 2026-12-09, after the reproduced cause above): **no waveform command is sent to a running acquisition**, for any page
+count. The status (`:TRIG:STAT?`) and, if it is running, the trigger mode (`:TRIG:MODE?`) are read first. **Fail closed:** only a status the driver knows leads anywhere
+(stopped: `Stop`, `FStop`; running: `Auto`, `Trig'd`, `Ready`, `Arm`, `Roll`); an empty reply, a garbled one or an uncatalogued word is refused with nothing waveform-related
+sent, nothing stopped and no run. Then:
+- already stopped (`Stop` or `FStop`): fetch and leave it stopped, as before; the driver sends neither stop nor run;
+- running in AUTO or NORMal mode (and not `Roll`): the driver writes its stop to the leftover record, sends `:TRIG:STOP`, **reads `:TRIG:STAT?` and goes on only if it reads
+  `Stop` or `FStop`**, reads (pointer queries, setters, `:WAV:PRE?`, `:WAV:DATA?`), restores the pointers and sends `:TRIG:RUN`; the result's `notes` say that the acquisition was stopped for
+  the read and, from what happened, whether it was set running again. After the run in AUTO the status is polled for up to 2 s and the result says whether it reached `Auto` or
+  `Trig'd`; if it stays `Arm` the result carries a warning that the acquisition has not been seen to restart: that is how the dead state above looked on this unit at 200 us/div, and at a slow
+  timebase `Arm` can simply mean that the next acquisition is still filling (inferred, not observed); no retry, no second run.
+  Wire order for a running AUTO fetch after the round-31 fixes: `:CHAN<n>:SWIT?`, `:TRIG:STAT?`, `:TRIG:MODE?`, `:ACQ:SEQ?`, the acquisition-liveness check (`:TRIG:STAT?`, `:TRIG:MODE?`,
+  `:TIM:SCAL?`, `:ACQ:SEQ?`, `:ACQ:TYPE?`, `:ACQ:MODE?`, `:ACQ:MDEP?`, `:FUNC1?`, `:HISTory?`, `:ACQ:NUMACq?` twice; none is `:WAV:`; skipped with
+  `check_acquisition=false`), `:TRIG:STOP` and its `:SYST:ERR?`, `:TRIG:STAT?` (must read stopped), the six `:WAV:<pointer>?` queries, `:CHAN<n>:SWIT?`, `:ACQ:POIN?`, `:TRIG:STAT?`, `:WAV:MAXP?`, `:ACQ:SRAT?`,
+  `:TRIG:STAT?`, the `:WAV:` setters (`SOUR`, `WIDT`, `INT`, `STAR`, `POIN`, each followed by `:SYST:ERR?`), `:TRIG:STAT?`, `:WAV:PRE?`, then per page `:TRIG:STAT?`, (from the second page) `:WAV:STAR`/`:WAV:POIN` and their
+  `:SYST:ERR?`, and `:WAV:DATA?`, then `:TIM:DEL?`, `:TIM:SCAL?`, `:TRIG:STAT?` (must read stopped, or neither the restore nor the run goes out), the pointer restore and its `:SYST:ERR?`, `:TRIG:RUN` and its `:SYST:ERR?`, then `:TRIG:STAT?` (up to about 2 s). Not even
+  a pointer query goes out before the stop, because which `:WAV:` command does the damage is not known;
+- any other running state (SINGle armed and waiting, forced trigger, roll; anything that is not AUTO or NORMal): refused before anything waveform-related, and before
+  any stop, with the reason and the way out (stop it first, or wait for the single acquisition to complete). A plain run would not put such a state back, which was the
+  reason the multi-page path never stopped them either. **Sequence mode** (`:ACQ:SEQ?` ON) while running is refused the same way, worded as untested: a stop and run in the middle
+  of a sequence capture restarts it and cannot be shown to restore it as it was;
+- **a status that no longer reads stopped.** The status is read again immediately before the first `:WAV:` command, before `:WAV:MAXP?`, before the pointer settings, before `:WAV:PRE?`, before each
+  `:WAV:DATA?` page and at the top of the restore after the fetch (after the last page of any fetch, and after any error that reaches the restore). If it does not read `Stop` or `FStop` (the driver's stop did not take, or the acquisition was restarted with the front panel, a mode key or another client), the fetch is
+  abandoned before that command: nothing more of `:WAV:` is sent (the pointer restore is `:WAV:` too, so it is not sent) and no run is sent, and the error or the result says what was read and what was left (at the restore: the pointers are left as the read set them and the acquisition as the unit has it). **The window
+  that remains** is the exchanges between a status read and the command after it (a key press between the read of the status and the arrival of `:WAV:DATA?` is not caught: the `:WAV:STAR`/`:WAV:POIN` writes and their error-queue reads of a later page, then the
+  data query itself, milliseconds; and a restart during the transfer of a page, which takes up to about 1 s for a 1M-point page, is caught only at the next page's check, or at the restore's check after the last page). The raw path (typed `WAVeform:` queries and sets, any spelling) reads the status first
+  and refuses unless it reads stopped.
+- `stop_first` still means "stop, then read, and leave it stopped"; the same status read after its stop applies.
+- `:TRIG:RUN` is never sent after a missed reply or a transport error, nor after an interrupt (Ctrl-C or `SystemExit` in the middle of the fetch: nothing is sent
+  after it, neither the pointer restore nor the `*ESE` put-back of a sentinel exchange it fell into, the acquisition may be left stopped, and the `Scope` object
+  refuses further commands until `sync()`; docs/safety.md, "Interrupts"); if the stop itself is reported rejected the restore and the run are still tried, because the stop may have taken
+  effect, but only if the status read at the restore reads stopped (otherwise neither is sent and the result says what was read) (what the unit does with `:TRIG:RUN` while running: measured on 2026-12-08 in AUTO, no error and the status stayed `Auto`, see "`:TRIG:STAT?` vocabulary and run control").
+- **The 5 s rule after a memory-depth change is gone.** It refused a fetch of a RUNNING acquisition within 5 s of a depth change (`RUNNING_FETCH_AFTER_DEPTH_S`, with
+  the shared "depth changed at" record and the write-side recognition of depth changes); its only reason was the suspicion that the 2026-12-07 batch (timebase, depth 2M, a
+  100-point fetch while running, depth 20M, another fetch, timebase) died of the depth changes. The 2026-12-09 runs produced the state with no depth change at all, and
+  with no running fetch there is nothing left for the rule to guard, so it was removed (the settle check that waits for the sample rate and point count to agree after a
+  change, a different matter, stays). The 2026-12-07 batch is now explained by the fetches it contained, as far as one unit tells.
+- **What a fetch of a running acquisition costs:** the acquisition restarts (the counter and any averaging start over, and in NORMal trigger mode there is a blind window for the length
+  of the read: 6 to 7 s for 4M points). Reading several times from one frozen record is `stop_first=true` plus an explicit `sds_control run` afterwards.
+- Limits of all this: it is derived from one unit, one firmware, one signal and one timebase, and from a fake that models the finding. The controls were separate calls; the driver's
+  own stop, read and run inside one session, milliseconds apart, was not tried on the unit. The fix itself was not run on the unit.
+
