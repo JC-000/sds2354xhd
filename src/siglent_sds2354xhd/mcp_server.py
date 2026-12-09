@@ -418,7 +418,8 @@ async def sds_trigger_config(
     fields of the type in force are queried). Giving `type` selects it first. Sources must be channels that
     are on. Returns the settings read back, with notes where the scope clipped or ignored a value (for
     example pulse times depend on the limit mode). Only settings verified on this unit can be changed; the
-    list-valued pattern input and delay source setters hung the instrument and are never sent."""
+    list-valued pattern input setter hung the instrument; the delay source setter takes the same list, was
+    never sent, and is denied by analogy. Neither is ever sent."""
     return await _run(lambda s: s.trigger_config(type=type, settings=settings, frequency=frequency))
 
 

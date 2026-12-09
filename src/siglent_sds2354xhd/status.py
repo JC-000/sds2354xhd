@@ -42,7 +42,7 @@ KNOWN_HANG: dict[tuple[str, str], str] = {
         "L/X/H values on a 4-channel unit with no logic probe; the front panel stayed responsive): never sent"),
     ("trigger.delay", "source"): (
         "this is the same list-valued X/L/H setter as :TRIGger:PATTern:INPut, which hung the instrument's USB "
-        "writes; it is never sent"),
+        "writes; it was never sent as a set and is denied by analogy with that setter"),
 }
 
 # One-off (non-group) commands. id -> (status, note). `withheld`: never sendable, by any tool, raw path or live-test switch
@@ -197,7 +197,7 @@ a test keeps it in step. **verified**: sent live on this unit, read back, health
 writing back the value the setting already had; other values are accepted, but the result's read-back / `applied` flag is the safety net and the
 first use of a new value carries a caution. `(index 1 only)`: decode bus 1 / math F1 only. **unverified**:
 implemented from the programming guide, refused by every tool and raw path until verified. **known-hang**:
-hung the instrument, never sent.
+hung the instrument, or is the same setter as one that did (see the note); never sent.
 
 """
 

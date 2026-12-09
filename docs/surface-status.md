@@ -5,7 +5,7 @@ a test keeps it in step. **verified**: sent live on this unit, read back, health
 writing back the value the setting already had; other values are accepted, but the result's read-back / `applied` flag is the safety net and the
 first use of a new value carries a caution. `(index 1 only)`: decode bus 1 / math F1 only. **unverified**:
 implemented from the programming guide, refused by every tool and raw path until verified. **known-hang**:
-hung the instrument, never sent.
+hung the instrument, or is the same setter as one that did (see the note); never sent.
 
 | Group | Setting | Status | Note |
 |---|---|---|---|

@@ -10,7 +10,10 @@ Two runs are reported. The main text and the first appendix describe the run of
 2026-12-07, before any self-calibration. The unit was self-calibrated that
 evening, and the analog checks were repeated on 2026-12-08: see "Re-run after
 self-calibration" and the second appendix. Statements in the main text that the
-re-run changes carry a note pointing there.
+re-run changes carry a note pointing there. Later the same day (2026-12-08) two
+follow-up measurements were made on the warm unit, a repeat of the offset steps
+and a second self-calibration: see "Follow-ups on 2026-12-08". They cover only
+the offset-step slopes (at 2, 5 and 10 V/div), not the rest of part A.
 
 ## Method
 
@@ -47,7 +50,9 @@ setting, channel combination, acquisition type and trigger test.
 - The offset DAC is linear with the right sign: all 16 fitted slopes are
   0.998-1.005, and the largest error at any step is 0.37 of the limit.
   (Before calibration. After it the slopes at 5 V/div are 0.991-1.003 and the
-  largest error is 0.62 of the limit: see "Re-run after self-calibration".)
+  largest error is 0.62 of the limit: see "Re-run after self-calibration". After a
+  second calibration, on a warm healthy unit, the 5 V/div slopes were 0.998-1.002
+  and the largest error 0.17 of the limit: see "Follow-ups on 2026-12-08".)
 - No missing or stuck codes, clipping or spikes in 112 records. The only tonal
   feature is a small interleaving spur at fs/4, the same on all channels.
 - The instrument never hung, timed out or queued an unexpected error.
@@ -70,7 +75,9 @@ Weak points, none disqualifying:
   0.85 % on CH4 (CH2: 0.3 % more).
   The largest resulting error is 0.62 of the limit (CH4 at -20 V offset), so
   it is in spec, but it was not there the day before. The cause is not
-  established: see "Re-run after self-calibration".
+  established: see "Re-run after self-calibration". It did not go away with
+  warm-up (7 h) and a second calibration moved it back towards the earlier values: see "Follow-ups on
+  2026-12-08".
 
 **This part cannot show the front end is undamaged where a shipping injury
 matters most: gain, attenuator accuracy, bandwidth, input impedance,
@@ -323,7 +330,7 @@ cold unit against a warm one. Nothing here separates them.
 
 - Offset steps at 10 V/div and at 2 V/div. They were not part of the first run
   either, so there is no before or after for the two ranges next to the one
-  that changed.
+  that changed. (They were measured later: see "Follow-ups on 2026-12-08".)
 - Channel combinations and memory depths, acquisition types, full-record
   fetches, the timebase table, trigger modes and sources, DVM, counter and
   simple measurements, and the 200 ms records.
@@ -335,11 +342,136 @@ cold unit against a warm one. Nothing here separates them.
 
 1. Repeat the 5 V/div offset steps on the unit after at least 30 minutes of
    warm-up. This costs nothing and tells a warm-up effect from a calibration
-   effect.
-2. Measure the offset steps at 2 V/div and 10 V/div.
+   effect. (Done 2026-12-08, after more than 7 h: not a warm-up effect.)
+2. Measure the offset steps at 2 V/div and 10 V/div. (Done 2026-12-08, with
+   no baseline from before the first calibration.)
 3. Consider a second self-calibration on the healthy, warmed-up unit, then
-   repeat the offset steps to see whether the slope moves.
+   repeat the offset steps to see whether the slope moves. (Done 2026-12-08:
+   it moved.)
 4. Part B remains the real test of the 5 V/div range: DC gain with a signal.
+
+## Follow-ups on 2026-12-08
+
+Both follow-ups used the typed driver methods with all inputs open, one
+operation at a time, and the same offset-step method as above: per channel, seven
+offset settings (-20, -15, -5, 0, +5, +15, +20 V at 5 V/div; -8 to +8 V at
+2 V/div; -40 to +40 V at 10 V/div), a stop-first WORD fetch at each, and a fit of
+the trace position against the setting (the mean code converted to divisions).
+With the inputs open, the slopes do not show absolute gain. Each follow-up ran to its
+end with no stop rule firing, the error queue empty at every check and the
+settings back at the follow-up's baseline afterwards.
+
+### Warm re-run: the slope change is not warm-up
+
+Run 7 h 17 min after the unit's last power-on (the owner's time, read as 437
+minutes before the first run), and again at 439 and 441 minutes, so three 5 V/div
+runs over about 4 minutes. The unit had been on continuously since the power cycle
+of the morning.
+
+| Channel | Slopes at 5 V/div, warm, runs 1 / 2 / 3 | Cold runs of the re-run above |
+|---|---|---|
+| CH1 | 0.9973 / 0.9973 / 0.9973 | 0.9974 / 0.9972 / 0.9978 |
+| CH2 | 1.0023 / 1.0027 / 1.0027 | 1.0030 / 1.0028 / 1.0031 |
+| CH3 | 0.9944 / 0.9944 / 0.9943 | 0.9947 / 0.9946 / 0.9944 |
+| CH4 | 0.9916 / 0.9918 / 0.9918 | 0.9917 / 0.9917 / 0.9914 |
+
+- The warm slopes are within 0.001 of the cold ones on every channel, so the
+  change that appeared after the first calibration was still there after more than
+  7 hours of power. The run's own verdict, decided on CH3 and CH4, was
+  "not warm-up". It says the slope does not come back with warm-up within that time;
+  it does not say the calibration caused it (the `*RST`, the factory-default
+  recall, the power cycle, 17 hours and a script difference that was not
+  audited all lay between the two reference runs).
+- Neighbouring ranges, two single passes each, no baseline from before the first
+  calibration:
+
+| Channel | 2 V/div, pass A / B | 10 V/div, pass A / B |
+|---|---|---|
+| CH1 | 1.0018 / 1.0017 | 0.9999 / 1.0000 |
+| CH2 | 1.0027 / 1.0026 | 1.0013 / 1.0012 |
+| CH3 | 0.9941 / 0.9942 | 0.9931 / 0.9930 |
+| CH4 | 0.9933 / 0.9930 | 0.9912 / 0.9917 |
+
+CH3 and CH4 are low by 0.6 to 0.7 % at 2 V/div and 0.7 to 0.9 % at 10 V/div
+(they are also low at 5 V/div), and below the slopes of 0.9980-1.0047 seen at
+2 mV, 50 mV and 1 V/div before the first calibration (after it the same three
+ranges read 1.0001-1.0043, and CH1 at 10 V/div, 0.9999, is just outside that
+band). CH1 and CH2 are within the 0.9980-1.0047 band at 2 and 10 V/div.
+Without a baseline this does not say whether these two ranges were different
+before the first calibration.
+
+### Second self-calibration
+
+Sent on the warm unit (about 10.5 hours after power-on, acquisition running,
+trigger status `Auto`, counter flat at 9644, lock off), with every input and the
+probe-compensation output open. Before it the unit was moved about half a metre
+from other powered equipment, still on. The slopes measured just before the
+calibration (three 5 V/div runs at 632 to 635 minutes, one each at 2 and 10 V/div)
+equalled those of the warm re-run: the 5 V/div means differ by -0.0001, 0.0000,
++0.0001 and -0.0002 (CH1 to CH4), so the bench move did not change these slopes
+measurably. The calibration's duration, display and dialog are in
+`docs/protocol-notes.md`, "Self-calibration (observed)", second run: about 6
+minutes or less, one observation.
+
+Slopes, 5 V/div (mean of three runs each, except the 2026-12-07 column, which
+is one run) in the order of the four states of this unit:
+
+| Channel | Before the first calibration (2026-12-07) | After the first | Just before the second | After the second | After second minus original |
+|---|---|---|---|---|---|
+| CH1 | 1.0017 | 0.9975 | 0.9972 | 1.0014 | -0.0003 |
+| CH2 | 1.0010 | 1.0030 | 1.0026 | 0.9994 | -0.0016 |
+| CH3 | 1.0009 | 0.9946 | 0.9945 | 1.0018 | +0.0009 |
+| CH4 | 0.9998 | 0.9916 | 0.9915 | 0.9983 | -0.0015 |
+
+(The "after the first" column is the mean of the three cold runs in the re-run
+table above. The three runs after the second calibration agree within 0.0006 per
+channel, and the three before it within 0.0004.)
+
+Single runs at the two neighbouring ranges, before and after the second
+calibration, with no value from before the first:
+
+| Channel | 2 V/div before -> after | 10 V/div before -> after |
+|---|---|---|
+| CH1 | 1.0015 -> 1.0031 | 0.9997 -> 1.0007 |
+| CH2 | 1.0028 -> 0.9998 | 1.0010 -> 0.9982 |
+| CH3 | 0.9945 -> 1.0022 | 0.9933 -> 1.0009 |
+| CH4 | 0.9932 -> 0.9997 | 0.9911 -> 0.9980 |
+
+- **The run's own verdict: TOWARD_PRE**, decided on CH3 and CH4. CH3 and CH4
+  moved towards their pre-calibration values by more than the run-to-run
+  tolerance, CH3 back to within 0.0009 of its original value (the run labelled it
+  "back") and CH4 most of the way, to within 0.0015 (labelled "toward"). CH1 and
+  CH2, supporting only, moved the same way (CH1 back, CH2 toward). The run's
+  wording: the calibration changes this slope, and a calibration in the healthy
+  state is better than the one made in the dead state; whether a further
+  calibration or more time converges is not shown. ("Better" here means closer
+  to the 2026-12-07 values; there is no reference behind it, and the dead state
+  is not separated from the other differences, see below.)
+- At 2 V/div and 10 V/div all eight slopes also moved (by 0.0010 to 0.0077 in
+  size, CH3 and CH4 the most, each +0.0065 to +0.0077), in the same direction as at
+  5 V/div. These are single runs; the run called them supporting evidence only.
+- **Offset error.** Judged against the limit used above (+/-201 mV at 0 V offset,
+  +/-226 mV at +/-5 V, +/-276 mV at +/-15 V, +/-301 mV at +/-20 V), the worst
+  reported voltage of the open input at 5 V/div fell from +204.8 mV (CH4, -20 V
+  offset, 0.68 of the limit, in the three runs just before the second calibration;
+  the first re-run's worst was +187.5 mV, 0.62) to 51.5 mV after it (CH3, +20 V,
+  0.17 of the limit, in the three runs). The largest after it, per channel, are
+  +46.7 mV (CH1), +38.7 mV (CH2), +51.5 mV (CH3) and -43.4 mV (CH4), all at +/-20 V.
+- Not shown (printed by the run, and added to):
+  - The inputs are open and the offset is an internal setting, so the slope tests
+    the offset and ADC path only, not gain or accuracy with a signal.
+  - One calibration at one bench position is one observation. The original
+    values are one run of another day; the first post-calibration values are the
+    mean of three cold runs of another day.
+  - A move back does not show what spoilt the first calibration. The dead
+    acquisition it ran in, the unit being only minutes old when its effect was
+    measured, and the `*RST`, factory-default recall and power cycle in between all
+    differed. The warm re-run above removes warm-up of the slope itself as an
+    explanation, but dead state at calibration against the other differences is
+    not separated.
+  - Not shown that the calibration is correct against any reference, only that
+    it changed this slope. 2 V/div and 10 V/div have no value from before the
+    first calibration.
 
 ## Anomalies
 
@@ -381,7 +513,11 @@ Classification: (likely hardware), (likely firmware or driver), (expected).
     (cause not established: the calibration, the dead-acquisition state it
     ran in, or the cold unit). Up to 0.85 % low (CH4), repeatable in three
     runs, largest error 0.62 of the limit. See "Re-run after
-    self-calibration".
+    self-calibration". Follow-up 2026-12-08: unchanged after more than 7 h
+    of warm-up; a second calibration on a warm healthy unit moved the slopes
+    back towards the pre-calibration values (largest error then 0.17 of the
+    limit); the cause of the first change is still not separated. See
+    "Follow-ups on 2026-12-08".
 14. **Acquisition stopped between the two runs and stayed dead until a hard
     power cycle** (likely firmware; cause unknown). Not a finding of this
     check: recorded in `docs/protocol-notes.md`, "Dead acquisition

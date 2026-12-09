@@ -125,7 +125,7 @@ source channel that is off.
 
 Tools built on the spec tables (`sds_trigger_config`, `sds_decode`, ...) read freely but send only setters that
 were verified live on this unit. The per-setter table is [surface-status.md](surface-status.md), generated from
-`src/siglent_sds2354xhd/status.py`. The two list-valued trigger setters that hung the instrument are never sent.
+`src/siglent_sds2354xhd/status.py`. The two list-valued trigger setters (`:TRIGger:PATTern:INPut`, which hung the instrument, and `:TRIGger:DELay:SOURce`, which takes the same list and was never sent as a set) are never sent.
 
 ## Results of setters: `applied`
 
@@ -163,7 +163,7 @@ ignored while decode is off and were not verified with decode on). Decode and ma
   reports `settled: true` only if the values changed between the reads and at least 1.5 s have passed since the change; 10 s or more after the last known change, or with no change on
   record, a single read is `settled: true`. In every case voltage-type values must fit the current screen range (a stale 17 mV reading at 2 mV/div does not): otherwise they are listed in
   `implausible` as possibly stale and `settled` is false. Identical values, error text or a stopped acquisition give `settled: false` with the note that **this firmware's
-  measurement readout can lag for several seconds after a range change; read again in a few seconds**. The acquisition counter is not used (it never advances here).
+  measurement readout can lag for several seconds after a range change; read again in a few seconds**. The acquisition counter is not used (on a healthy unit that has run for a while it reads flat at a non-zero value (it climbs after a restart), 9644 at 1 us/div and 1964 at 5 us/div, so it does not say which acquisition it counts; docs/protocol-notes.md, "Dead acquisition").
 - `sds_set_acquisition`: the memory depth is checked against the channels that are on (the error names the allowed set); the result carries `settled` (rate and points agree
   with depth and timebase) and `coerced` (ERES: 0.5, 1.0, 2.0 and 3.0 were accepted as asked (2.5 was also tried in the first live session), 4.0 was coerced to 3.0 at 2 GSa/s; 1.5 and 3.5 were never tried).
   `sds_waveform` refuses to size pages from unsettled values within 5 s of a change (also across sessions) and has `notes` (informational) apart from `warnings`.

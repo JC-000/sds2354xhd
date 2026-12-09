@@ -296,10 +296,11 @@ on C1. Every setter was read back and restored; the final state matched the foun
   the next session's USB layer meets after a process is KILLED in the middle of a bulk-IN transfer, and that the session sync then
   succeeds (the stop entry and the session marker are only useful if the next session opens). (b) The vocabulary of `:TRIG:STAT?`: the stop entry is dropped only on `Auto`, `Arm`, `Ready`, `Trig'd` or `Roll` (the strings seen or
   documented so far), read as "no longer stopped", not as "acquiring"; in the dead-acquisition state the status read `Auto` while
-  nothing was acquired. Every string the unit returns after a driver stop followed by Run, Single and Normal at the panel has not
-  been collected. (c) What a scope power cycle does to the run state: the
-  host cannot see one, and a stop entry is kept across it until the status is read. (d) The self-calibration `asking` phase: never
-  exercised with a real calibration.
+  nothing was acquired. The strings after a driver stop followed by Run, Single and Normal at the panel were collected on
+  2026-12-08 (open inputs; "`:TRIG:STAT?` vocabulary" below): `Auto`, `Stop`, `Ready`, `Arm`, `FStop`. `Trig'd` and `Roll` were not seen (no signal, no roll timebase tried). (c) What a scope power cycle does to the run state: the
+  host cannot see one, and a stop entry is kept across it until the status is read. (d) The self-calibration `asking` phase: first
+  exercised with a real calibration on 2026-12-08 (one run: the close-out reported `finished: true`, answered after 900.0 s, empty error queue,
+  panel not locked, no release command sent); one observation.
 - TODO-VERIFY, the entries that restore (`ese`, `wav`) and the `measure` entry. Each answer changes a constant or one branch:
   (e) what a scope power cycle does to `*ESE`, to the six `:WAV:` pointers and to the simple-measurement items, source and enable.
   The code already assumes the worst (it cannot see one) and restores only while the scope reads what the driver left; if a power
@@ -312,14 +313,14 @@ on C1. Every setter was read back and restored; the final state matched the foun
   form) and `Scope._wav_still_ours` compares the validated values with exactly what the driver set. A reply in a form these do not
   expect is never written to the scope: that pointer is left as the read set it (a note says so), and an entry it cannot be matched
   against is dropped or kept untouched. What CAN still be wrong is stated in docs/safety.md (a change by someone else to exactly a
-  value the driver set). **Never test this on the unit by sending a malformed pointer value**: this unit has hung on malformed set
-  commands, and what it does with one is exactly what must not be found out live. Only the six QUERIES are to be read. (g) Whether `:MEAS:SIMP:ITEM <x>,OFF` for an item that is already
+  value the driver set). **Never test this on the unit by sending a malformed pointer value**: this unit has hung after one set
+  command (a list setter whose values addressed hardware it does not have); what it does with a malformed one is unknown and must not be found out live. Only the six QUERIES are to be read. (g) Whether `:MEAS:SIMP:ITEM <x>,OFF` for an item that is already
   off queues an error: if it does, the `measure` entry must stay report only (it is) and `_restore_measure` must not be given items
   from a record. (h) Whether leaving `*ESE` at a token changes anything visible (status byte, service request): decides only how
   loudly `leftover.ese_left` is reported.
 - `*TST?`, `*CAL?` and the self-calibration STATUS query `:SYSTem:SELFCal?` (never sent, by decision; the guide's example text
-  blurs the command and the query form, and the same header might start a second calibration). The duration of a calibration is
-  unknown (only: less than 900 s).
+  blurs the command and the query form, and the same header might start a second calibration). The duration of a calibration was
+  first known only as less than 900 s; on the second run (2026-12-08) the owner saw it finish in about 6 minutes or less, one observation (see "Self-calibration (observed)").
 - The sign of the trigger delay in the waveform time axis (needs a signal).
 - WAVEDESC offsets that read 0 on the open input (vertical and horizontal offset) and the
   sequence-mode fields; sequence-mode frames; `:WAV:BYT MSB`; `:WAV:INT` other than 1.
@@ -364,6 +365,8 @@ did no harm).
 - **Hypothesis, unproven:** the list addresses C1-C4 plus D0-D15; setting a digital input state without MSO
   hardware (or setting the whole list at once) is what hung it. It is not known whether a shorter list, a single
   channel, or any of these settings with the type not selected would also hang.
+- **Only `:TRIGger:PATTern:INPut` was sent in this event.** `:TRIGger:DELay:SOURce` takes the same X/L/H list; it was read (it answers 20 `X`) but never sent as a set,
+  so it has not been shown to hang. It is denied because it is the same kind of setter (by analogy, not by observation).
 - **Policy:** `:TRIGger:PATTern:INPut` and `:TRIGger:DELay:SOURce` (the same X/L/H list) are never sent: the typed
   tools and the raw-write deny list refuse them in every spelling, with this reason. Reading them stays allowed.
   General rule since then (docs/safety.md): a setter reaches the instrument from a tool only after it was verified
@@ -568,6 +571,45 @@ exceptions are `*CLS`, the `:WAV:` readout pointers and the driver's own measure
 values changed between two reads and at least 1.5 s have passed since the last known change, or at least 10 s have passed (or nothing is on record), and voltage-type values fit the
 current screen range (a stale 17 mV reading at 2 mV/div does not and is listed under `implausible`).
 
+## `:TRIG:STAT?` vocabulary and run control (measured on hardware, 2026-12-08)
+
+Open inputs (nothing connected), edge trigger on C1 at 0 V, 1 us/div, one channel on. Each row is a block of reads one second apart of `:TRIG:STAT?` and
+`:TRIG:MODE?` after the action. The panel keys were pressed by the owner, who watched the screen; the driver stop, run, single, force-trigger and
+trigger-mode calls went through the typed driver methods.
+
+| Action | Mode | Status reads (in order) |
+|---|---|---|
+| running in AUTO (baseline), 4 reads | AUTO | `Auto` x4 |
+| driver stop in AUTO, 2 reads | AUTO | `Stop` x2 |
+| panel Run/Stop key from stopped (owner: key light green, trace changed brightness) | AUTO | `Auto` x4 |
+| driver stop, then panel Single key from stopped (owner: the trace line disappeared) | SINGle | `Ready` x4 |
+| driver stop, then panel Normal key from stopped (owner: screen text changed from stop to normal) | NORMal | `Ready` x4 |
+| driver mode AUTO, then run | AUTO | `Ready`, `Auto`, `Auto`, `Auto` |
+| driver mode NORMal, running, 4 reads | NORMal | `Ready` x4 |
+| driver stop in NORMal, 2 reads | NORMal | `Stop` x2 |
+| driver run in NORMal | NORMal | `Arm`, `Ready`, `Ready`, `Ready` |
+| driver `single()` (stop, then mode SINGle) | SINGle | `Arm`, `Ready`, `Ready`, `Ready` |
+| driver `force_trigger()` from SINGle (returned mode before SINGle, after FTRIG, not restored), 5 reads | FTRIG | `Arm`, `FStop`, `FStop`, `FStop`, `FStop` |
+| driver mode AUTO, then run (again) | AUTO | `Ready`, `Auto`, `Auto`, `Auto` |
+| driver `:TRIG:MODE AUTO` from FTRIG/`FStop` (the status read the setter itself returns, before the run above) | AUTO | `Arm` |
+
+- Distinct strings seen: `Auto`, `Stop`, `Ready`, `Arm`, `FStop`. `Trig'd` and `Roll` (in the guide) were not seen: with no signal nothing triggered, and no roll
+  timebase was tried.
+- `Arm` and `Ready` can be one-read transients. `Arm` was the first read after a run in NORMal, after `single()` and after a forced trigger; `Ready` was the first
+  read after a run in AUTO, before `Auto` took over. In the same session `Arm` was also the status in proof-of-life reads taken moments after a run in
+  AUTO (during the offset sweeps). A single status read right after an action therefore does not identify the settled state.
+- A forced trigger from SINGle leaves the mode at `FTRIG` (the driver reports mode before SINGle, after FTRIG, `restored: false`) and the status at `FStop`. A later
+  `:TRIG:MODE AUTO` and run returned to `Auto`.
+- **The panel Normal key re-arms a stopped unit.** The unit had been stopped by the driver (the screen text read "stop"); the owner pressed Normal once, did not press
+  Run, and the status read `Ready` with mode `NORMal` on all four reads. So a stop does not stay a stop: a mode change at the front panel arms the unit again without
+  Run. Anything that assumes "stopped stays stopped" while someone is at the panel (a fetch that stopped the acquisition for the read) can be wrong. The leftover stop
+  record drops its entry on `Ready` at the next status read, by design (docs/safety.md). The Single key from stopped did the same (`Ready`, mode SINGle). A mode set
+  through the driver did the same from `FStop`, once (`:TRIG:MODE AUTO` returned status `Arm` before any run). One observation per key.
+- **`:TRIG:RUN` while already running** (AUTO, 9644 on the counter, status `Auto`): no error, status still `Auto` at the end, error queue empty. The counter read 9644 from
+  0.1 s on; after a stop and run it reads 0 or low at first (see "Dead acquisition"), so this run did not reset the counter as a stop-and-run does. Whether it restarted the
+  acquisition in any other sense is not shown.
+- Not tested here: `Trig'd` with a real signal, the Run/Stop key while running, any key while NORMal is waiting for a trigger.
+
 ## Self-calibration (observed)
 
 One run, warm unit, factory defaults, every input and the generator output open, the owner at the unit:
@@ -587,6 +629,29 @@ Driver behaviour: `docs/safety.md` ("Self-calibration is the one operation...").
 `*IDN?` that closes the calibration out is written with a timeout equal to the time left to the deadline; the read that follows is a
 single request that is never aborted before the deadline (`Transport.read_patient`).
 
+### Second run (2026-12-08, healthy warm unit)
+
+Through the driver's own self-calibration path (`Scope.self_calibrate`), every input and the probe-compensation output open, nothing else connected
+except the USB cable, the owner at the unit. The unit had been on continuously for about 10.5 hours (the owner's power-on time, read as 632 minutes
+before the start of the run) and was acquiring (`:ACQ:NUMACq?` 9644 flat, trigger status `Auto`, trace on screen, remote lock off, error queue empty).
+The unit had been moved about half a metre away from other powered equipment, still powered on, earlier that day; the slopes measured before the
+calibration equalled those measured before the move (docs/function-check/part-a-no-signal.md, "Follow-ups on 2026-12-08").
+
+- Command sent at 20:11:47 local (host clock). The driver then sent nothing for 900 s, then one `*IDN?`, which was answered at once (`answered_after_s` 900.0);
+  the error queue was empty and the panel was not locked (the remote-lock read), so the driver sent no release command.
+- **Duration: about 6 minutes or less, one observation.** Two readings from two clocks, so no difference is quoted: the command went out at 20:11:47 by the
+  runner's (host) clock; the owner's observations were a progress percentage on screen (9 % at about 20:12:30) and "Self Cal finished" with relay clicks "by about
+  20:17:30", an approximate reading of their own clock, not a timing. The earliest finish is not known. The 900 s quiet period is conservative against this one
+  observation. The driver's 300 s minimum quiet period (`quiet_s`) is shorter than this one observed duration; this text promises no change to it.
+- The dialog text read "touch screen or press any key to exit". At the end of the quiet period (about 15 minutes after the command) it was still on screen,
+  no `Remote` text was shown, and one touch cleared it. So `*IDN?`, the error queue and the remote-lock read were answered with the dialog still up, and in this
+  run the front panel was not locked (compare "Remote lock (observed)": the lock seen after the first run was on before it).
+- The state snapshot taken just after the calibration equalled the baseline in all 52 compared values (the first calibration also changed none).
+  Trigger status `Auto`, `:ACQ:NUMACq?` 9644 and a trace on screen (2 652 pixels) followed 13 s after the owner cleared the dialog.
+- What it changed: the 5, 2 and 10 V/div offset-step slopes moved (docs/function-check/part-a-no-signal.md, "Follow-ups on 2026-12-08"). That is the only
+  measured effect of a calibration so far, with inputs open.
+- Still not verified: the status query `:SYSTem:SELFCal?` (never sent), a calibration with a signal connected, what a write during the calibration does.
+
 ## Remote lock (observed)
 
 - After the self-calibration the front panel was dead: `:SYSTem:REMote?` read ON (a scan at an earlier time read OFF). No client ever sent a
@@ -596,6 +661,8 @@ single request that is never aborted before the deadline (`Transport.read_patien
 - While ON, touch and keys are dead, and the "Self Cal finished! Touch screen or press any key to exit!" dialog cannot be dismissed.
 - `:SYSTem:REMote OFF` sent once: accepted, read back OFF, error queue empty, panel and touch came back, the dialog was then dismissed by touch.
 - `:SYSTem:TOUCh?` answers (ON while the panel was dead). No TOUCh set was ever sent.
+- 2026-12-08: after a power cycle that morning the lock read OFF, and it stayed OFF through a second self-calibration (no `Remote` on screen, panel not
+  locked, nothing sent to release it). One more observation that the calibration does not lock the panel by itself.
 - Not verified: `:SYSTem:REMote ON` (never sent), what turns the lock on, whether it survives a power cycle. `SDS2354XHD_DEBUG_REMOTE` collects the
   open/close bracket data (docs/safety.md).
 
@@ -614,7 +681,21 @@ The driver now checks the one reading that showed it, with the following caution
 `:HISTory:FRAMe?` read 9644 hours later: the counter may SATURATE at the history-frame capacity, so a healthy, long-running unit may read flat at a
 non-zero value. Observed since: after the power cycle, on the healthy unit (live trace on the screen, trigger status `Auto`), `:ACQ:NUMACq?` read 9644 on ten
 consecutive reads one second apart. So the counter does sit flat at a non-zero value on a healthy unit. That 9644 is a cap, and how it depends on depth and timebase, is still
-not characterised (planned: read it once a second for two minutes at a few depths and timebases). So `acquisition_liveness()` reads the counter an interval apart (25 x the time per division, 0.3 to 3 s) and answers:
+not characterised (planned: read it once a second for two minutes at a few depths and timebases).
+
+Observed on 2026-12-08, healthy unit, running in AUTO, 20M depth, open inputs (two timebases only):
+- At 5 us/div the counter read 1964 on ten reads one second apart (and 1964 on later pairs of reads). At 1 us/div it read 9644 on every pair of reads taken once
+  the unit had run for a while, over about 1.5 hours and across a self-calibration. The ratio 9644 / 1964 is about 4.9, against a ratio of 5 in record length
+  (points = rate x window: about 20k at 1 us/div, 100k at 5 us/div). Two points do not fix a law, but they show that 9644 is not one fixed cap. The values
+  are consistent with a cap that scales inversely with the record length, as a history-capacity explanation would; `:HISTory:FRAMe?` was not read at these
+  timebases, so that is not tested.
+- It climbs after a restart: a read pair at 1 us/div just after the timebase was set back from 5 us/div read 2319 then 8702. Other pairs were taken right after a driver
+  fetch (stop, then run) in the offset sweeps, which ran at 5 us/div: they read `0` then 1964 (the first read after a restart can be 0), or `0` then 1837, `0` then 1861,
+  1413 then 1964 (non-zero but below the flat value). One pair, 1964 then 1913, is a fall from the flat value, a reset, which `acquisition_liveness` reads as `unknown`.
+  So a read right after a restart can be 0 on a live unit; only a counter that stays at 0 through a long wait is the dead signature, as the liveness check already requires.
+- A flat non-zero counter (9644 or 1964) therefore does not mean a dead acquisition.
+
+So `acquisition_liveness()` reads the counter an interval apart (25 x the time per division, 0.3 to 3 s) and answers:
 - `true` only if the counter ROSE (a fall is a reset: `unknown`);
 - `false` only if it is flat AT ZERO through that wait and a longer second wait (2 s plus 1 s per 5M points of depth, at most 8 s), while running in AUTO at a
   timebase below 20 ms/div, with no legitimate-flat condition: a live unit climbs away from 0, and the dead one read 0;
@@ -628,7 +709,7 @@ when it is false, the numbers are still returned) and at the top level of the `s
 a detector, not a cure: what to do about a dead acquisition is for the person at the instrument.
 
 Fetch policy that came with it: a multi-page fetch of a RUNNING acquisition stops it for the read and sets it running again (pages of a running acquisition can
-come from different acquisitions); a single-page fetch goes ahead with a note; the stop and the later run happen only in AUTO and NORMal trigger mode (a SINGle trigger would turn into continuous running), and `:TRIG:RUN` is never sent after a missed reply or a transport error, nor after an interrupt (Ctrl-C or `SystemExit` in the middle of the fetch: nothing is sent after it, neither the pointer restore nor the `*ESE` put-back of a sentinel exchange it fell into, the acquisition may be left stopped, and the `Scope` object refuses further commands until `sync()`; docs/safety.md, "Interrupts"); if the stop itself is reported rejected the run is still sent, because the stop may have taken effect (what the unit does with `:TRIG:RUN` while running was not measured); a fetch of a running acquisition within 5 s of a memory-depth change (recorded in
+come from different acquisitions); a single-page fetch goes ahead with a note; the stop and the later run happen only in AUTO and NORMal trigger mode (a SINGle trigger would turn into continuous running), and `:TRIG:RUN` is never sent after a missed reply or a transport error, nor after an interrupt (Ctrl-C or `SystemExit` in the middle of the fetch: nothing is sent after it, neither the pointer restore nor the `*ESE` put-back of a sentinel exchange it fell into, the acquisition may be left stopped, and the `Scope` object refuses further commands until `sync()`; docs/safety.md, "Interrupts"); if the stop itself is reported rejected the run is still sent, because the stop may have taken effect (what the unit does with `:TRIG:RUN` while running: measured on 2026-12-08 in AUTO, no error and the status stayed `Auto`, see "`:TRIG:STAT?` vocabulary and run control"; the counter stayed at its flat value, so that run did not reset it the way a stop and run does); a fetch of a running acquisition within 5 s of a memory-depth change (recorded in
 the shared state, so it holds across one-shot calls) is refused. The change is recorded in the driver's one write choke point for `:ACQ:MDEP`, `:ACQ:MMANagement`, a channel switch
 (the depth set depends on the channels that are on), `*RST` and `:RECall...`, whoever sends it (typed setter or raw write); a change made at the FRONT PANEL cannot be seen, so the rule does not cover it. The last rule is a precaution, not a finding: the unit was last seen acquiring just before a batch
 (timebase, depth 2M, a 100-point fetch while running, depth 20M, another fetch, timebase) and was found not acquiring seconds later. The cause is unknown; revise the

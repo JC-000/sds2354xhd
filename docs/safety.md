@@ -153,7 +153,8 @@ self-calibration status query `:SYSTem:SELFCal?` were never exercised on this un
   it, and known-hang setters stay refused even then.
 - **Second event (measured):** setting a 20-value X/L/H list, `:TRIGger:PATTern:INPut`, on a unit with four
   channels and no logic probe was followed by USB bulk-OUT write timeouts on every later command for a long period,
-  while the front panel stayed responsive (see docs/protocol-notes.md; not a confirmed total hang). `:TRIGger:PATTern:INPut` and `:TRIGger:DELay:SOURce` setters are denied in the raw path
+  while the front panel stayed responsive (see docs/protocol-notes.md; not a confirmed total hang). Only `:TRIGger:PATTern:INPut` was sent in that event;
+  `:TRIGger:DELay:SOURce` takes the same list and was never sent as a set, it is denied by analogy. Both setters are denied in the raw path
   in every spelling and refused by the driver. Reading them is allowed.
 - **A query that logs `-200` and gets no reply is not always a hang** (`:FUNCtion1:FILTer:HFRequency?`,
   `:TRIGger:PATTern:LEVel?` without its source argument): treat it as gated, find the argument or mode it
@@ -188,6 +189,20 @@ self-calibration status query `:SYSTem:SELFCal?` were never exercised on this un
     can reach the busy scope (hang class 1 froze the whole instrument). **The gate holds for processes that share the same lock path
     (`SDS2354XHD_LOCK`)**: a server or CLI started with a different lock path has a different record and a different flock and is
     not stopped. Keep one lock path per instrument.
+  - **Observed duration (2026-12-08, second run; docs/protocol-notes.md, "Self-calibration (observed)"):** about 6 minutes or less, one
+    observation, on a healthy, running unit with open inputs. Two readings from two clocks: the command went out at 20:11:47 by the runner's
+    (host) clock; the owner reported "Self Cal finished" with relay clicks "by about 20:17:30" (an approximate reading of their own clock,
+    not a timing). The earliest finish is not known. The 900 s default quiet period is conservative against this observation. **The 300 s
+    minimum is SHORTER than this one observed duration**: a 300 s quiet period would probably have reached a calibration still running. This
+    text promises no code change.
+  - **Run it on a warm, healthy unit (a precaution, not a shown requirement).** The 30-minute warm-up is the manual's figure; the second run
+    was on a unit about 10.5 hours after power-on, acquiring normally (trace on screen, `acquiring` not false), every input open. The two
+    calibrations of this unit differ in health, not in warmth: both units were warm, but the first calibration ran while the unit was in the
+    dead-acquisition state. After the first, the 5 V/div offset-step slope was found 0.25 to 0.85 % off on all four channels (three low,
+    one high); after the second it was back towards the 2026-12-07 values
+    (docs/function-check/part-a-no-signal.md, "Follow-ups on 2026-12-08"). One observation each, not a shown cause: the re-measurement after
+    the first calibration was also made on a cold unit after a `*RST`, a factory-default recall and a power cycle, and a warm re-measurement
+    of the slope (7 h after power-on) did not change it.
   - `sds_self_cal_finish` is refused until the quiet period (default 900 s, minimum 300 s: the only figure proven on this unit)
     is over, before even opening the USB device. The time since the start is the SMALLER of the wall-clock and the monotonic
     elapsed time (the monotonic clock is one that counts through host sleep, and it is believed only within the boot that wrote the
@@ -297,10 +312,12 @@ because of them. Two (`ese`, `wav`) make the next sync or the next waveform read
     (someone set it running; this also covers an entry that outlived its own restore). Any other reply, a stray or garbled one
     included, keeps the entry. The report says "no longer reads stopped", not "running": in the dead-acquisition state this unit read
     `Auto` (and `Arm` after a stop and run) with nothing acquired, and whether it is really acquiring is what `acquiring` says.
-    TODO-VERIFY: the full vocabulary of `:TRIG:STAT?` was not collected on the unit;
+    Measured on 2026-12-08 with open inputs (docs/protocol-notes.md, "`:TRIG:STAT?` vocabulary"): `Auto`, `Stop`, `Ready`, `Arm`, `FStop`;
+    `Trig'd` and `Roll` were not seen. `Stop` and `FStop` (after a forced trigger) are stopped statuses and keep the entry, as designed; the
+    panel Normal and Single keys re-arm a stopped unit (`Ready`), which drops the entry at the next status read;
   - on an explicit `run` once it is confirmed (never before), and on an explicit `stop`, `single` or `stop_first` through the driver,
     the raw path's `:TRIG:RUN` / `:TRIG:STOP` included, and on `force_trigger()` and a SINGle or FTRIG mode set through
-    `set_trigger` (AUTO and NORMal change no run state and keep it): the run state is then the caller's choice. A stop, typed or raw,
+    `set_trigger` (AUTO and NORMal change no run state and keep it; TODO-VERIFY: from `FStop` a driver `:TRIG:MODE AUTO` was followed by an `Arm` read at once, 2026-12-08, so a mode set can re-arm a stopped unit; not tried from `Stop`): the run state is then the caller's choice. A stop, typed or raw,
     that went out but whose error-queue check failed counts too; one that was refused before sending does not.
   **The driver cannot see the front panel.** Run and then Stop pressed there, with no status call in between, leave an entry that says
   the driver stopped it when the person did; the report says so. An entry recorded for another instrument (the identity hash differs;
@@ -336,7 +353,7 @@ because of them. Two (`ese`, `wav`) make the next sync or the next waveform read
       found selected is NOT written back; it used to be). Width `BYTE`/`WORD`, byte order `LSB`/`MSB`. Start, points, interval: a
       non-negative whole number (interval at least 1), written in plain decimal digits whatever form the reply had. A reply that fails
       is left alone, with a note in the result: that pointer is not restored after the read and not recorded as an "original". A
-      record holding such a value is odd (unreadable), never acted on. This unit has hung on malformed set commands; a stray or
+      record holding such a value is odd (unreadable), never acted on. This unit has hung after one set command (a list setter whose values addressed hardware it does not have); what it does with a malformed one is unknown; a stray or
       garbled reply must never become one, in this session or a later one. **Do NOT test this on the unit by sending a malformed
       pointer value**: what the scope does with one is exactly what must not be found out live.
     - The next waveform read restores to the RECORDED originals, not to what it finds, if each pointer reads either exactly what the
