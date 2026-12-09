@@ -1504,6 +1504,28 @@ def test_the_ese_original_survives_two_cut_off_exchanges_in_a_row():
     assert c.sync() == "ese" and fake.ese == 24 and "ese" not in on_disk(fake)[1]
 
 
+def test_the_sync_token_is_never_the_value_found_in_the_register_even_when_the_draw_would_pick_it(monkeypatch):
+    """Deterministic: the draw always takes the lowest allowed value, so A's token and, without the exclusion, B's would both be 32.
+    B reads A's token from `*ESE?` and must pick another one."""
+    monkeypatch.setattr(scope_mod.secrets, "randbelow", lambda n: 0)
+    fake = FakeScope(ese=24)
+    _, a = mk(fake)
+    token_a = interrupted_sync(fake, a)
+    assert token_a == 32 and fake.ese == 32
+    _, b = mk(fake)
+    assert b.sync() == "ese"
+    assert b._last_token != token_a and b._last_token != 24
+    assert fake.ese == 24
+
+
+def test_token_excludes_the_values_it_is_given():
+    _, s = mk(FakeScope(ese=24))
+    s._ese_original = 24
+    drawn = {s._token(exclude=(32, 33, 36, 37)) for _ in range(200)}
+    assert not drawn & {32, 33, 36, 37, 24}
+    assert drawn <= Scope._token_values()
+
+
 def test_a_chain_of_cut_off_exchanges_keeps_the_original_and_a_bounded_list():
     fake = FakeScope(ese=24)
     for _ in range(12):

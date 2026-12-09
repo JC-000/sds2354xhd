@@ -11,23 +11,20 @@ Two firmware behaviours shape the design:
 
 * A query the firmware does not know gets no reply (and `-113` in the error
   queue): `NoReply`, with the error-queue text attached.
-* A cursor value query sent while cursors are off hangs the whole SCPI
-  processor, display and front panel included, until it is forcibly powered off
-  (one `:CURSor:MITem?` was enough, and it hung the unit with cursors ON too: every send hung it, four single sends and the
-  2026-12-07 sequence, so it is never sent at all; the USBTMC abort does not help). `query` therefore reads `:CURSor?` itself immediately before
-  ANY cursor value query, whoever asks (typed methods, anything), and
-  refuses unless the answer is exactly ON: nothing cursor-valued goes on the wire
-  otherwise, and nothing can switch that off. `query`, `_query_bytes` and `_send`
-  refuse text that is not one printable-ASCII line, and `_send` refuses every
-  query (no write can leave a reply queued for the guard's read to mistake for its
-  own). The raw path has no cursor value query. Value queries of other features
-  that are off were tried five times and did not hang (`:DVM:CURRent?`,
-  `:MEASure:SIMPle:VALue? PKPK`, `:MEASure:ADVanced:P1:VALue?`,
-  `:TRIGger:EDGE:LEVel?` under trigger type PULSe, `:COUNter:CURRent?`: they
-  answered zeros or "The number of measurements is zero"); the ones never tried
-  keep an automatic feature-on check, which is a precaution, not a finding.
-  A scope that stops answering is reported as `InstrumentUnresponsive` once,
-  after which this object refuses to send anything more.
+* ONE command hangs the whole SCPI processor, display and front panel included, until the unit is forcibly powered off:
+  `:CURSor:MITem?` (five of five sends, cursors off and cursors ON; the USBTMC abort does not help). It is never sent, by any path,
+  in any cursor state. Every other query that was tried does not hang it: a query for a feature that is off answers a stale or empty
+  value (statistics, search, history frame, mask counts, decode result, edge fields under another trigger type, DVM and counter),
+  or gets no reply and an execution error (-200) with the unit alive and answering afterwards (cursor values with cursors off,
+  `:CURSor:SOURce2?` in the MANual modes, history time with history off, `:FUNCtion1:INVert?` under most operations): 34
+  observations on 2026-12-09, none followed by a hang (docs/protocol-notes.md). `query` reads `:CURSor?` itself immediately before ANY cursor value query,
+  whoever asks, and refuses unless the answer is exactly ON: with cursors off such a query only costs a timeout and leaves -200 in
+  the queue. `query`, `_query_bytes` and `_send` refuse text that is not one printable-ASCII line, and `_send` refuses every query
+  (no write can leave a reply queued for the guard's read to mistake for its own). The raw path has no cursor value query. The
+  feature-on checks of the typed methods keep results honest (a stale or empty value is not a reading) and save the timeout.
+  A missed reply is followed by ONE follow-up exchange (`_no_reply`): liveness query, the error queue read to its end, and (only if
+  it held -200) one short `*IDN?`; if every step is answered the query is `NotApplicableNow` (a `NoReply`, nothing latched); silence on any step is the hang signature and a scope that stops
+  answering is reported as `InstrumentUnresponsive` once, after which this object refuses to send anything more.
 
 Every setter drains the error queue afterwards and raises `CommandRejected`
 if the scope queued anything.
@@ -47,8 +44,8 @@ from dataclasses import asdict, dataclass, field
 from typing import Any, Callable, ClassVar, Iterator
 
 from .blocks import extract_png, parse_block
-from .errors import (TransportError, WriteTimeout, hang_guidance, BlockError, CommandRejected, InstrumentUnresponsive, NoReply, NotAllowed, NotConfirmed,
-                     ScopeError, SdsError)
+from .errors import (TransportError, WriteTimeout, hang_guidance, BlockError, CommandRejected, InstrumentUnresponsive, NoReply, NotAllowed, NotApplicableNow,
+                     NotConfirmed, ScopeError, SdsError)
 from .safety import check_raw, is_cursor_mitem, is_cursor_value_query, require_one_line
 from .scpi import (MEASURE_ITEMS, ScpiError, canon_reply, choose, fmt_num, onoff, parse_bool, parse_error,
                    parse_float, parse_float_or_none, parse_int, quote, unquote, header_matches)
@@ -163,9 +160,24 @@ def allowed_depths(on: list[int]) -> tuple[str, ...]:
 _MEM_DEPTH = re.compile(r"^\d+(\.\d+)?[kKmM]?$")
 _UNRESPONSIVE = ("the scope's SCPI processor is not answering (no reply to {what}, and then none to "
                  "the sync check in {wait:g} s). Treat it as hung. " + "{guidance}")
-_PROBABLE_HANG = ("the scope logged -200 (Execution error) after {what} got no reply. That is how the cursor hang "
-                  "seen on this unit started: it may stop answering at any moment. Treat it as probably hung. "
-                  "{guidance}")
+# The hang signature seen on this unit (`:CURSor:MITem?`, five of five): no reply to the query, and then the follow-up gets no reply
+# either. A missed reply whose follow-up was answered in full is `NotApplicableNow`, not this.
+_HANG_SIGNATURE = ("no reply to {what}, and then the follow-up got no reply either ({step}). That is the same shape as the one hang "
+                   "seen on this unit (`:CURSor:MITem?`): the SCPI processor has probably stopped answering. {guidance}")
+_PROBABLE_HANG_MIXED = ("no reply to {what}, and the error queue held {detail}: -200 together with other entries is not a pattern "
+                        "seen with the unit alive, so it is treated as probably hung. {guidance}")
+_PROBABLE_HANG_CAP = ("no reply to {what}, and the error queue held {detail}. A queue that is not empty after the driver's cap "
+                      "is not a pattern seen with the unit alive, so it is treated as probably hung. {guidance}")
+_DRAIN_CAP = 32  # error-queue entries the driver reads in one go
+_NOT_APPLICABLE = ("no reply to {what}; the unit logged an execution error (-200) and then answered a liveness query, the error "
+                   "queue (read to its end, only -200 in it) and a second liveness query. That is what was observed, not a cause. "
+                   "On this unit the same has been seen when the query does not exist in the current state (a feature that is off, "
+                   "a mode without the field, an operation without the setting, a history that is off) and once on a unit that "
+                   "was still starting up; it is not the signature of the one hang seen (`:CURSor:MITem?`, where the follow-up "
+                   "also got no reply). If the unit was just powered on, wait and try again. The scope is answering and the session "
+                   "is usable; whether to go on is for the caller to decide")
+_OPC_ERROR = ("{command!r} was sent and the scope then did not answer '*OPC?' and logged -200 (execution error): that may be the "
+              "write's own rejection ({detail}), so it is treated as probably hung, as before. {guidance}")
 _WRITE_HANG = ("the scope is not accepting commands: USB bulk-OUT writes time out ({what}). {guidance}")
 
 
@@ -431,6 +443,12 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
                 self.query("*OPC?", timeout=timeout)
             finally:
                 self._no_checkpoint = False
+        except NotApplicableNow as e:
+            # `*OPC?` unanswered with -200 in the queue: that -200 may be the write's own rejection, and `_no_reply` has already
+            # drained it. Not shown as "it may only be slow": latched, as at the base commit, with the -200 named.
+            detail = "; ".join(f"{x.code}: {x.message}" for x in e.errors) or "-200"
+            self.dead = _OPC_ERROR.format(command=command, detail=detail, guidance=hang_guidance())
+            raise InstrumentUnresponsive(self.dead) from None
         except NoReply as e:  # still answering (else InstrumentUnresponsive), just not done
             self._confirm(command)
             raise ScopeError(f"{command!r} was sent but the scope did not report completion within "
@@ -440,8 +458,10 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
 
     def _require_cursors_on(self, command: str) -> None:
         """The cursor guard, automatic and unconditional (no flag, no environment switch): before a cursor value query is sent, read
-        `:CURSor?` now, in this session, and refuse unless it answers ON. A single `:CURSor:MITem?` with cursors off hung the unit
-        for good (docs/protocol-notes.md, "Cursor hang"). Not atomic: a person at the front panel can switch cursors off between
+        `:CURSor?` now, in this session, and refuse unless it answers ON. With cursors off a cursor value query gets no reply and an
+        execution error (-200; X1?, X2?, XDELta?, IXDelta?, Y1?, 2026-12-09 15:08:20 to 15:08:34, the unit alive after each): it costs a
+        timeout and leaves an error in the queue, it does not hang the unit (only `:CURSor:MITem?` does, and that is refused by name,
+        before this guard; docs/protocol-notes.md). Not atomic: a person at the front panel can switch cursors off between
         this read and the query. Cursor value queries with cursors ON were answered in `MANual,X` only (one unit, 2026-12-09);
         TODO-VERIFY: every other cursor mode."""
         # A real request-reply pair: no write can leave a reply queued (`_send` refuses every query), and `_guard()` has just refused
@@ -451,20 +471,21 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
         reply = self.query(":CURSor?")  # a safe query (answered with cursors off): it is not itself guarded
         if reply.strip().upper() != "ON":
             raise NotAllowed(f"the query was not sent: {command!r} is a cursor value query and `:CURSor?` just answered "
-                             f"{reply.strip()[:40]!r}, not a clean ON. With cursors off such a query hangs this scope's whole SCPI processor "
-                             "until a forced power-off (observed 3 of 3 times). Switch the cursors on first (sds_cursors / "
-                             "cursor_config(enabled=True))")
+                             f"{reply.strip()[:40]!r}, not a clean ON. With cursors off such a query gets no reply and an execution error (-200) "
+                             "and costs a timeout (observed five times, the unit alive each time), so it is not sent. Switch the "
+                             "cursors on first (sds_cursors / cursor_config(enabled=True))")
 
     @staticmethod
     def _refuse_cursor_mitem(command: str) -> None:
-        """`:CURSor:MITem` is never sent, query or set, in any cursor state: every send hung the unit (four single sends: cursors
-            off three times, 2026-12-08 22:12, 2026-12-09 03:33 and 03:41, and cursors ON in `MANual,X` once, 2026-12-09 12:16; plus
-            the 2026-12-07 sequence that included it, cursors off; docs/protocol-notes.md, "The hang"). Runs before the cursor guard
+        """`:CURSor:MITem` is never sent, query or set, in any cursor state: every send hung the unit, five of five (four single sends:
+            cursors off three times, 2026-12-08 22:12, 2026-12-09 03:33 and 03:41, and cursors ON in `MANual,X` once, 2026-12-09 12:16;
+            plus the 2026-12-07 sequence that included it, cursors off; docs/protocol-notes.md, "The hang"). Runs before the cursor guard
             so that not even `:CURSor?` goes out for it."""
         if is_cursor_mitem(command):
             raise NotAllowed(f"refused, nothing was sent: {command!r} addresses :CURSor:MITem, which hung this scope every time it was "
-                             "sent (four single sends, three with cursors off and one with cursors ON) and is never sent, whatever "
-                             "the cursor state. This is a cursor value query that has no safe state")
+                             "sent (five of five: four single sends, three with cursors off and one with cursors ON, and the "
+                             "2026-12-07 sequence) and is never sent, whatever the cursor state. It is the one command known to "
+                             "hang this unit; it has no safe state")
 
     @staticmethod
     def _require_single_query(command: str) -> None:
@@ -563,11 +584,13 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
 
     # Tokens for the `*ESE` sentinel use only the event-status bits any IEEE 488.2 device is
     # expected to implement (OPC 0, QYE 2, DDE 3, EXE 4, CME 5), with CME set so the value is
-    # never 0 or 1, and never equal to the original value or the previous token.
+    # never 0 or 1, and never equal to the original value, the previous token, or any value in `exclude` (the session sync passes the
+    # value it just read from `*ESE?` and the tokens of the leftover record: a token equal to a value already in the register would
+    # not prove that its own write arrived).
 
-    def _token(self) -> int:
-        choices = [t for t in {32 + sum(b for b in (1, 4, 8, 16) if i & b) for i in range(32)}
-                   if t != self._last_token and t != self._ese_original]
+    def _token(self, exclude: tuple[int, ...] = ()) -> int:
+        choices = [t for t in sorted({32 + sum(b for b in (1, 4, 8, 16) if i & b) for i in range(32)})
+                   if t != self._last_token and t != self._ese_original and t not in exclude]
         t = choices[secrets.randbelow(len(choices))]
         self._last_token = t
         return t
@@ -757,7 +780,7 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
         self.sync_info["ese_original"] = original
         if left is None and original in {t for t in self._token_values()} and original:
             notes.append(f"*ESE was {original}, a value the sentinel could have left behind: restored as found")
-        token = self._token()
+        token = self._token(exclude=(found, *((left["token"], *(left.get("also") or ())) if left is not None else ())))
         # BEFORE the token is written. A matched entry is kept (its original, and its token beside the new one); a dropped one is
         # replaced. If the record cannot be written the exchange goes ahead all the same (see `_ese_record`).
         self._ese_record(original, token, keep=matched, what="the session sync")
@@ -828,15 +851,17 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
         return InstrumentUnresponsive(self.dead)
 
     @_in_flight
-    def _wait_for(self, command: str, matches) -> None:
+    def _wait_for(self, command: str, matches, once: bool = False) -> None:
         """Send `command` (a query) until a reply matching `matches` comes back. The first
         try waits `liveness_timeout`, then up to `health_timeout` more is spent in tries of at
         most 5 s each. The query is re-sent for every try because a reply whose request has
         timed out is lost, not queued (measured on the instrument): waiting longer on the
-        same request cannot work. Replies that do not match are strays and are discarded."""
+        same request cannot work. Replies that do not match are strays and are discarded.
+        `once`: ONE try with the ordinary timeout, no retries (the last check of `_no_reply`)."""
         tries = [self.liveness_timeout]
-        n = max(1, math.ceil(self.health_timeout / 5.0))
-        tries += [self.health_timeout / n] * n
+        if not once:
+            n = max(1, math.ceil(self.health_timeout / 5.0))
+            tries += [self.health_timeout / n] * n
         text = None
         mine = False  # did THIS wait note the missed reply (a health check or a session sync: no query went unanswered before it)
         try:
@@ -898,28 +923,75 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
         except NoReply:
             return self._latch(what)
 
+    def _final_check(self, command: str) -> InstrumentUnresponsive | None:
+        """The last step of `_no_reply`: ONE `*IDN?` with the liveness timeout. No `*ESE` write, no retry, no patient exchange (a unit
+        that has just stopped answering is sent exactly one more query). Strays before the identity reply are discarded as in
+        `_wait_for`. Silence latches (the hang signature) and nothing more is sent."""
+        self._missed_reply = repr(command)  # the reply that was missed: an interrupt before the verdict says the scope may be hung
+        try:
+            _signals.checkpoint()
+        except BaseException as e:
+            self._mark_out_of_step(e)
+            raise
+        try:
+            self._wait_for("*IDN?", self._is_idn, once=True)
+        except NoReply:
+            self._missed_reply = None
+            self.dead = _HANG_SIGNATURE.format(what=repr(command), step="the last liveness query, after the error queue was read",
+                                               guidance=hang_guidance())
+            return InstrumentUnresponsive(self.dead)
+        except Exception:
+            self._missed_reply = None
+            raise
+        self._missed_reply = None
+        return None
+
     def _no_reply(self, command: str, e: NoReply) -> NoReply:
-        """Explain a missed reply. If the scope is not answering at all that is
-        InstrumentUnresponsive. If it answers, read the error queue: a `-200`
-        after a missed reply is the start of the observed hang, so it is
-        reported (and latched) as a probable hang straight away."""
+        """Explain a missed reply, with ONE follow-up exchange that must complete before anything is decided:
+        (1) the liveness query (`_alive_after_miss`); (2) the error queue, read to its end (`0,"No error"`);
+        (3) only if the queue held -200: ONE short `*IDN?` (`_final_check`, ordinary timeout, no `*ESE`, no retry), so a unit that
+        answered the queue and then died is caught at the price of one more query. A queue that is not empty after the driver's
+        read cap (32) is not read to its end: latched, as before.
+        Silence on any step is the hang signature seen on this unit (`:CURSor:MITem?`, five of five): the object is latched and
+        nothing more is sent. All three answered with -200 (and only -200) in the queue, read to its end: `NotApplicableNow`, a
+        non-latching `NoReply`: what was observed is that the unit answered everything after the missed reply (docs/protocol-notes.md
+        lists the queries and states). A completed follow-up without -200 (e.g. -113, an unknown header) is a plain `NoReply`, as before.
+        No step is retried. The reply stream is in step afterwards: a reply whose request timed out is lost, not queued (measured),
+        and the liveness query discards any stray before its own reply."""
         dead = self._alive_after_miss(command)
         if dead:
             return dead  # type: ignore[return-value]
         errors: list[ScpiError] = []
+        complete = False
         try:
             self._drain(self.liveness_timeout, into=errors)
+            # `_drain` also returns when it stopped at its cap: the queue is "read to its end" only if it ended before the cap
+            complete = len(errors) < _DRAIN_CAP
         except NoReply:
-            # it answered *IDN? but then went quiet in the middle of the error queue: look again
-            if not any(x.code == -200 for x in errors):
-                dead = self._alive_after_miss(command, "the error queue")
-                if dead:
-                    return dead  # type: ignore[return-value]
-        except (SdsError, ValueError):
-            pass
-        if any(x.code == -200 for x in errors):
-            self.dead = _PROBABLE_HANG.format(what=repr(command), guidance=hang_guidance())
+            # it answered the liveness query but went quiet on the error queue: the hang signature, nothing more is sent
+            self.dead = _HANG_SIGNATURE.format(what=repr(command), step="the error-queue read", guidance=hang_guidance())
             return InstrumentUnresponsive(self.dead)  # type: ignore[return-value]
+        except (SdsError, ValueError):
+            pass  # an unreadable queue (a reply out of step): not silence; judged below as incomplete
+        codes = {x.code for x in errors}
+        if -200 in codes and not complete:
+            if len(errors) >= _DRAIN_CAP:
+                detail = f"{len(errors)} entries read (the driver's cap), -200 among them, with the queue not read to its end"
+                template = _PROBABLE_HANG_CAP
+            else:
+                detail = "-200 and a queue that could not be read"
+                template = _PROBABLE_HANG_MIXED
+            self.dead = template.format(what=repr(command), detail=detail, guidance=hang_guidance())
+            return InstrumentUnresponsive(self.dead)  # type: ignore[return-value]
+        if -200 in codes and codes != {-200}:
+            detail = "; ".join(f"{x.code}: {x.message}" for x in errors)
+            self.dead = _PROBABLE_HANG_MIXED.format(what=repr(command), detail=detail, guidance=hang_guidance())
+            return InstrumentUnresponsive(self.dead)  # type: ignore[return-value]
+        if codes == {-200}:
+            dead = self._final_check(command)
+            if dead:
+                return dead  # type: ignore[return-value]
+            return NotApplicableNow(_NOT_APPLICABLE.format(what=repr(command)), errors)
         detail = "; ".join(f"{x.code}: {x.message}" for x in errors)
         msg = (f"no reply to {command!r} (the scope is answering other commands: it either does not know "
                "this query, or answered too late)")
@@ -941,7 +1013,7 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
             raise ScopeError("replies are out of step with the commands (an error-queue read returned "
                              f"{text[:40]!r}); reopen the scope") from None
 
-    def _drain(self, timeout: float, limit: int = 32, into: list[ScpiError] | None = None) -> list[ScpiError]:
+    def _drain(self, timeout: float, limit: int = _DRAIN_CAP, into: list[ScpiError] | None = None) -> list[ScpiError]:
         """Pop entries until `0,"No error"`. With `into`, entries read so far survive
         a reply that never comes (so a -200 read just before the scope went silent
         is not lost)."""
@@ -1476,6 +1548,17 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
         seen = set()
         while exc is not None and id(exc) not in seen:
             if isinstance(exc, (NoReply, TransportError)):
+                return True
+            seen.add(id(exc))
+            exc = exc.__cause__ or exc.__context__
+        return False
+
+    @staticmethod
+    def _has_cause(exc: BaseException, kind: type) -> bool:
+        """Is `exc`, or anything it was raised from, an instance of `kind`?"""
+        seen = set()
+        while exc is not None and id(exc) not in seen:
+            if isinstance(exc, kind):
                 return True
             seen.add(id(exc))
             exc = exc.__cause__ or exc.__context__
@@ -2121,8 +2204,8 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
     # ------------------------------------------------------------ DVM, counter
     def dvm(self) -> dict:
         """The value is only asked for while the DVM is on and its source channel is on. This is not a hang precaution (`:DVM:CURRent?`
-        with the DVM off answered `0.00E+00` and the unit stayed alive, one run, 2026-12-08): it makes the result honest, `value` is None
-        instead of that meaningless zero."""
+        with the DVM off answered `0.00E+00` on 2026-12-08 and the stale last reading, `-2.76E-03`, on 2026-12-09 15:08:17, the unit
+        alive both times): it makes the result honest, `value` is None instead of a meaningless zero or a stale reading."""
         enabled = self._b(":DVM?")
         out = {"enabled": enabled, "source": self.query(":DVM:SOUR?"),
                "mode": self._k(":DVM:MODE?", DVM_MODES), "value": None}
@@ -2157,7 +2240,8 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
 
     def counter(self) -> dict:
         """The value is only asked for while the counter is on and its source channel is on (not a hang precaution: `:COUNter:CURRent?`
-        with the counter off answered `0.00E+00` and the unit stayed alive, one run, 2026-12-08; `value` is None instead of that zero).
+        with the counter off answered `0.00E+00` on 2026-12-08 and the stale last reading, `4.40E+02`, on 2026-12-09 15:08:17, the unit
+        alive both times; `value` is None instead).
         Measured: `:COUN:CURR?` answers 0.0 on an open input."""
         enabled = self._b(":COUN?")
         out = {"enabled": enabled, "source": self.query(":COUN:SOUR?"),
@@ -2576,7 +2660,14 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
                     self._interrupted(e2, "a waveform fetch", left_behind())
                 raise
             problems: list[str] = []
-            after = restore_after_fetch(run_too, problems)
+            if self._has_cause(e, NotApplicableNow):
+                # a missed reply the unit then explained with -200: as at the base commit (where it latched) NOTHING more is sent, no
+                # pointer restore and no run, whatever the error queue held
+                after = "left"
+                problems.append("a query got no reply and the scope logged -200: nothing was sent after it (no pointer restore, no run)"
+                                + ("; the :WAV: readout pointers may be left as the read set them" if saved else ""))
+            else:
+                after = restore_after_fetch(run_too, problems)
             if stopped_by_us and not run_too and after == "left":
                 # no run goes out after a missed reply: the caller is told what the driver did and where it probably left the unit
                 problems.append("the driver had sent `:TRIG:STOP` for this read and no run was sent after the missed reply: the unit is "
@@ -2698,35 +2789,38 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
 
     # ------------------------------------------------------------ raw access
     def _gate(self, gate: str | None) -> None:
-        """Automatic preconditions of a raw query. None of these is a manual step. Which are findings and which precautions: the cursor
-        gate is a finding (enforced in `query`, so it holds on every path, not here); the others are precautions for fields that were
-        never queried with their feature off or under another trigger type (the five off-feature queries that WERE tried answered
-        zeros and are not gated)."""
+        """Automatic preconditions of a raw query. None of these is a manual step, and none prevents a hang (only `:CURSor:MITem?`
+        hangs this unit, and it is refused by name): they keep a result honest. A feature that is off answers a stale or empty
+        value (DVM and counter: zeros or the last reading; statistics `OFF`; decode an empty table), a field of another trigger
+        type answers the stored edge value, which is not the trigger in force (observed under SLOPe, UART and INTerval, 2026-12-09
+        15:08:16), and some queries get no reply and an execution error. The gate refuses, so that no such value is passed on."""
         if gate == "trig_edge" and self.query(":TRIG:TYPE?").strip().upper() != "EDGE":
-            raise NotAllowed("edge-trigger settings are only queried while the trigger type is EDGE (untested under another type; "
-                             "an automatic precaution)")
+            raise NotAllowed("edge-trigger settings are only queried while the trigger type is EDGE (under another type the unit "
+                             "answers the stored edge values, which are not the trigger in force; read the type's own settings with "
+                             "sds_trigger_config)")
         if gate == "trig_level":
             ttype = self.query(":TRIG:TYPE?").strip().upper()
             if ttype not in ("EDGE", "PULSE", "PULS"):
-                raise NotAllowed(f":TRIGger:EDGE:LEVel? is only queried under trigger type EDGE (verified) or PULSe (answered once); "
-                                 f"the type is {ttype!r}, which is untested (an automatic precaution, not a known hang)")
+                raise NotAllowed(f":TRIGger:EDGE:LEVel? is only queried under trigger type EDGE or PULSe; the type is {ttype!r}, "
+                                 "under which the unit answers the stored edge level (observed under SLOPe, UART and INTerval), "
+                                 "which is not the trigger in force")
         if gate and gate.startswith("trigtype:"):
             want = gate.split(":", 1)[1].upper()
             if self.query(":TRIG:TYPE?").strip().upper() not in (want, want[:4]):
                 raise NotAllowed(f"{want.lower()} trigger settings are only queried while that trigger type is selected "
-                                 "(untested under another type; a precaution)")
+                                 "(a field read while another type is selected is not the trigger in force)")
         if gate and gate.startswith("on:"):
             if not self._b(f":{gate.split(':', 1)[1]}?"):
                 raise NotAllowed(f"{gate.split(':', 1)[1]} is off: its settings are only queried while it is on "
-                                 "(untested with it off; a precaution)")
-        # The reading itself: an OFF feature answered 0.00E+00 (one run each, source channel not read, presumably the default one, on);
+                                 "(with it off the unit answers a stale or empty value, which is not a setting in force)")
+        # The reading itself: an OFF feature answered 0.00E+00 (2026-12-08) or its last reading (2026-12-09 15:08, DVM and counter);
         # a source channel that is OFF, whatever the feature state, was never tried.
         if gate == "dvm" and not self._source_on(self.query(":DVM:SOUR?")):
-            raise NotAllowed("the DVM source channel is off: that combination is untested, so the reading was not queried (an "
-                             "automatic precaution, not a known hang)")
+            raise NotAllowed("the DVM source channel is off: that combination was never tried, so the reading was not queried "
+                             "(the value would be a stale or meaningless one)")
         if gate == "counter" and not self._source_on(self.query(":COUN:SOUR?")):
-            raise NotAllowed("the counter source channel is off: that combination is untested, so the reading was not queried (an "
-                             "automatic precaution, not a known hang)")
+            raise NotAllowed("the counter source channel is off: that combination was never tried, so the reading was not queried "
+                             "(the value would be a stale or meaningless one)")
         # (no cursor gate: the raw path has no cursor value query; `query` still reads `:CURSor?` before any, as defence in depth)
 
     def raw_query(self, command: str, timeout: float | None = None) -> str:

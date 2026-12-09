@@ -1,16 +1,19 @@
 """Policy for raw SCPI passthrough: parsed structurally, allow-listed, default-deny.
 
 Raw commands skip the driver's validation, and this firmware can hang its whole
-SCPI processor (display and front panel included, until a forced power-off) on a
-query it dislikes: a single `:CURSor:MITem?` stopped everything every time it was sent: four
+SCPI processor (display and front panel included, until a forced power-off): ONE command
+did, a single `:CURSor:MITem?`, every time it was sent, five of five: four
 single sends (cursors off three times, 2026-12-08 22:12, 2026-12-09 03:33 and 03:41; cursors ON
 once, 2026-12-09 12:16) and the 2026-12-07 sequence that included it (cursors off); no software
-recovery. `Scope` never sends it in any cursor state (`is_cursor_mitem`).
+recovery. `Scope` never sends it in any cursor state (`is_cursor_mitem`). Other queries that
+"do not apply" (a feature that is off, a cursor value with cursors off) answer a stale or empty
+value, or get no reply and an execution error (-200) with the unit alive.
 The raw path carries NO cursor value query (only `:CURSor?` and the three other
 queries that answered with cursors off). As defence in depth for the typed methods,
 `Scope.query` reads `:CURSor?` itself right before any cursor value query
 (`is_cursor_value_query` below) and refuses unless the answer is ON (no flag, no
-switch), and `query`, `_query_bytes` and `_send` refuse anything that is not one
+switch; with cursors off such a query only costs a timeout and leaves -200 in the
+queue), and `query`, `_query_bytes` and `_send` refuse anything that is not one
 printable-ASCII line (`require_one_line`). A raw command is parsed into header
 mnemonics (a name and an optional numeric suffix each) and arguments, the
 decision is made on the parsed form, and anything ambiguous is refused:
@@ -83,8 +86,8 @@ DENY_RULES: tuple[tuple[str, str, str], ...] = (
      "probe; USB writes then timed out for a long period): never sent"),
     ("TRIGger:DELay:SOURce", "set", "the same X/L/H list setter as TRIGger:PATTern:INPut, which hung the instrument's USB writes: "
      "never sent"),
-    ("CURSor:IXDelta", "any", "one of the two cursor queries of the first hang (2026-12-07; -200 and no reply with cursors off, the unit "
-     "kept answering); with cursors ON it answered (1.429E+03, MANual,X, 2026-12-09), but the raw path carries no cursor value query: "
+    ("CURSor:IXDelta", "any", "with cursors off it gets no reply and -200 (2026-12-07, twice; 2026-12-09 15:08:31), the unit kept "
+     "answering; with cursors ON it answered (1.429E+03, MANual,X, 2026-12-09), but the raw path carries no cursor value query: "
      "sds_cursor_values reads it"),
     ("CURSor:MITem", "any", "this query hung the whole instrument every time it was sent: four single sends (cursors off three times, "
      "2026-12-08 22:12, 2026-12-09 03:33 and 03:41; cursors ON once, MANual,X, 2026-12-09 12:16) and the 2026-12-07 sequence; never "
@@ -93,8 +96,9 @@ DENY_RULES: tuple[tuple[str, str, str], ...] = (
 
 # Cursor queries that answered with cursors OFF (`:CURSor?` OFF, `:CURSor:TAGStyle?`, `XREFerence?`, `YREFerence?`: docs/research/
 # command-matrix.md; the first two again, immediately before each of the three hangs). Every OTHER cursor query counts as a
-# cursor value/result query, because none was ever observed answering with cursors off and the one that was sent alone hung the
-# unit. These four are exact matches (short or long form), no other abbreviation.
+# cursor value/result query (with cursors off the value queries X1?, X2?, XDELta?, IXDelta?, Y1? got no reply and -200, and
+# `:CURSor:MITem?` hung the unit), and is read only through the typed methods behind the cursor gate. These four are exact
+# matches (short or long form), no other abbreviation.
 CURSOR_SAFE_QUERIES = ("CURSor", "CURSor:TAGStyle", "CURSor:XREFerence", "CURSor:YREFerence")
 
 
@@ -201,8 +205,10 @@ READ_ALLOW: tuple[tuple[str, str | None], ...] = (
     ("CHANnel<1-4>:SKEW", None), ("CHANnel<1-4>:VISible", None), ("CHANnel<1-4>:LABel", None),
     ("CHANnel<1>:LABel:TEXT", None),
     ("TRIGger:MODE", None), ("TRIGger:TYPE", None), ("TRIGger:STATus", None),
-    # `:TRIGger:EDGE:LEVel?` answered under type EDGE (verified) and under PULSe (`0.00E+00`, one run, 2026-12-08); under any other
-    # type it was never tried: the gate "trig_level" refuses automatically (untested). The other edge fields keep the EDGE-only check.
+    # `:TRIGger:EDGE:LEVel?` answered under type EDGE (verified), under PULSe (`0.00E+00`, 2026-12-08) and under SLOPe, UART and
+    # INTerval (`1.50E+00`, the stored edge level, 2026-12-09 15:08:16; the unit stayed alive): under any type but EDGE and PULSe the
+    # gate "trig_level" refuses, because the stored edge level is not the trigger in force (the raw path is not widened). The other
+    # edge fields keep the EDGE-only check.
     ("TRIGger:EDGE:LEVel", "trig_level"),
     ("TRIGger:EDGE:SOURce", "trig_edge"),
     ("TRIGger:EDGE:SLOPe", "trig_edge"), ("TRIGger:EDGE:COUPling", "trig_edge"),
@@ -211,10 +217,10 @@ READ_ALLOW: tuple[tuple[str, str | None], ...] = (
     ("WAVeform:POINt", None), ("WAVeform:WIDTh", None), ("WAVeform:MAXPoint", None),
     ("WAVeform:BYTeorder", None),
     ("DVM", None), ("DVM:SOURce", None), ("DVM:MODE", None),
-    # Answered with the feature OFF (one run each, 2026-12-08, healthy unit): `0.00E+00`. So an off feature is not a reason to
-    # refuse: the reply is returned as is (a meaningless zero; the typed `dvm()` / `counter()` report None then). In those runs the
-    # source channel was NOT read (the default source, presumably on). The gates refuse, whatever the feature state, when the source
-    # channel is OFF: never tried (an automatic precaution, worded as untested).
+    # Answered with the feature OFF: `0.00E+00` (2026-12-08, healthy unit) and the stale last reading (2026-12-09 15:08:17). So an
+    # off feature is not a reason to refuse: the reply is returned as is (a meaningless zero or a stale reading; the typed `dvm()` /
+    # `counter()` report None then). In those runs the source channel was NOT read (the default source, presumably on). The gates
+    # refuse, whatever the feature state, when the source channel is OFF: that combination was never tried.
     ("DVM:CURRent", "dvm"), ("COUNter:CURRent", "counter"),
     ("COUNter", None), ("COUNter:SOURce", None), ("COUNter:MODE", None),
     ("MEASure", None), ("MEASure:MODE", None), ("MEASure:SIMPle:SOURce", None), ("MEASure:ADVanced:STATus", None),
@@ -224,7 +230,8 @@ READ_ALLOW: tuple[tuple[str, str | None], ...] = (
     ("DIGital", None), ("DIGital:THReshold", None), ("DECode", None), ("SEARch", None), ("MTESt", None),
     ("FUNCtion<1>", None), ("FUNCtion<1>:OPERation", None), ("FUNCtion<1>:SOURce", None),
     # Cursors: only the four that answered with cursors OFF. NO cursor value query is here (X1, X2, XDELta, Y1, Y2, YDELta, MODE,
-    # SOURce1/2, ...): none was ever seen answering, with cursors on or off (TODO-VERIFY), and one with cursors OFF hung the unit.
+    # SOURce1/2, ...): with cursors OFF all but MODE? and SOURce1? got no reply and -200 (the unit stayed alive); the others were
+    # answered only with cursors ON in `MANual,X` (the typed `sds_cursor_values` reads them).
     # `Scope.query` still reads `:CURSor?` before any cursor value query as defence in depth for the typed methods.
     ("CURSor", None), ("CURSor:TAGStyle", None), ("CURSor:XREFerence", None), ("CURSor:YREFerence", None),
     # (TRIGger:PATTern:INPut and TRIGger:DELay:SOURce are readable through the generated, type-gated entries;
@@ -366,7 +373,7 @@ def check_raw(command: str) -> tuple[list[str], bool, str | None]:
         raise NotAllowed(
             f"{shown} is not in the raw query allow-list (queries seen answered by the probe, spelt in "
             "full or in the standard short form). An unknown query gets no reply and costs a full "
-            "timeout (and this firmware has hung on one it did not expect): use the specific tools")
+            "timeout (and one query, `:CURSor:MITem?`, hung this firmware): use the specific tools")
     if any(_entry_matches(entry, parsed, mnemonics) for entry in WRITE_ALLOW):
         return mnemonics, False, None
     raise NotAllowed(f"{shown} is not in the raw write allow-list (the driver's own configuration setters "

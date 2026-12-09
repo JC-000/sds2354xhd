@@ -99,12 +99,11 @@ CMDS: dict[str, tuple[str, str]] = {
     "query.advanced_value.other_type": ("unverified", "an item whose measurement type is none of PKPK, OVSP, MAX, MIN, AMPL, TOP, BASE, MEAN, RMS, FREQ, PER, RISE, FALL, PWID, NWID, DUTY (observed 2026-12-09: P3, P4 and P1/P2 at the panel): never queried"),
     "query.advanced_value.with_source2": ("unverified", "an item with a second source: never queried"),
     "query.advanced_statistics.when_off": ("unverified", ":MEASure:ADVanced:P<n>:STATistics? with statistics off, for anything but P1 MEAN with P1 ON and of type PKPK: never sent (P1 MEAN answered the text OFF with P1 PKPK, 2026-12-09 12:53, one observation)"),
-    "trigger.pulse.tlower.outer": ("unverified", ":TRIGger:PULSe:TLOWer under limit OUTer: accepted without error but NOT applied in one observation (2026-12-09 13:57:04, 1.0E-04 read back 2.00E-09): refused"),
-    "trigger.pulse.tlower.other_limit": ("unverified", ":TRIGger:PULSe:TLOWer under limit LESSthan, or when the limit mode cannot be established before sending (a different trigger type selected in the same call without `limit`): never sent. Observed applied under INNer (13:38:32, 1.8e-4) and GREATerthan (13:57:05, 1.5E-04)"),
+    "trigger.pulse.tlower.other_limit": ("unverified", ":TRIGger:PULSe:TLOWer under limit LESSthan, or when the limit mode cannot be established before sending (a different trigger type selected in the same call without `limit`): never sent. Observed applied under INNer (13:38:32, 1.8e-4), GREATerthan (13:57:05, 1.5E-04) and OUTer (15:22:06, with the upper limit set first)"),
     "query.search_count.other_modes": ("unverified", ":SEARch:COUNt? in a mode other than EDGE: never sent"),
     "query.advanced_statistics": ("verified", ":MEASure:ADVanced:P<n>:STATistics? MEAN answered a number with more digits (8.93229E-04); 2026-12-09 12:53: MEAN on P1, P2, P3 and CURRent, MAXimum, MINimum, STDev, COUNt on P1 (PKPK) answered numbers; 13:37: MEAN for each of the fifteen types on P3, all six kinds on P3 (DUTY), MEAN and COUNt on P4 (FREQ); with statistics OFF, MEAN on P1 answered the text OFF (no hang)"),
     "query.cursor_values": ("verified", "with cursors ON in mode `MANual,X` only (one unit, 2026-12-09): :CURSor:MODE?, SOURce1?, X1?, X2?, XDELta?, IXDelta? each answered once with the unit alive and the error queue empty. Y1?/Y2?/YDELta? answered `***` (not applicable in X mode; the tool returns null). Every cursor value query is preceded by an automatic `:CURSor?` read and not sent unless it answers ON"),
-    "query.cursor_values.other_modes": ("unverified", "cursor value queries in any mode other than `MANual,X` (track, measure, Y and XY manual), and :CURSor:SOURce2? in any mode (no reply and -200 in MANual,X, the unit stayed alive): never observed answering, and no tool sends them (in any other mode the state read sends only the mode, and the value read is refused after the mode read). :CURSor:MITem? is not in this list: every send hung the unit (four single sends, three with cursors off and one with cursors ON in MANual,X, plus the 2026-12-07 sequence) and it is never sent by any path, set form included"),
+    "query.cursor_values.other_modes": ("unverified", "cursor value queries in any mode other than `MANual,X` (track, measure, Y and XY manual), and :CURSor:SOURce2? in any mode (no reply and -200 in MANual,X, MANual,Y and MANual,XY, seven times 2026-12-09 12:13:36 to 15:20:32, the unit alive each time; it answered in TRACk and MEASure modes at 15:2x, per the probe log): the value queries were never observed answering in these modes, and no tool sends any of them (in any other mode the state read sends only the mode, and the value read is refused after the mode read). :CURSor:MITem? is not in this list: every send hung the unit (four single sends, three with cursors off and one with cursors ON in MANual,X, plus the 2026-12-07 sequence) and it is never sent by any path, set form included"),
     "query.mask_counts": ("verified", ":MTESt:COUNt? with the mask test ON (one unit, 2026-12-09 12:55; the mask was made and the test switched on at the panel) answered `FAIL,0,PASS,0,TOTAL,0` with operate OFF and `FAIL,0,PASS,38,TOTAL,38` after :MTESt:OPERate ON (and again after OFF). With the mask test OFF it was NOT sent"),
     "query.search_count": ("verified", ":SEARch:COUNt? answered an integer (0 on an open input) with search on, EDGE mode, source on"),
     "query.search_event": ("verified", ":SEARch:EVENt? answered `1` (count 2) with search ON, mode EDGE and the acquisition STOPPED (one unit, 2026-12-09 12:54:07)"),
@@ -189,9 +188,6 @@ def cmd_refusal(cid: str) -> str | None:
         return (f"{cid}: withheld: never sent to this unit and not callable through any tool or raw path (the self-calibration status "
                 "query shares its header with the start command and might start a second calibration)")
     note = CMDS.get(cid, ("", ""))[1]
-    if cid == "trigger.pulse.tlower.outer":  # it WAS sent live: do not say "never sent"
-        return (f"{cid}: unverified on this firmware (refused: observed not to apply): refused until it has been verified live. "
-                f"What is known: {note}")
     return (f"{cid}: unverified on this firmware (implemented from the programming guide, never sent to the "
             "instrument): refused until it has been verified live" + (f". What is known: {note}" if note else ""))
 
@@ -355,10 +351,12 @@ NOTES[("trigger.pulse", "source")] = ("verified: C1 then C2 set and read back (o
 NOTES[("trigger.slope", "source")] = ("verified: C2 then C1 set and read back (one unit, 2026-12-09 13:38:33); C3 and C4 by extension "
                                       "(never sent; the tool requires the channel to be on)")
 NOTES[("trigger.pulse", "tlower")] = ("verified numerically (one unit): 1.8e-4 under limit INNer (read back 0.00018, tupper 0.00024, 2026-12-09 13:38:32) "
-                                      "and 1.5E-04 under limit GREATerthan (read back 1.50E-04, 13:57:05). Under OUTer it was accepted without error "
-                                      "but NOT applied (1.0E-04 read back 2.00E-09, one observation, 13:57:04): refused "
-                                      "(trigger.pulse.tlower.outer); under LESSthan never sent: refused (trigger.pulse.tlower.other_limit). "
-                                      "sds_trigger_config reads the limit mode itself just before. Numeric values other than the ones above are by extension")
+                                      "and 1.5E-04 under limit GREATerthan (read back 1.50E-04, 13:57:05). Under OUTer: not applied at 13:57:04 (1.0E-04 "
+                                      "accepted without error, read back 2.00E-09, the upper limit had not been set first), applied at 15:22:06 with "
+                                      "tupper set first (2E-4, then tlower 1E-4, read back 1.00E-04); in one call the driver sends tupper first and "
+                                      "reads tlower back, and says so if it was not applied. Under LESSthan never sent: refused "
+                                      "(trigger.pulse.tlower.other_limit). sds_trigger_config reads the limit mode itself just before. "
+                                      "Numeric values other than the ones above are by extension")
 VERIFIED["function"].add("source1")
 NOTES[("function", "source1")] = ("verified on function 1 only (the index rule), function ON, operation ADD (C2 then C1 set and read back, one unit, "
                                   "2026-12-09 13:38:33) and operation FFT (C2 read back, then C1, 13:57:06-13:57:07); channels C3 and C4 by "

@@ -10,7 +10,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 import siglent_sds2354xhd.mcp_server as srv
 from fake_scope import FakeScope
 from fake_usb import FakeUsbDevice
-from siglent_sds2354xhd.errors import InstrumentUnresponsive, NoReply, ScopeError, TransportError
+from siglent_sds2354xhd.errors import InstrumentUnresponsive, NoReply, NotApplicableNow, ScopeError, TransportError
 from siglent_sds2354xhd.files import resolve_output
 from siglent_sds2354xhd.scope import Scope
 from siglent_sds2354xhd.transport import UsbtmcTransport
@@ -285,29 +285,43 @@ def test_the_waveform_wait_is_generous_not_five_seconds():
 
 
 # ----------------------------------------- N4: -200 then silence, first call
-@pytest.mark.parametrize("delay", [2, 3, 5])
-def test_a_readable_minus_200_after_a_missed_reply_is_reported_as_a_probable_hang(delay):
+def _silent_then_dies_after(fake, delay):
+    """`:TIM:SCAL?` gets no reply and a -200, and the unit then answers `delay` more commands before it stops (the follow-up is
+    `*IDN?`, the error queue twice (the -200, then `0,"No error"`), `*IDN?`: four commands)."""
+    orig = fake.respond
+
+    def respond(c):
+        if c.strip().upper() == ":TIM:SCAL?":
+            fake.push_error(-200, "Execution error")
+            fake.countdown = delay
+            return None
+        return orig(c)
+
+    fake.respond = respond
+
+
+@pytest.mark.parametrize("delay", [0, 1, 2, 3])
+def test_a_unit_that_dies_at_any_step_of_the_follow_up_is_latched_as_hung(delay):
+    """Silence on ANY step of the follow-up (the liveness query, the first or the last error-queue read, the final liveness
+    query) is the hang signature: latched on the first call, and nothing more is sent afterwards."""
     fake, s = mk()
-    fake.wedge_delay = delay
-    fake.state["MEASure"] = True  # measurement on, item not switched on: the fake's ASSUMED wedge (a cursor query would be refused
-    #                               by the driver's cursor guard before it was sent, which is the point of that guard)
-    with pytest.raises(InstrumentUnresponsive, match="-200") as ei:
-        s.query(":MEAS:SIMP:VAL? PKPK")
-    assert "probably hung" in str(ei.value) and "forced power-off" in str(ei.value)
-    assert s.dead  # on the first call, not the next
+    _silent_then_dies_after(fake, delay)
+    with pytest.raises(InstrumentUnresponsive) as ei:
+        s.query(":TIM:SCAL?")
+    assert "forced power-off" in str(ei.value) and "does not apply" not in str(ei.value)
+    assert s.dead
     n = len(fake.log)
     with pytest.raises(InstrumentUnresponsive):
         s.query("*IDN?")
     assert len(fake.log) == n
 
 
-def test_minus_200_unreadable_because_the_scope_already_stopped_is_a_hang_too():
+def test_a_unit_that_answers_the_whole_follow_up_is_not_hung():
     fake, s = mk()
-    fake.wedge_delay = 1  # *IDN? is answered, the error queue is not
-    fake.state["MEASure"] = True  # the fake's assumed wedge (see above)
-    with pytest.raises(InstrumentUnresponsive):
-        s.query(":MEAS:SIMP:VAL? PKPK")
-    assert s.dead
+    _silent_then_dies_after(fake, 4)  # dies only after the four follow-up commands: they were all answered
+    with pytest.raises(NotApplicableNow):
+        s.query(":TIM:SCAL?")
+    assert not s.dead
 
 
 def test_an_unknown_query_with_minus_113_is_still_just_a_missed_reply():

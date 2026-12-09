@@ -53,8 +53,11 @@ disagree, the probe wins.
     says looks like it), then write the original back, in a `finally` path, a
     failed restore is noted in `sync_info`, not raised. Tokens use only bits any
     IEEE 488.2 device is expected to implement (OPC, QYE, DDE, EXE, CME) with
-    CME set, so they are never 0 or 1, never the original and never the
-    previous token (a scope that does not implement bits 1 and 6 still reads them
+    CME set, so they are never 0 or 1, never the original, never the previous
+    token, never the value just read from `*ESE?` and never a token in the
+    leftover record (a token equal to a value already in the register would not
+    show that its own write arrived; fixed 2026-12-09, it had shown up as a
+    flaky test: 2 failures in 20 runs observed; 1 in 16 is the computed chance) (a scope that does not implement bits 1 and 6 still reads them
     back). If the original value is one a crashed sentinel could have left, it is
     noted and restored as found.
   - **The `*ESE` route is switched off for the whole PROCESS** (a class attribute) by the first problem it meets: a later session of
@@ -143,9 +146,11 @@ reply says the setting may or may not have been applied.
 
 **Just after power-on (observed once, 2026-12-09).** The unit appears on USB (the host lists it) before it answers. A `:TRIG:STAT?` sent about 5 s after the unit
 re-appeared on USB got no reply and `-200` was logged (the log shows the failure at 11:15:01, a call that took 5.38 s in all; the "about 5 s after the unit re-appeared" is the
-session's own account of the launch, not in the log), so the driver reported "probably hung" and sent nothing more; the unit was fine once it had finished booting (a health
-check at 11:34:48 was clean, and the owner confirmed it had booted). The driver does not retry, and its error text does not mention booting: a missed reply
-on a unit that was just powered on is told apart from a hang only by waiting until the trace is on the screen and trying again.
+session's own account of the launch, not in the log), so the driver then reported "probably hung" and sent nothing more; the unit was fine once it had finished booting (a health
+check at 11:34:48 was clean, and the owner confirmed it had booted). Since the rule change described in "No reply plus execution error" below, a missed reply
+with `-200` whose follow-up the unit answers is `NotApplicableNow` (nothing is latched; the error text states what was observed, lists this booting case among the
+ones seen, and says that a unit just powered on needs time: wait and try again): after a power cycle, wait until the unit has booted before the first session, as before.
+A `:TRIG:STAT?` is a query that always applies, so this case is a unit that is not ready, not a query that does not apply.
 
 ## Reply shapes
 
@@ -199,12 +204,13 @@ enough. (Live-run logs of the three runs; not committed.)
   that mode only; other modes (track, measure, manual Y and XY) and the Y values
   were never tried. Of the cursor setters only on/off and the X positions were sent later the same day
   (13:22:40, "Verified live on 2026-12-09"); mode, axis, source and Y were not.
-  - **`:CURSor:SOURce2?` in `MANual,X`: no reply and `-200`, twice, and the unit
-    stayed alive** (once through `sds_cursors` at 12:13:36, once alone at
+  - **`:CURSor:SOURce2?` in the MANual modes: no reply and `-200`, seven times, and the unit
+    stayed alive; it answered in TRACk and MEASure modes** (probe log 2026-12-09, 15:2x, the lines around 1554 to 1580; the other five
+    silences were 15:20:04 in `MANual,X`, 15:20:13 in `MANual,Y` and 15:20:17, :28 and :32 in `MANual,XY`). The two at 12:13:36 and 12:15:58 in `MANual,X` (once through `sds_cursors` at 12:13:36, once alone at
     12:15:55; the clock kept counting, traces stayed live, the owner's keys
-    worked, `*IDN?` answered). It is not a hang. The driver had called it one
-    ("probably hung", the `-200` rule) and stopped; that rule is unchanged for every
-    command. The false alarm is avoided by never sending the query: the state read
+    worked, `*IDN?` answered; the exact time of the second is 12:15:58 in the probe log). It is not a hang. The driver had called it one
+    ("probably hung", the old `-200` rule) and stopped; that rule was replaced on 2026-12-09 (see "No reply plus execution error").
+    The query is still never sent (it only costs a timeout): the state read
     sends `:CURSor:SOURce2?` in no mode (source 2 is reported as null with a note).
     The guide documents the query without saying in which modes it applies.
   - **`:CURSor:MITem?` with cursors ON (`MANual,X`), 2026-12-09 12:16: no reply, then
@@ -219,9 +225,10 @@ enough. (Live-run logs of the three runs; not committed.)
 - **Cursor queries other than these:** the 2026-12-07 `IXDelta?` logged `-200`
   with cursors OFF and the unit kept answering. The queries that were observed to
   answer with cursors off are `:CURSor?`, `:CURSor:TAGStyle?`,
-  `:CURSor:XREFerence?` and `:CURSor:YREFerence?` (docs/research/command-matrix.md).
-  `:CURSor:MODE?` and `:CURSor:SOURce?` answered at the first probe, when the
-  cursor state was not read, so they count as value queries (guarded). TODO-VERIFY:
+  `:CURSor:XREFerence?` and `:CURSor:YREFerence?` (docs/research/command-matrix.md), and, on
+  2026-12-09 15:08:17, `:CURSor:MODE?` (`MANual,X`) and `:CURSor:SOURce1?` (`C1`). With cursors off `X1?`, `X2?`, `XDELta?`, `IXDelta?` and `Y1?`
+  each got no reply and `-200`, and the unit was alive after each (see "No reply plus execution error"). They all still
+  count as value queries (guarded: the guard saves the timeout). TODO-VERIFY:
   what any cursor value query answers in a mode other than `MANual,X`.
 - **Guard in the driver:** the raw path (`sds_raw_query`, CLI `raw`) carries no
   cursor value query at all, only the four that answered with cursors off. The
@@ -246,7 +253,7 @@ enough. (Live-run logs of the three runs; not committed.)
   through a reply (`TransportError`, not silence) now marks the `Scope` out of
   step until `sync()`; a plain timeout is still handled by the sentinel sync.
 
-**Value queries of other features that are off: five tried, none hung.** One
+**Value queries of other features that are off: none hung (five tried on 2026-12-08, more on 2026-12-09, below).** One
 run each on 2026-12-08 (22:10, healthy unit; live-run log, not committed), each
 followed by a liveness check that passed. The source channel of the DVM and the
 counter was not read in those runs (presumably the default, on):
@@ -260,27 +267,96 @@ counter was not read in those runs (presumably the default, on):
 | `:COUNter:CURRent?` | counter OFF | `0.00E+00` |
 
 (The counter query had also answered `0.00E+00` in the earlier scan.) So the
-driver no longer treats these as hang risks: the typed readings (`dvm()`,
+driver does not treat these as hang risks: the typed readings (`dvm()`,
 `counter()`, `advanced_values()`) report an off feature as off instead of passing
-a meaningless zero on, and the raw path answers the DVM, counter and edge level
-readings without any manual step. Everything else of this kind was never tried:
-statistics, mask counts, search results, history frame and time, decode results,
-other edge-trigger fields under another type, `:TRIGger:EDGE:LEVel?` under a type
-other than EDGE and PULSe, and a DVM or counter reading whose source channel is
-off (whatever the feature state). Those keep an automatic check that refuses, worded
-as untested; they are precautions, not findings. (Since 2026-12-09, see "Verified live on 2026-12-09" below, the statistics
-query with statistics off was sent once, P1 MEAN, and answered the text `OFF`; mask counts, search event, history frame and time
-and the UART decode result were sent once each with their feature ON. The same queries with the feature OFF were still not sent.)
+a meaningless zero or a stale value on, and the raw path answers the DVM, counter and edge level
+readings without any manual step. On 2026-12-09 15:08 the other feature-off queries (statistics, search, history, mask,
+decode, edge fields under other trigger types) were sent too: see "No reply plus execution error" below. What is still
+never tried: `:TRIGger:EDGE:LEVel?` and the other edge fields under the remaining trigger types, and a DVM or counter
+reading whose source channel is off (whatever the feature state): those keep an automatic check that refuses and says so.
+(Since 2026-12-09, see "Verified live on 2026-12-09" below, mask counts, search event, history frame and time
+and the UART decode result were also sent once each with their feature ON.)
 
 When a missed reply is followed by silence on `*IDN?` for the whole patient
-check, or by a `-200` in the error queue (the signature observed on the real
-unit: `-200` logged, then silence), the driver raises `InstrumentUnresponsive`
-(not answering / probably hung, do not retry, forced power-off required) on the
-first call and refuses to send anything more through that `Scope`. The MCP
-server latches the same state (per process: the CLI and other server instances
+check, or by silence on any later step of the follow-up (the error-queue read, the final `*IDN?`; the signature observed on the real
+unit for `:CURSor:MITem?`: no reply, then nothing), the driver raises `InstrumentUnresponsive`
+(not answering, do not retry, forced power-off required) on the
+first call and refuses to send anything more through that `Scope`. A follow-up that is answered in full, with `-200` and
+nothing else in the queue, raises `NotApplicableNow` instead and latches nothing. The MCP
+server latches the hang state (per process: the CLI and other server instances
 do not see it) until `sds_health_check` passes; persistent USB transport
 failures (two in a row) latch it too. Setting and clearing the latch happen
 under the server's lock.
+
+### No reply plus execution error: not a hang (2026-12-09)
+
+One unit, one firmware. The driver used to assume that "a query gets no reply and the error queue then shows `-200`" is how a hang
+begins, and latched "probably hung". The live logs show otherwise. Every row is a query that got no reply, with `-200,"Execution error"`
+in the queue, and the unit answering the next queries normally (error-queue read, `*IDN?`):
+
+| Query | State | When (log) |
+|---|---|---|
+| `:HISTory:TIME?` | history OFF | 15:08:07 (probe log) |
+| `:CURSor:X1?` | cursors OFF | 15:08:20 |
+| `:CURSor:X2?` | cursors OFF | 15:08:24 |
+| `:CURSor:XDELta?` | cursors OFF | 15:08:27 |
+| `:CURSor:IXDelta?` | cursors OFF | 15:08:31 |
+| `:CURSor:Y1?` | cursors OFF | 15:08:34 |
+| `:CURSor:SOURce2?` | cursors ON, `MANual,X` | 12:13:36 (MCP log), 12:15:58 (cursor probe log), 15:20:04 (probe log) |
+| `:CURSor:SOURce2?` | cursors ON, `MANual,Y` | 15:20:13 (probe log) |
+| `:CURSor:SOURce2?` | cursors ON, `MANual,XY` | 15:20:17, 15:20:28, 15:20:32 (probe log) |
+| `:FUNCtion1:INVert?` | math F1 ON, operation FFT | 13:27:37 (MCP log) |
+| `:FUNCtion1:INVert?` | math F1 ON, every operation tried except ADD, SUBTract, MULTiply, DIVision (16 times, INTegrate, DIFF and the others) | 15:29:06 to 15:30:02, and once at 15:31:09 (probe log) |
+| `:FUNCtion1:FILTer:HFRequency?` | math F1 ON, operation other than BPASs/BREJect | 15:31:06, 15:31:20 (probe log) |
+| `:TRIGger:PATTern:LEVel?` | the bare form, without a source argument (`:TRIG:PATT:LEV? C1` answered `C1,0.00E+00` at 15:13:21) | 15:13:24 (probe log) |
+| `:CURSor:IXDelta?` | cursors OFF | 2026-12-07, twice (notes above; not in the 2026-12-09 logs) |
+
+That is 34 observations on 2026-12-09 in the three logs (6 at 15:08, 1 pattern level, 5 `SOURce2?` at 15:20, 17 `INVert?` from 15:29 to 15:31, 2
+`HFRequency?`, `SOURce2?` at 12:13:36 and 12:15:58, `INVert?` at 13:27:37), 36 with the two of 2026-12-07, none followed by a hang. A separate case, with a
+different cause, is the 11:15:01 `:TRIG:STAT?` on a unit that was still booting (see "Just after power-on"); it is not counted. `:CURSor:SOURce2?` ANSWERED in TRACk
+and MEASure modes (probe log 15:2x, lines 1554 to 1580), so the earlier statement that it never answered is withdrawn; the driver still sends it in no mode.
+(An earlier note counted `:CURSor:SOURce2?` three times for 12:13 to 12:15; the
+logs read for this section show two in that window, 12:13:36 and 12:15:58.) What the cases have in common is only what was observed: no reply, `-200`, and
+a unit that answered afterwards. The cause is not shown: it was a query that does not exist in the current state in every case but one (the booting unit).
+The same sweep at 15:08 (liveness check after each) found these
+feature-off queries ANSWERING, the unit alive:
+
+| Query | State | Reply (probe log) |
+|---|---|---|
+| `:MEAS:ADV:P1:STAT? MEAN` | measurement OFF | `OFF` (15:08:03) |
+| `:SEARch:COUNt?`, `:SEARch:EVENt?` | search OFF | `0`, `0` (15:08:03) |
+| `:HISTory:FRAMe?` | history OFF | `0` (15:08:03) |
+| `:MTESt:COUNt?` | mask test OFF | `FAIL,0,PASS,38,TOTAL,38` (the stale counts of the earlier run; 15:08:07) |
+| `:DECode:BUS1:RESult?` | decode OFF | `i2c,address,data;` (an empty table; 15:08:07) |
+| `:TRIG:EDGE:LEVel?`, `SOURce?`, `SLOPe?` | trigger type SLOPe | `1.50E+00`, `C2`, `RISing` (15:08:16) |
+| `:TRIG:EDGE:LEVel?` | trigger type UART, INTerval | `1.50E+00` (15:08:16, 15:08:17) |
+| `:DVM:CURRent?` | DVM OFF | `-2.76E-03` (the stale last reading, not a zero; 15:08:17) |
+| `:COUNter:CURRent?` | counter OFF | `4.40E+02` (stale; 15:08:17) |
+| `:CURSor:MODE?`, `:CURSor:SOURce1?` | cursors OFF | `MANual,X`, `C1` (15:08:17) |
+
+**The hang signature is different.** `:CURSor:MITem?` (five of five, cursors off and on): no reply, and then the error-queue read and `*IDN?` get no reply
+either (12:16:12 to 12:16:20 in the cursor probe log: the query, the error-queue read and the liveness query all `NoReply`). The 03:33 run's `*IDN?` was silent for 10 s.
+
+**The driver's rule (from 2026-12-09).** After a missed reply the driver runs ONE follow-up exchange and decides only when it is complete:
+(1) the liveness query (the `*ESE` sentinel or `*IDN?`, as before); (2) the error queue read to its end (cap 32 entries: a queue not empty
+after the cap is not "read to its end" and latches); (3) if the queue held only `-200`: ONE `*IDN?` with the ordinary timeout (no `*ESE`
+write, no retry, no patient exchange: a unit that died after step 2 costs exactly one more query than before this rule). Silence on any step: latched as a hang,
+nothing more is sent. All answered and the queue held only `-200`: `NotApplicableNow`
+(subclass of `NoReply`), nothing latched, no retry. `-200` together with other entries, or in a queue that could not be read to its end, still latches
+(not a pattern seen with the unit alive). `-113` (unknown header) is unchanged. The review objection "a unit that answers the error queue and then
+dies" is covered by step 3 and by the per-step tests; a unit that dies after step 3 would be caught by the next command (that command plus a full liveness
+exchange). Residual, the same as for a plain `NoReply`: a late reply that arrives after step 3 is not discarded and the next query takes it (a reply
+whose request timed out was measured as lost, not queued). A second limit, shown in the offline model only and never seen on the unit: an execution
+error left in the queue by an EARLIER command whose confirmation read was lost (`_confirm`, the pointer restore: liveness check only, the queue is not
+re-read) can make a later, merely slow query look like the no-reply-plus-execution-error case (`NotApplicableNow` for a `-200` it did not cause), and a
+late reply can then be returned once to the next query before the stream is back in step. The order (liveness, queue, liveness) was run on the unit once (2026-12-09, `:HISTory:TIME?` with history off: `NotApplicableNow` after 3.4 s, the
+next queries answered and the error queue was empty afterwards); the probes' order was queue, then `*IDN?`. A `:SYST:ERR?` slower than the liveness timeout after any missed reply latches at once (no patient look again): the same shape as the hang, not
+proof of it. `*OPC?` after a slow write, unanswered with `-200`, latches with the `-200` named. In a waveform fetch a `NotApplicableNow` sends nothing afterwards
+(no pointer restore, no run).
+
+**What is still unknown.** One unit, one firmware. `:CURSor:MITem?` in a measure cursor mode was never tried (it hung the unit in `MANual,X` and with cursors off, and
+it must not be tried). Whether another unit or firmware hangs on one of the queries above is unknown. The queries that did not apply are not proven
+harmless in other states. The 15:08 sweep sent each feature-off query once.
 
 ### What a forced power cycle resets (observed once, 2026-12-09)
 
@@ -528,26 +604,29 @@ allows only what was observed and refuses the rest as unverified (named in each 
   Math F1 switched ON, operation ADD: `source1` C2 then C1. Decode ON with bus 1 ON: list view D1 then OFF (log lines 336-373). Marked: `trigger.pulse` `source` and
   `tlower`, `trigger.slope` `source` (C3 and C4 by extension), `trigger.uart` `ttype` (the whole enum RX|TX), `function` `source1` (index rule: function 1 only; the tool also
   refuses it under any operation but ADD and FFT, see the 13:57 entry), `decode.list_view` (D1 and OFF; D2 refused; allowed only with decode and bus 1 on). `tlower` was observed
-  under limit INNer here and under GREATerthan (not OUTer) at 13:57 (below). The list view is also allowed after this call's own `:DEC ON` and `:DEC:BUS1 ON` (stated extension).
+  under limit INNer here, under GREATerthan at 13:57 and under OUTer at 15:22:06 with the upper limit set first (below). The list view is also allowed after this call's own `:DEC ON` and `:DEC:BUS1 ON` (stated extension).
   Not sent: pulse and slope sources C3/C4, `source2` of a function, functions 2-4, a list view D2.
 - **Math, 13:27:17 and 13:27:37 (through the tool).** `operation` FFT sent while F1 was OFF was accepted and read back ADD (ignored): `sds_math` now refuses settings while the
   function is off, before sending. With F1 ON, FFT was applied (13:27:37), but the read-back then sent `:FUNCtion1:INVert?`, which got no reply and `-200` with the unit alive
-  (clock, FFT trace and touch fine, health check clean at 13:29:46); the driver latched a probable hang, as it must. `sds_math` no longer reads invert, position, scale and
+  (clock, FFT trace and touch fine, health check clean at 13:29:46); the driver then latched a probable hang (the old rule; today it would be `NotApplicableNow`, nothing latched). `sds_math` no longer reads invert, position, scale and
   source2 under FFT (the guide gives the last three for arithmetic and algebra operations; TODO-VERIFY, only INVert was observed). Operation ADD set again with F1 ON (13:29:48) was applied.
-  (The 13:27:37 call itself ended in the probable-hang error; that FFT was applied is known from the owner's screen. FFT then ADD through the tool, each read back: 13:57:06-07, below.)
+  (The 13:27:37 call itself ended in the old probable-hang error; that FFT was applied is known from the owner's screen. FFT then ADD through the tool, each read back: 13:57:06-07, below.)
 - **Round 35 evidence, 13:57:01-13:57:07 (probe log; one unit; single-command probes of three open points).** (1) Measurement ON, mode ADVanced, **statistics OFF**
   (`:MEAS:ADV:STATistics?` OFF): `:MEAS:ADV:P3:TYPE PKPK`, `:P3:SOUR1 C2` and `:P3 ON` each read back, `:P3:VAL?` answered `3.56042E+00`, then `:P3 OFF`; the unit alive.
   So the advanced item setters are observed with statistics off as well as on; the row states both. (2) Pulse trigger lower limit: under limit **OUTer**
-  `:TRIGger:PULSe:TLOWer 1.0E-04` was accepted without error and read back `2.00E-09` (not applied; ONE observation); under **GREATerthan** `1.5E-04` read back `1.50E-04`
+  `:TRIGger:PULSe:TLOWer 1.0E-04` was accepted without error and read back `2.00E-09` (not applied at 13:57:04, when the upper limit had not been set first;
+  later, at 15:22:06 (part 2 of the probe, row 55), `LIM OUTer; TUPP 2E-4; TLOW 1E-4` read back `1.00E-04` / `2.00E-04` and fired as expected. The logs show only that; two readings fit: the upper limit had to be set first, or `tlower` is held below `tupper` (under INNer with `tupper` 2E-4 a `tlower` of `8E-4` read back `1.99E-04`, which fits the second; lowering both limits with `tupper` first was not observed)); under **GREATerthan** `1.5E-04` read back `1.50E-04`
   (applied); at 13:38 `1.8e-4` applied under INNer. `sds_trigger_config` therefore reads the limit itself (`:TRIG:PULS:LIM?`, or takes the `limit` of the same call) and
-  sends `tlower` under INNer and GREATerthan only; under OUTer it refuses (row `trigger.pulse.tlower.outer`, with this observation as its note), under LESSthan (never sent) and
+  sends `tlower` under INNer, GREATerthan and OUTer (with `limit` in the same call, the limit is written and read back first and `tlower` is judged on the limit the unit reports; when `tupper` and `tlower`
+  arrive in one call `tupper` is written first; `tlower` is read back and the result says so if it was not applied; the row `trigger.pulse.tlower.outer` was removed on 2026-12-09 after the 15:22:06 observation); under LESSthan (never sent) and
   when a different trigger type is selected in the same call without `limit` (the limit cannot be read first) it refuses as `trigger.pulse.tlower.other_limit`. (3) Math F1
   ON, operation **FFT**: `:FUNCtion1:SOURce1?` answered `C1`; `:FUNCtion1:SOURce1 C2` read back `C2`, then `C1` was set; `:FUNCtion1:LABel?` answered `OFF`;
   `:FUNCtion1:LABel:TEXT?` answered `"F1"`; then operation ADD (read back ADD) and F1 OFF. Consequences in `sds_math`: the read sends, per operation IN FORCE (read first, function
   on or off alike): under **ADD** the generic fields (invert, label, label text, position, scale, source1, source2: all answered, many times); under **FFT** with the function
   on, operation, source1, label, label text and the fft_* fields, and nothing else (invert got no reply and -200 at 13:27:37; position, scale and source2 were never asked
   under FFT and are listed in `not_read`, TODO-VERIFY); under FFT with the function OFF only the operation (nothing was observed under FFT with it off: the choice is
-  deliberately stricter than the evidence needs); under **FILTer** the operation and the filter_* fields (the generic set was never read under it); under any other operation only the
+  deliberately stricter than the evidence needs; every `sds_math` call sends `:FUNC1:OPER?` first to know the operation, and that query with F1 OFF under FFT or FILTer was never
+  observed, TODO-VERIFY: every earlier run set ADD before switching F1 off); under **FILTer** the operation and the filter_* fields (the generic set was never read under it); under any other operation only the
   operation. `source1` is allowed when the operation in force (read just before) is ADD or FFT, on function 1 with the function on; a call that changes the operation and
   `source1` together applies the operation first, re-reads it and judges `source1` on that (and refuses before sending if the requested operation is neither). The `operation`
   setter is narrowed to the values that were ever set: ADD, FFT (13:57:06-07 and 13:29:48) and FILTer (stage 4b, 2026-12-07 16:00:05, set and read back with F1 ON); the other 19
@@ -583,6 +662,11 @@ allows only what was observed and refuses the rest as unverified (named in each 
   off queues an error: if it does, the `measure` entry must stay report only (it is) and `_restore_measure` must not be given items
   from a record. (h) Whether leaving `*ESE` at a token changes anything visible (status byte, service request): decides only how
   loudly `leftover.ese_left` is reported.
+- Open, from the last review of the missed-reply rule (no code change): (i) the final `*IDN?` of the follow-up accepts a stray reply that looks
+  like an identity (three commas, not starting with a digit) when the session never called `identify()`; shown in the offline model only, it
+  needs a late reply from the missed query arriving out of order, and the stream is back in step after one query.
+  (j) After a slow write whose `*OPC?` got no reply and `-200` in the queue, the follow-up sends one more `*IDN?` and then latches anyway; the
+  extra query changes nothing (within the one-query cost of the rule).
 - `*TST?`, `*CAL?` and the self-calibration STATUS query `:SYSTem:SELFCal?` (never sent, by decision; the guide's example text
   blurs the command and the query form, and the same header might start a second calibration). The duration of a calibration was
   first known only as less than 900 s; on the second run (2026-12-08) the owner saw it finish in about 6 minutes or less, one observation (see "Self-calibration (observed)").
@@ -595,7 +679,6 @@ allows only what was observed and refuses the rest as unverified (named in each 
 - Measurement values with a real signal (only the open-input zeros were seen).
 - Why timebase writes are sometimes ignored (settling after autoset is the only hint).
 - Open (round 34, present before the cursor change): the raw write path passes any argument to `:TRIGger:EDGE:HOLDoff`, so it can send `:TRIG:EDGE:HOLD EVENts`, which was never sent on the edge trigger.
-- Open: the session-sync token can collide with the value just read from `*ESE` (seen as an intermittent test failure); a fix is to exclude the value found.
 - Open (round 34): prefixed forms such as `C1:CURS:MIT?` are not recognised by the cursor matcher; they are reachable only from library `Scope.query` (the raw path refuses them, no typed method builds them).
 
 ## Exercised only offline
@@ -981,7 +1064,7 @@ Scope of the finding: one unit, one firmware, one signal (a probe on the 1 kHz p
   fourth power cycle with two channels on, 1 GSa/s and a 2M-point record; and 1 stop then run with no fetch, 11:08:43). `sds_measure` (it switches measurements on and off) and screenshots while
   running were followed by acquisition checks and are not the cause (case 3 contained neither).
 - **Every control was made as SEPARATE tool calls** (stop, fetch and run each in a session of their own, each with its own sync, the stop at least 0.2 s before the first
-  `:WAV:` command). The driver's own stop, read and run inside ONE call, milliseconds apart, has NOT been run on the unit yet; whether the unit treats that the same is not known.
+  `:WAV:` command). The driver's own stop, read and run inside ONE call, milliseconds apart, was run on the unit later the same day (12:37: a 20,000-point and a full-record fetch of a running acquisition in AUTO; 13:27: one in NORMal): the acquisition restarted each time and `:SYSTem:REMote?` stayed OFF.
 - **The 2026-12-07 batch** that preceded the first dead state also contained fetches while running (100 points, twice). The memory-depth change that was
   blamed then was not part of the 2026-12-09 runs, so it is not needed to produce the state.
 - **Not known:** which command inside the running fetch does it. `:WAV:DATA?` is the suspect; the source, start, point and width setters and `:WAV:PRE?` were not

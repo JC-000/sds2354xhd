@@ -32,7 +32,7 @@ setup or can do anything.
 | `sds_trigger_config` | change | Read or change the settings of any trigger type (22 types incl. serial triggers); only the active type's fields are read; only verified setters can be sent |
 | `sds_decode_state` | RO | Serial decode state per bus (settings only while a bus is on) |
 | `sds_decode` | change | Configure a decode bus (on/off, protocol, format, settings, list view); unverified setters are refused |
-| `sds_decode_result` | action | Decoded frames of a bus; refused unless decode, the bus and its source channels are on (a result query with decode off was never tried: an automatic precaution) |
+| `sds_decode_result` | action | Decoded frames of a bus; refused unless decode, the bus and its source channels are on (with decode off the unit answers an empty table, `i2c,address,data;`: the tool reports decode as off instead) |
 | `sds_math` | change | Math function F1-F4; `operation` ADD, FFT or FILTer only; what is read depends on the operation in force; operator-specific fields only while the function is on and has that operation |
 | `sds_measure_setup` | change | Measurement mode, thresholds, gate, strategy, statistics setup |
 | `sds_search` | change | Search on/off, mode and mode settings (read only while on) |
@@ -122,16 +122,17 @@ the cursor state queries (`:CURSor?`, `TAGStyle?`, `XREFerence?`, `YREFerence?`,
 answered with cursors off). Every cursor value query (`MODE`, `SOURce1/2`, `X1/X2/XDELta`,
 `Y1/Y2/YDELta`, ...) is refused on the raw path like any query never seen answered, and
 `:CURSor:IXDelta?` and `:CURSor:MITem?` are refused by name. A single `:CURSor:MITem?` hung the
-scope every time it was sent (four single sends: cursors off three times, cursors on once; plus the
+scope every time it was sent (five of five: four single sends, cursors off three times, cursors on once; plus the
 2026-12-07 sequence), so no path ever sends it, typed or raw, in any cursor state. `sds_cursor_values` (typed) sends the others only after
-`Scope.query` has read `:CURSor?` in the same session and it answered exactly ON; there is no
+`Scope.query` has read `:CURSor?` in the same session and it answered exactly ON (with cursors off those queries get no reply and an
+execution error, `-200`, and the unit stays alive: the check avoids the timeout and the error in the queue; it does not prevent a hang); there is no
 flag that skips the check, and nobody has to approve anything. With cursors on in `MANual,X`
 (one unit, 2026-12-09) the reads of mode, source 1, X1, X2, X delta and 1/delta answered, so
 `sds_cursor_values` reads exactly those (`x1`, `x2`, `xdel`, `ixdel`); `y1`, `y2` and `ydel` are
 null with a note (the unit answers `***` in X mode). Every other mode is refused as
 unverified. `sds_cursors` with no arguments never sends `:CURSor:SOURce2?` (it got no reply and
-`-200` in `MANual,X`, twice, and the unit stayed alive; the driver would call that a probable hang,
-as for any command), so `source2` is always null with a note. It reads source 1 only in `MANual,X`;
+`-200` in the MANual modes (seven times, the unit alive; it answered in TRACk and MEASure modes at the times in the log, which changes nothing about what the tool sends): it only costs a timeout and leaves an error in the queue; the driver calls
+such a no-reply-plus-`-200` with an answered follow-up `NotApplicableNow`, not a hang), so `source2` is always null with a note. It reads source 1 only in `MANual,X`;
 in any other mode it reads the mode and nothing more, and says so in a note. Of the cursor setters only
 `enabled` (on/off) and the X positions `x1`, `x2` were verified (one unit, 2026-12-09 13:22:40, `MANual,X`): after switching cursors
 on, `sds_cursors` reads the mode and sets positions only if it reads `MANual,X` (otherwise `positions_set` is false with a note);
@@ -152,6 +153,14 @@ Stop. Do not retry or try other commands. The hang freezes the display and the
 front panel, a USB unplug does not help, and only a forced power-off recovers it.
 Every tool then fails fast (the latch is per server process) until the owner has
 done that and `sds_health_check` passes.
+
+A different message is not the hang signature: "no reply to ...; the unit logged an execution error (-200) and then answered a
+liveness query, the error queue ... and a second liveness query. That is what was observed, not a cause" (`NotApplicableNow`). The unit
+answered what followed, nothing is latched, and the session is usable; the caller decides what to do. On this unit the same has been seen
+when the query does not exist in the current state (a feature that is off, a mode or operation without the field, history off) and once on
+a unit that was still starting up: if it was just powered on, wait and try again. Report what was asked and what happened.
+`sds_health_check` afterwards is clean. A real hang is silence on any step of the follow-up (the message says
+"the follow-up got no reply either" or "not answering").
 
 `sds_measure` results carry `restore_problems` (what could not be put back),
 `partial_restore` and `items_left_on`; check them. When the call fails, what could not be
@@ -201,13 +210,13 @@ slope read RISing with search off and FALLing with search on), so features that 
 - `sds_measure_advanced` (setters): **the fifteen types above except OVSP, source1 C1 and C2, item on/off, statistics on/off and reset**, with measurement on and mode ADVanced, the item setters observed with statistics
   on and off (2026-12-09 13:57). **By extension, never sent: items 1, 2 and 5-12 as setters (P3 and P4 were set; the item number is numeric), source1 C3 and C4 (any of C1-C4 that is on).** A reset only with statistics already on
   and not in the same call as a statistics switch; other types (OVSP and ALL were only read), `source2` and the style are refused as unverified with nothing sent.
-- Setters verified on 2026-12-09 13:38 and 13:57 (one unit; through the driver's own methods at 13:38, spellings are the driver's): `sds_trigger_config` pulse `source` and `tlower` (`tlower` is sent only under limit INNer
-  or GREATerthan, both observed applied; the tool reads the limit itself just before; under OUTer it is refused because it was accepted without error but not applied in one observation, under LESSthan because it was never sent; numeric
+- Setters verified on 2026-12-09 13:38 and 13:57 (one unit; through the driver's own methods at 13:38, spellings are the driver's): `sds_trigger_config` pulse `source` and `tlower` (`tlower` is sent only under limit INNer,
+  GREATerthan or OUTer, all observed applied; the tool reads the limit itself just before; under OUTer it was not applied at 13:57:04 (accepted without error, when the upper limit had not been set first) and applied at 15:22:06 with `tupper` set first: in one call the tool sends `tupper` first, reads `tlower` back and says so if it was not applied; under LESSthan it is refused because it was never sent; numeric
   values other than 1.8e-4 and 1.5E-04 are by extension), slope `source`
   (sources C1-C4 that are on; C3 and C4 by extension), UART `ttype` (RX and TX); `sds_math` `source1` on function 1 with the function on, allowed when the operation in force (read by the driver just before) is ADD or FFT (C3 and C4 by extension; other operations and functions 2-4 are refused);
   the math `operation` setter takes only ADD, FFT and FILTer (the values that were set on this unit; the other 19 are refused with nothing sent);
   `sds_decode` `list_view` D1 and OFF with decode and bus 1 on, also after this call's own `:DEC ON` and `:DEC:BUS1 ON` (stated extension; D2 and any other state refused). `sds_math` refuses settings while the function is off (the unit ignores them) and reads by operation in force: under ADD the generic fields; under FFT only operation, source1, label, label text and the fft_* fields
-  (with the function off only the operation; invert, position, scale and source2 are listed in `not_read`: `:FUNCtion1:INVert?` got no reply and -200 under FFT, the other three are TODO-VERIFY; the missed-reply rule is unchanged); under FILTer the operation and filter_*; under any other operation only the operation.
+  (with the function off only the operation; invert, position, scale and source2 are listed in `not_read`: `:FUNCtion1:INVert?` got no reply and -200 under FFT and under most other operations (it answered under ADD, SUBTract, MULTiply and DIVision only), the other three are TODO-VERIFY; today the driver would call the missed reply `NotApplicableNow`, not a hang); under FILTer the operation and filter_*; under any other operation only the operation.
 - `sds_search_results`: the event **count** in **EDGE** mode, and with `include_event` the event index, verified with the acquisition **stopped**. It is refused while the acquisition runs and the
   tool does not stop it: **the user must stop the acquisition first** (`sds_control stop`).
 - `sds_history_frames`: frame and time with history on and the acquisition **stopped**; the driver stops a running acquisition first and sets it running again (never after a missed reply, a transport error or an interrupt: it is then left stopped). The time
@@ -217,7 +226,7 @@ slope read RISing with search off and FALLing with search on), so features that 
   `FAIL,n,PASS,n,TOTAL,n`; another shape comes back raw with a note. `sds_mask_test` `operate` is verified only with the mask test already on (the tool checks that the mask test is on but **cannot tell whether a mask exists**; one existed in the observation); mask creation is not verified.
 - `sds_decode_result`: bus **1**, protocol **UART**, number format **ASCii**, decode and the bus on, the acquisition **stopped** (the tool does not stop it: **the user must stop the acquisition first**). The raw text is kept in `result`;
   `uart` (rx and tx characters as lists plus text) appears only when the reply has exactly the observed shape. Other buses, protocols, formats and a running acquisition are refused as unverified.
-- Not verified: the mask count and decode result with the feature off (never tried), cursor values in any mode but `MANual,X`.
+- Not verified as readings: the mask count and decode result with the feature off (the unit answers the stale counts and an empty table, 2026-12-09 15:08; the tools report the feature as off instead), cursor values in any mode but `MANual,X`.
 
 ## Decode: a side effect on the thresholds
 

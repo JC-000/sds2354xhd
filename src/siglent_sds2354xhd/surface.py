@@ -2,11 +2,13 @@
 decode, and the other subsystems that follow. Settings come from the guide-derived field tables in
 `specs.py`; the engine is `groups.py`.
 
-Safety rule of this firmware (docs/safety.md): a cursor value query with cursors off hung the whole instrument
-(handled in `Scope.query`, on every path). Other value, result or mode-specific queries for a feature that is off,
-or in another mode, were mostly never tried, so every method here reads a known-safe state query first (the on/off
-or mode selector the matrix shows answered) and only then asks for anything that depends on it: an automatic
-precaution, not a finding (five such queries were tried and did not hang).
+Rule of this firmware (docs/safety.md): ONE command hangs the whole instrument, `:CURSor:MITem?` (never sent, on any path,
+in `Scope.query`). Value, result or mode-specific queries for a feature that is off, or in another mode, do not hang it: on
+2026-12-09 (15:08) they answered a stale or empty value (statistics, search, history frame, mask counts, decode result, edge
+fields under another trigger type, DVM and counter), or got no reply and an execution error (-200) with the unit alive
+(history time, cursor values with cursors off). So every method here reads the on/off or mode selector first and only then asks
+for anything that depends on it: the answer to an off feature is a stale or meaningless value, and the tool reports the feature
+as off instead.
 """
 
 from __future__ import annotations
@@ -98,27 +100,51 @@ class SurfaceMixin(GroupMixin):
         gname = f"trigger.{want.lower()}"
         plan = self._plan(gname, settings)  # validates everything (sources on, enums) before sending
         if gname == "trigger.pulse" and settings and "tlower" in settings:
-            # the lower limit was applied under limit INNer and GREATerthan, accepted but NOT applied under OUTer (one observation) and
-            # never sent under LESSthan: judged on the limit this call will leave in force, before anything is sent
+            # the lower limit was applied under limit INNer and GREATerthan, and under OUTer when the upper limit was set first
+            # (15:22:06; at 13:57:04 it was accepted but NOT applied when it had not been), and never sent under LESSthan: judged on
+            # the limit this call will leave in force, before anything is sent
             if "limit" in settings:
                 lim = choose(settings["limit"], PULSE_LIMITS, "limit")
             elif want == cur:
                 lim = canon_reply(self.query(":TRIG:PULS:LIM?"), PULSE_LIMITS)
             else:
                 lim = ""  # the type is selected in this call: its limit cannot be read before sending anything
-            if lim == "OUTer":
-                self._require_verified("trigger.pulse.tlower.outer")
-            elif lim not in ("INNer", "GREATerthan"):
+            if lim not in ("INNer", "GREATerthan", "OUTer"):
                 self._require_verified("trigger.pulse.tlower.other_limit")
+            # `tupper` goes before `tlower` in one call (the spec order is the other way round)
+            plan.sort(key=lambda p: p[0].key == "tlower")
         if want != cur:
             self.write(f":TRIG:TYPE {want}")
             now = canon_reply(self.query(":TRIG:TYPE?"), TRIGGER_TYPES)
             if now != want:
                 raise ScopeError(f"asked for trigger type {want}, the scope reports {now}")
-        applied, anotes = self._gapply(gname, plan, settings or {}) if plan else ({}, [])
+        if gname == "trigger.pulse" and settings and "tlower" in settings and "limit" in settings:
+            # R36-5: the limit alone first, read back, and `tlower` gated on the limit the unit actually reports (a limit write the unit
+            # ignored would otherwise send TLOWer under the old limit, OUTer or LESSthan)
+            applied, anotes = self._gapply(gname, [p for p in plan if p[0].key == "limit"], {"limit": settings["limit"]})
+            got = canon_reply(self.query(":TRIG:PULS:LIM?"), PULSE_LIMITS)
+            if got not in ("INNer", "GREATerthan", "OUTer"):
+                try:
+                    self._require_verified("trigger.pulse.tlower.other_limit")
+                except NotAllowed as ex:
+                    sent = (f"the `:TRIG:TYPE {want}` write and the limit write WERE sent"
+                            if want != cur else "the limit write WAS sent")
+                    raise NotAllowed(f"{ex} ({sent}, and the unit now reports limit {got}; tlower and "
+                                     "the other settings of this call were not sent)") from None
+            rest = {k: v for k, v in settings.items() if k != "limit"}
+            a2, n2 = self._gapply(gname, [p for p in plan if p[0].key != "limit"], rest)
+            applied.update(a2)
+            anotes = anotes + n2
+        else:
+            applied, anotes = self._gapply(gname, plan, settings or {}) if plan else ({}, [])
         out: dict[str, Any] = {"type": want, "mode": self.query(":TRIG:MODE?").strip(),
                                "status": self.trigger_status(), "settings": self._gread(gname)}
         notes = self._gcheck(gname, settings or {}, out["settings"]) + anotes
+        if (gname == "trigger.pulse" and settings and "tlower" in settings and applied.get("tlower") is not True
+                and str(out["settings"].get("limit", "")).upper().startswith("OUT")):
+            notes.append("tlower under limit OUTer: the unit accepted it without error and did not apply it (read-back "
+                         f"{out['settings'].get('tlower')!r}). Seen once, 2026-12-09 13:57:04, when the upper limit had not been set "
+                         "first; it applied at 15:22:06 with tupper set first (in one call the driver sends tupper first)")
         merge_applied(out, applied, [])
         src = out["settings"].get("source")
         if frequency:
@@ -211,15 +237,15 @@ class SurfaceMixin(GroupMixin):
 
     def decode_result(self, bus: int, max_chars: int = 4000) -> dict:
         """The decoded frames of a bus. Asked for only while decode is on, the bus is on, it has a
-        protocol and every analog source of its protocol is a channel that is on (a result query with decode off was
-        never tried; an automatic precaution)."""
+        protocol and every analog source of its protocol is a channel that is on (with decode off the unit answered an empty table,
+        `i2c,address,data;`, 2026-12-09 15:08:07: meaningless, so the tool reports decode as off instead)."""
         n = _bus(bus)
         self._require_verified("query.decode_result")
         if n != 1:
             self._require_verified("query.decode_result.other_bus")  # only bus 1 was queried
         if not self._b(":DEC?"):
-            raise NotAllowed("decode is switched off: its result was not queried (never tried with it off; a precaution). "
-                             "Switch decode on with sds_decode first")
+            raise NotAllowed("decode is switched off: its result was not queried (with decode off the unit answers an empty "
+                             "table, which says nothing about the bus). Switch decode on with sds_decode first")
         if not self._b(f":DEC:BUS{n}?"):
             raise NotAllowed(f"decode bus {n} is off: switch it on first")
         proto = canon_reply(self.query(f":DEC:BUS{n}:PROT?"), DECODE_PROTOCOLS)
@@ -390,7 +416,13 @@ class AreasMixin(SurfaceMixin):
             rest = {k: v for k, v in settings.items() if k != "operation"}
             check_fields(rest, now_op)
             if "source1" in rest and _math_canon(now_op) not in ("ADD", "FFT"):
-                self._require_verified("math.source1.other_operation")
+                try:
+                    self._require_verified("math.source1.other_operation")
+                except NotAllowed as e:
+                    # the operation (and an `enabled` write, if there was one) WAS written: say so, the refusal alone reads as if nothing was sent
+                    raise NotAllowed(f"{e} The operation write WAS sent: {op} was written and the unit now reports {now_op}; "
+                                     "source1 and the other settings of this call were not sent (an `enabled` write of this call, "
+                                     "if there was one, had already gone out).") from e
             a2, n2 = self._gapply("function", [p for p in plan if p[0].key != "operation"], rest, n)
             applied.update(a2)
             anotes = anotes + n2

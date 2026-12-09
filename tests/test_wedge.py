@@ -1,9 +1,7 @@
-"""The firmware hang. On the real scope a single cursor value query (`:CURSor:MITem?`, 3 of 3 times) sent while cursors were off
-stopped all SCPI until a forced power-off (an earlier `IXDelta?` pair logged -200 twice and the unit kept answering). The fake
-reproduces the hang for every cursor query but four, and ASSUMES the -200 and the same hang for the other value queries of a
-never-tried disabled feature (the five that were tried answered). These tests check that no driver, raw or tool path reaches
-that state through normal use, as far as the fake's wedge conditions go, and that a scope that does stop answering is
-reported once, clearly, and then left alone."""
+"""The firmware hang. On the real scope ONE command, `:CURSor:MITem?` (five of five sends, cursors off and on), stopped all SCPI until
+a forced power-off. The fake reproduces the hang for that command only; every other query that was tried answers a stale or empty
+value, or gets no reply plus -200 with the unit alive (docs/protocol-notes.md). These tests check that no driver, raw or tool path
+reaches the wedge through normal use, and that a scope that does stop answering is reported once, clearly, and then left alone."""
 
 import asyncio
 import itertools
@@ -41,13 +39,14 @@ def cursor_wire(fake):
 
 
 # -------------------------------------------------- the fake models the wedge
-@pytest.mark.parametrize("cmd", [":CURSor:MITem?", ":CURS:IXD?", ":CURS:X1?", ":CURS:MODE?"])
-def test_fake_wedges_on_one_cursor_value_query_with_cursors_off_and_stays_wedged(cmd):
-    """The fake itself, written to directly (the driver would refuse these): ONE such query is enough (observed 3 of 3 times with
-    `:CURSor:MITem?`), nothing is answered afterwards, and no abort or clear brings it back; only the owner's power cycle does.
-    (The -200 in the error queue is the fake's ASSUMPTION: it was never read in the three single-query runs.)"""
+@pytest.mark.parametrize("cursors_on", [False, True])
+def test_fake_wedges_on_one_mitem_query_and_stays_wedged(cursors_on):
+    """The fake itself, written to directly (the driver would refuse this): ONE `:CURSor:MITem?` is enough (observed five of five
+    times, cursors off and on), nothing is answered afterwards, and no abort or clear brings it back; only the owner's power cycle
+    does. (The -200 in the error queue is the fake's ASSUMPTION: the unit never answered the error queue afterwards.)"""
     fake = FakeScope()
-    fake.write(cmd)
+    fake.state["CURSor"] = cursors_on
+    fake.write(":CURSor:MITem?")
     assert fake.wedged and "cursor" in fake.wedge_cause
     assert fake.errors[0].startswith("-200")  # assumed, not observed
     with pytest.raises(NoReply):
@@ -62,6 +61,28 @@ def test_fake_wedges_on_one_cursor_value_query_with_cursors_off_and_stays_wedged
     assert fake.read_message().startswith(b"Siglent")
 
 
+@pytest.mark.parametrize("cmd", [":CURS:IXD?", ":CURS:X1?", ":CURS:X2?", ":CURS:XDEL?", ":CURS:Y1?", ":CURS:Y2?", ":CURS:YDEL?",
+                                 ":CURS:SOUR2?"])
+def test_fake_gets_no_reply_and_minus_200_for_a_cursor_value_query_with_cursors_off_and_stays_alive(cmd):
+    """Observed 2026-12-09 15:08:20 to 15:08:34 (X1?, X2?, XDELta?, IXDelta?, Y1?): no reply, -200 in the queue, the unit answered
+    the next query. Y2?, YDELta? and SOURce2? are modelled alike (never sent with cursors off)."""
+    fake = FakeScope()
+    fake.write(cmd)
+    with pytest.raises(NoReply):
+        fake.read_message()
+    assert not fake.wedged and fake.errors[0].startswith("-200")
+    fake.write("*IDN?")
+    assert fake.read_message().startswith(b"Siglent")
+
+
+@pytest.mark.parametrize("cmd", [":CURS:MODE?", ":CURS:SOUR1?"])
+def test_fake_answers_cursor_mode_and_source1_with_cursors_off(cmd):
+    """Observed 2026-12-09 15:08:17: `:CURSor:MODE?` MANual,X and `:CURSor:SOURce1?` C1 with cursors off."""
+    fake = FakeScope()
+    fake.write(cmd)
+    assert fake.read_message() and not fake.wedged and fake.errors == []
+
+
 @pytest.mark.parametrize("cmd", [":CURSor?", ":CURSor:TAGStyle?", ":CURSor:XREFerence?", ":CURSor:YREFerence?"])
 def test_fake_answers_the_four_cursor_queries_that_answered_with_cursors_off(cmd):
     fake = FakeScope()
@@ -71,9 +92,17 @@ def test_fake_answers_the_four_cursor_queries_that_answered_with_cursors_off(cmd
 
 def test_unresponsive_message_and_latch_in_the_driver():
     fake, s = mk()
-    fake.state["MEASure"] = True  # the fake's assumed wedge (measurement on, item not on); a cursor query never gets this far
+    orig = fake.respond
+
+    def respond(c):
+        if c.strip().upper() == ":TIM:SCAL?":
+            fake._wedge("simulated")  # the SCPI processor stops (as after the one real hang, `:CURSor:MITem?`)
+            return None
+        return orig(c)
+
+    fake.respond = respond
     with pytest.raises(InstrumentUnresponsive) as ei:
-        s.query(":MEAS:SIMP:VAL? PKPK")
+        s.query(":TIM:SCAL?")
     msg = str(ei.value)
     assert "not answering" in msg and "forced power-off" in msg and "do not retry" in msg
     assert s.dead
@@ -148,11 +177,11 @@ def test_everything_off_everything_refused_nothing_wedges():
             s.fetch_waveform(ch)
         with pytest.raises(ScopeError, match="is off"):
             s.measure(ch, ["PKPK"], enable=True)
-    with pytest.raises(NotAllowed):  # never queried under another trigger type: an automatic precaution
+    with pytest.raises(NotAllowed):  # under another trigger type the unit answers the stored edge values: not the trigger in force
         s.raw_query(":TRIG:EDGE:SOUR?")
     assert s.raw_query(":TRIG:EDGE:LEV?") == "0.00E+00"  # answered under PULSe (2026-12-08, once)
     for untested in (":DVM:CURR?", ":COUN:CURR?"):  # feature off AND source channel off: never tried (the runs did not read the source)
-        with pytest.raises(NotAllowed, match="untested"):
+        with pytest.raises(NotAllowed, match="never tried"):
             s.raw_query(untested)
     assert ":DVM:CURR?" not in fake.commands() and ":COUN:CURR?" not in fake.commands()
     assert not fake.wedged and fake.errors == []
@@ -517,7 +546,7 @@ def test_the_refusal_says_what_cursors_answered_and_that_the_query_was_not_sent(
     with pytest.raises(NotAllowed) as ei:
         s.query(":CURSor:X1?")
     msg = str(ei.value)
-    assert "the query was not sent" in msg and "'OFF'" in msg and "forced power-off" in msg
+    assert "the query was not sent" in msg and "'OFF'" in msg and "-200" in msg and "hangs" not in msg
 
 
 # `:CURSor:MITem?` hung the unit every time it was sent (four single sends: cursors off 2026-12-08 22:12, 2026-12-09 03:33 and 03:41,
@@ -979,7 +1008,7 @@ def test_raw_dvm_and_counter_readings_are_refused_as_untested_when_their_source_
         n = len(fake.commands())
         for on in (False, True):
             fake.state[feature] = on
-            with pytest.raises(NotAllowed, match="untested") as ei:
+            with pytest.raises(NotAllowed, match="never tried") as ei:
                 s.raw_query(query)
             assert "hang" not in str(ei.value).replace("not a known hang", "")
         assert query not in fake.commands()[n:] and not fake.wedged
@@ -993,14 +1022,14 @@ def test_raw_edge_level_is_free_under_edge_and_pulse_and_refused_as_untested_und
     for ttype in ("PATTern", "VIDeo", "WINDow", "RUNT", "SLOPe", "DELay"):
         fake.state["TRIGger:TYPE"] = ttype
         n = len(fake.commands())
-        with pytest.raises(NotAllowed, match="untested"):
+        with pytest.raises(NotAllowed, match="stored edge level"):
             s.raw_query(":TRIG:EDGE:LEV?")
         assert ":TRIG:EDGE:LEV?" not in fake.commands()[n:]
     assert not fake.wedged
     fake2 = FakeScope()
-    fake2.state["TRIGger:TYPE"] = "PATTern"
-    fake2.write(":TRIG:EDGE:LEV?")  # the fake matches the evidence only: under a type never tried it wedges (assumed)
-    assert fake2.wedged
+    fake2.state["TRIGger:TYPE"] = "SLOPe"
+    fake2.write(":TRIG:EDGE:LEV?")  # observed 2026-12-09 15:08:16 under SLOPe, UART and INTerval: answered, no hang
+    assert fake2.read_message().decode().strip() and not fake2.wedged and fake2.errors == []
 
 
 def test_the_five_need_no_manual_step_in_the_driver():

@@ -2,11 +2,11 @@
 
 An oscilloscope is a measuring instrument, so the risks are to the scope, to
 the circuit under test, and to the person at the bench (their settings and
-screen). This firmware adds one more: it can hang.
+screen). This firmware adds one more: it can hang. One command is known to do it.
 
 ## The hang
 
-One unit, one firmware, five hangs (details and logs: docs/protocol-notes.md,
+One unit, one firmware, **one command** hangs it, five of five times (details and logs: docs/protocol-notes.md,
 "The hang"). Every send of `:CURSor:MITem?` stopped the whole SCPI processor, `*IDN?`
 included: four single sends (three with cursors OFF, 2026-12-08 22:12, 2026-12-09 03:33 and
 03:41; one with cursors ON in `MANual,X`, 2026-12-09 12:16) and the 2026-12-07 sequence that
@@ -16,21 +16,53 @@ forced power cycle resets" in protocol-notes.md). The driver's own USBTMC abort 
 clear-halt after the timeout did not help, so there is no software recovery. **`:CURSor:MITem?`
 is never sent by any path, in any cursor state** (`Scope.query`, `_query_bytes` and `_send` refuse
 it, query or set form, before anything is written, not even the guard's `:CURSor?` read).
-The other cursor value queries need cursors ON; with cursors ON in `MANual,X` the reads of mode,
+The other cursor value queries need cursors ON to answer: with cursors ON in `MANual,X` the reads of mode,
 source 1, X1, X2, X delta and 1/delta were seen answering (one unit, one mode; every other
-mode is unverified).
-- **A false alarm, avoided by not sending the query:** `:CURSor:SOURce2?` with cursors ON in
-  `MANual,X` got no reply and `-200`, twice, and the unit stayed alive. The driver calls any no-reply
-  plus `-200` a probable hang, for every command, cursor queries included (no exception: a unit that
-  goes silent during the error-queue read must still latch). So `:CURSor:SOURce2?` is never sent, in
-  any mode (`source2` is reported as null with a note), and in any cursor mode other than `MANual,X`
-  the state read sends only the mode (`:CURSor:SOURce1?` and the value reads were observed in
-  `MANual,X` only).
+mode is unverified); with cursors OFF X1, X2, X delta, 1/delta and Y1 got **no reply and `-200`** and the
+unit answered the next query (2026-12-09 15:08:20 to 15:08:34): they do not hang it.
+- **No reply plus `-200`, with the unit answering everything after it, is not the hang signature.** What was OBSERVED (not a
+  cause): a query got no reply, the unit logged `-200` (execution error) and then answered the follow-up, every time. On this unit that
+  has been seen when the query does not exist in the current state, and once on a unit that was still starting up (11:15:01,
+  `:TRIG:STAT?` right after a power-on, a different cause). The kinds, on 2026-12-09 unless dated (34 observations in the three logs,
+  the unit alive after each, none followed by a hang): cursor value queries with cursors off (`:CURSor:X1?`, `X2?`, `XDELta?`,
+  `IXDelta?`, `Y1?`, 15:08:20 to 15:08:34: 5); `:HISTory:TIME?` with history off (15:08:07: 1); `:TRIGger:PATTern:LEVel?` without its
+  source argument (15:13:24: 1; `:TRIG:PATT:LEV? C1` answered `C1,0.00E+00` at 15:13:21); `:CURSor:SOURce2?` in the MANual modes
+  (12:13:36 and 12:15:58 in `MANual,X`; at 15:20 in `MANual,X` once, `MANual,Y` once and `MANual,XY` three times: 7; it answered in
+  TRACk and MEASure modes, see the log); `:FUNCtion1:INVert?` under every math operation tried except ADD, SUBTract, MULTiply and
+  DIVision (13:27:37 under FFT, and 15:29 to 15:31 under the non-ADD operations, the invert query: 18); `:FUNCtion1:FILTer:HFRequency?`
+  (twice, 15:31:06 and 15:31:20; it answers only under BPASs/BREJect: 2); and `:CURSor:IXDelta?` with cursors off twice on
+  2026-12-07 (carried over, not in the 34). The hang signature is
+  different: no reply, and then the error-queue read and `*IDN?` get no reply either (`:CURSor:MITem?`, five of five). So after a
+  missed reply the driver does ONE follow-up exchange and decides only when it is complete: the liveness query, the error
+  queue read to its end (at most 32 entries: a queue that is not empty after that is not "read to its end" and is latched, and the error
+  says so), and (if it held only `-200`) ONE more short `*IDN?` with the ordinary timeout (no `*ESE` write, no retry). A unit that
+  stops answering after the error queue read therefore costs one more query than before this rule, no more. All answered, queue
+  holding only `-200`, read to its end: `NotApplicableNow` (a `NoReply` subclass; nothing is latched, the session is usable and the
+  caller decides; the tool returns an error that says what was observed, with the hint that a unit that was just powered on needs
+  time: wait and try again). Silence on any step: latched as a hang, nothing more is sent. A `-200` whose own error-queue read
+  was silent is the signature, as before; a `:SYST:ERR?` slower than the liveness timeout after any missed reply is latched at
+  once (the same shape as the hang, not proof of it: no patient look again). `-200` together with other entries, or
+  in a queue that cannot be read to its end, is treated as a hang too (not a pattern seen with the unit alive). `*OPC?` after a slow
+  write, unanswered with `-200` in the queue, is latched as before with the `-200` named (it may be the write's own rejection). A late
+  reply that arrives after the final liveness query is not discarded and the next query takes it (the same exposure a plain `NoReply`
+  has always had). A second limit, shown in the offline model only and never seen on the unit: an execution error left in the queue
+  by an EARLIER command whose confirmation read was lost (`_confirm` and the pointer restore check liveness only and do not read the
+  queue again) can make a later, merely slow query look like the no-reply-plus-execution-error case, so it is reported as
+  `NotApplicableNow` for a `-200` it did not cause (before this rule it was latched); a late reply can then be returned once to the next
+  query before the stream is back in step. A death after the final liveness query is caught by the next command, at the cost of that command plus a full
+  liveness exchange. The order liveness, queue, liveness was run on the unit once (2026-12-09, `:HISTory:TIME?` with history off: `NotApplicableNow`
+  after 3.4 s, the next queries answered, error queue empty afterwards); the probes' order was queue, then `*IDN?`. `-113`
+  (unknown header) is unchanged: a plain `NoReply`. Still true: `:CURSor:SOURce2?` is never sent, in any mode (`source2`
+  is reported as null with a note: it only costs a timeout), and in any cursor mode other than `MANual,X` the state read
+  sends only the mode (`:CURSor:SOURce1?` and the value reads were observed in `MANual,X` only). Unknown: one unit, one
+  firmware; whether some other query is a real hang is not excluded by these observations.
 
 - **The cursor guard (automatic, narrow, not switchable).** `Scope.query` reads
   `:CURSor?` itself, in the same session, immediately before ANY cursor value query, and
   sends nothing unless the answer is exactly ON (silence or any other reply: refused, nothing
-  more is sent, no retry). That covers every typed path, because they all end in `query`:
+  more is sent, no retry). Its reason today: with cursors off those queries get no reply and an
+  execution error, they do not hang (it avoids a timeout and an error in the queue; `MITem` is refused
+  by name, before the guard). That covers every typed path, because they all end in `query`:
   `cursor_values`, `snapshot`/`sds_status`, `sds_cursor_values` and the CLI. There is no
   flag, confirmation or environment variable that bypasses it, and nothing for the user to
   approve. Which queries count: every query under `:CURSor` except `:CURSor?`,
@@ -56,27 +88,31 @@ mode is unverified).
   `:CURSor:IXDelta?` and `:CURSor:MITem?` are refused by name (`MITem` is also refused by
   `Scope` itself, on every path). The read is not atomic:
   someone at the front panel can switch cursors off between it and the query.
-- **Other off-feature value queries did not hang when tried (one run each, 2026-12-08):**
-  `:DVM:CURRent?` (DVM off), `:MEASure:SIMPle:VALue? PKPK` (measurement off),
+- **Off-feature value queries did not hang when tried.** 2026-12-08 (one run each): `:DVM:CURRent?` (DVM off),
+  `:MEASure:SIMPle:VALue? PKPK` (measurement off),
   `:MEASure:ADVanced:P1:VALue?` (measurement off), `:TRIGger:EDGE:LEVel?` (type PULSe) and
   `:COUNter:CURRent?` (counter off) answered a zero (`0.00E+00`) or, for the simple measurement
-  value, the text "The number of measurements is zero". So these need no approval and no flag. The typed tools still report an off feature as
+  value, the text "The number of measurements is zero". 2026-12-09 15:08, each followed by the error queue and a liveness
+  check, the unit alive after all: advanced statistics with measurement off (`:MEAS:ADV:P1:STAT? MEAN` -> `OFF`), search
+  count and event with search off (`0`), history frame with history off (`0`), mask count with the mask test off (the stale
+  counts of the earlier run), decode result with decode off (an empty `i2c,address,data;` table), edge level, source and
+  slope under trigger types SLOPe, UART and INTerval (the stored values), DVM and counter current value (the stale last
+  readings, `-2.76E-03` and `4.40E+02`, not zeros), cursor mode and source 1 with cursors off. Only `:HISTory:TIME?` with
+  history off got no reply plus `-200` (alive). So these need no approval and no flag. The typed tools still report an off feature as
   off (`dvm`/`counter` give `value: null`, `sds_measure_advanced_values` lists the item
-  under `skipped`) because a zero is not a measurement, not because of a hang. `sds_measure` with measurement off
+  under `skipped`) because a zero or a stale value is not a measurement, not because of a hang. `sds_measure` with measurement off
   switches it on for the read, off again afterwards, and says so in the result (`measurement_switched_on`; owner's decision
   2026-12-09, no flag to pass any more). The raw path answers the DVM, counter and edge
   level readings (the measurement values are not on the raw allow-list).
-- **Never tried, checked automatically as a precaution** (the cursor case shows the failure
-  mode exists; none of these is a finding): the mask counts with the mask test off, the search
-  results with search off, the history frame and time with history off, the decode result with
-  decode or the bus off (each was sent once with its feature ON on 2026-12-09, one unit, and answered), the advanced
-  statistics with statistics off for anything but P1 MEAN (P1 MEAN answered the text `OFF` once, 2026-12-09 12:53, with P1 of type PKPK: the tool may send
-  exactly that, reading P1's type first, and reports `statistics_off`), edge fields other than `LEVel` under
-  another trigger type, `:TRIGger:EDGE:LEVel?` under a type other than EDGE (verified) and
-  PULSe (answered once), and a DVM or counter reading whose source channel is off, whatever
-  the feature state (the runs did not read the source channel; presumably the default, on).
-  The driver reads the owning feature's state first and does not send the query if it is
-  off; the refusals say "untested", not "hangs". No confirmation flag exists for them either.
+- **Feature-off checks: what they do now.** The driver reads the owning feature's state first and does not send the value
+  query if it is off, because the answer would be stale or empty (see the list above), or no reply and an execution error:
+  the mask counts with the mask test off (stale counts), the search results with search off (`0`), the history frame and
+  time with history off (`0`; no reply plus `-200`), the decode result with decode or the bus off (an empty table), the advanced
+  statistics with statistics off (the text `OFF`; the tool may still send `P1 MEAN` with P1 of type PKPK, reading P1's type first,
+  and reports `statistics_off`), edge fields under another trigger type (the stored edge values, which are not the trigger in
+  force: the raw path is not widened and still refuses `:TRIGger:EDGE:LEVel?` under any type but EDGE and PULSe), and a DVM or counter reading whose
+  source channel is off, whatever the feature state (never tried: the runs did not read the source channel). The refusals say what
+  the unit answers, or "never tried" for that last combination; none says "hang" or "precaution". No confirmation flag exists for them either.
 - Not a hang theory, still checked: `fetch_waveform` needs the channel on *before it sends
   `:WAV:SOUR`* (selecting an off channel and reading it switched it on, measured).
 - **Not a hang, but unrecoverable without a power cycle: a waveform fetch of a RUNNING acquisition** (4 of 4 on one unit; see the fetch policy paragraph below and
@@ -101,8 +137,10 @@ mode is unverified).
   `*IDN?` check does.
 - **A hang is reported once**, as `InstrumentUnresponsive` ("not answering, do
   not retry, forced power-off required"), on the first call: either total
-  silence for the patient check, or a `-200` in the error queue after a missed
-  reply (the observed signature: `-200`, then silence). That `Scope` then sends
+  silence for the patient check, or silence on any later step of the follow-up after a missed
+  reply (the error-queue read, the final liveness query: the observed signature, `:CURSor:MITem?`: no
+  reply, then nothing). A missed reply followed by a complete, answered follow-up whose queue held `-200` is
+  `NotApplicableNow`, not a hang (see above). That `Scope` then sends
   nothing more (no retry storm, no timeouts spent). The MCP server latches the
   state (per process: the CLI and other server instances do not see it; set and
   cleared under the server's lock), as it does for two USB transfer failures in
@@ -110,7 +148,7 @@ mode is unverified).
   scope off and on and `sds_health_check` passes. A setter whose confirming
   error-queue read gets no reply says the setting may or may not have been
   applied.
-- Among queries, only the cursor case hung the unit (the `:TRIGger:PATTern:INPut` list setter
+- Among queries, only `:CURSor:MITem?` hung the unit (the `:TRIGger:PATTern:INPut` list setter
   hung its USB writes, see below). If a scope stops answering: stop and tell the user,
   do not retry (the abort does not help). Whether the scope's own state can be inspected
   after a hang is unknown (it cannot, over SCPI).
@@ -224,9 +262,9 @@ self-calibration status query `:SYSTem:SELFCal?` were never exercised on this un
   while the front panel stayed responsive (see docs/protocol-notes.md; not a confirmed total hang). Only `:TRIGger:PATTern:INPut` was sent in that event;
   `:TRIGger:DELay:SOURce` takes the same list and was never sent as a set, it is denied by analogy. Both setters are denied in the raw path
   in every spelling and refused by the driver. Reading them is allowed.
-- **A query that logs `-200` and gets no reply is not always a hang** (`:FUNCtion1:FILTer:HFRequency?`,
-  `:TRIGger:PATTern:LEVel?` without its source argument): treat it as gated, find the argument or mode it
-  needs, never retry blind.
+- **A query that logs `-200` and gets no reply is not the hang signature if the unit answers what follows** (`:FUNCtion1:FILTer:HFRequency?`,
+  `:TRIGger:PATTern:LEVel?` without its source argument, and the cases in "The hang" above): the driver raises
+  `NotApplicableNow`; find the argument or mode the query needs, never retry blind.
 - Live-test discipline: check a new setter's syntax against the guide and the shape of its query reply on this
   unit (how many elements it holds); never send list-valued or multi-argument setters whose element count was not
   confirmed; one new setter at a time with an `*IDN?` health check after each first-time command; features in
@@ -372,7 +410,7 @@ and run, until a power cycle: 4 of 4 (docs/protocol-notes.md, "Dead acquisition"
 stop, not even a pointer query. **Fail closed:** only a status the driver knows (stopped: Stop, FStop; running: Auto, Trig'd, Ready, Arm, Roll) leads to a stop, a fetch or a run; an
 empty, garbled or unknown reply is refused with nothing waveform-related sent. Already stopped (`Stop`/`FStop`): the fetch reads and leaves it stopped. Running in AUTO or NORMal trigger mode: the driver stops it,
 confirms by a status read that it reads Stop/FStop, reads (any page count) and sets it running again, and the result says so in `notes` (also when the stop itself is reported rejected: it may have taken effect, and a run
-that then fails is added to the error and the note says it was left stopped), except after silence (a missed reply, a transport error: no `:TRIG:RUN`) or an interrupt (next section). The restore after the fetch starts with a status read of its own:
+that then fails is added to the error and the note says it was left stopped), except after silence (a missed reply, a transport error: no `:TRIG:RUN`) or an interrupt (next section). A missed reply that the unit explained with `-200` (`NotApplicableNow`) sends nothing at all afterwards, as when it was latched: no pointer restore and no run, whatever the error queue held (the error says the pointers may be left changed and the acquisition probably stopped). The restore after the fetch starts with a status read of its own:
 the pointer restore and the run go out only if it reads Stop/FStop; otherwise nothing is sent and the result or error says what was read and what was left. In AUTO the status is
 then watched for up to 2 s and the result says whether it reached Auto or Trig'd; if it stays Arm the result says that the acquisition has not been seen to restart: that is how the dead state looked on this unit at 200 us/div, and at a slow timebase Arm can simply mean that the next acquisition is still filling (inferred, not observed); no retry and no second run.
 Any other running state (SINGle armed and waiting, forced trigger, roll), and sequence mode ON while running (untested), is refused before anything waveform-related is sent and before any stop, with the reason and the way out (stop it
@@ -380,7 +418,7 @@ first, or wait for the single to complete). `stop_first` stops and leaves it sto
 settings, before `:WAV:PRE?`, before every `:WAV:DATA?` page and at the top of the restore; if it no longer reads stopped (the front panel or another client restarted it), the fetch is abandoned before that command: no further `:WAV:` command
 (the pointer restore included) and no run are sent, and the error says what was left. **The window that remains:** a key press between a status read and the command that follows it (the `:WAV:STAR`/`:WAV:POIN`
 writes of a later page and the data query: milliseconds), and a restart during the transfer of a page (up to about 1 s for a 1M-point page) until the next page's check (after the last page: until the restore's check), are not caught. The controls that stayed alive were separate calls
-(stop, fetch, run each a session of their own); the driver's own stop, read and run in one call, milliseconds apart, has not been run on the unit. The history read's stop and run follow the stop-and-run rule, without the
+(stop, fetch, run each a session of their own); the driver's own stop, read and run in one call, milliseconds apart, was then run on the unit on 2026-12-09 (a 20,000-point and a full-record fetch of a running acquisition in AUTO, and later one in NORMal: the acquisition restarted each time and the remote lock stayed off). The history read's stop and run follow the stop-and-run rule, without the
 trigger-mode condition (a history read is not a waveform read; it was not part of the finding). The earlier refusal of a fetch within 5 s of a memory-depth change
 is gone: its only reason was a suspicion that the running fetch explains better, and with no running fetch it guards nothing.
 
@@ -602,6 +640,9 @@ shell, stays ignored: the entry point does not take it over.
   record says the session was "interrupted, reply outstanding" (the scope had not answered a command; whether it still answers was
   not determined), and the interrupt note carries the hang warning (look at the screen first). Without a pending stop nothing changes:
   a scope that stops answering is still checked, latched and reported, and the rule "stop and tell the user" stands.
+- **At the last step of a missed reply** (the one `*IDN?` after the error queue read) there is a second checkpoint: a stop asked for
+  by then ends the call there, nothing more is sent, and the object ends out of step with "reply outstanding" on record for the
+  reply that was missed (the unit had answered the earlier steps).
 - **In the middle of an exchange (a pending read):** the read is never cut short. A signal is acted on at the next checkpoint, after the
   read returns or times out: a read's timeout (5 s by default, `PREAMBLE_TIMEOUT_S` 10 s, `WAVEFORM_TIMEOUT_S` 30 s per page) is the usual
   bound, but not the only one. **Waits that remain long** (the one list; README.md and docs/mcp-tools.md refer to it):

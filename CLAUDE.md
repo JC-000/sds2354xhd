@@ -20,26 +20,30 @@ belong in `CLAUDE.local.md`, which is not committed.
   one with cursors ON in `MANual,X`, 2026-12-09 12:16) and the 2026-12-07 sequence that
   included it with cursors off (abort and USB unplug do not help): it is never sent, by
   any path, in any cursor state (`Scope.query`, `_query_bytes` and `_send` refuse it, set
-  form too, every abbreviation from two letters and `CURSOR_MITEM`). Other
-  cursor value queries need cursors ON (with cursors OFF they are assumed to hang
-  it too, from that one query). `Scope.query` reads `:CURSor?` itself before every cursor
-  value query and refuses unless exactly ON: automatic, no flag; never add a bypass.
-  `:CURSor:SOURce2?` in `MANual,X` was silent plus `-200` with the unit alive (twice); the
-  driver treats such a missed reply as a probable hang like any other (no exception for
-  cursor queries), so it is never sent, in any mode, and the cursor state read sends nothing
-  but the mode in any mode other than `MANual,X` (unverified there). The raw path has
+  form too, every abbreviation from two letters and `CURSOR_MITEM`). It is the ONE command
+  known to hang this unit. Silence plus `-200` is not the hang signature: a query that gets no reply
+  while the unit logs `-200` (cursor values with cursors off, `:CURSor:SOURce2?` in the MANual modes,
+  `:HISTory:TIME?` with history off, `:FUNCtion1:INVert?` under most operations: 34 observations on
+  2026-12-09, plus one on a unit still starting up) was followed every time by answers (single commands, each followed by an error-queue read and `*IDN?`; the driver's own follow-up, liveness query, queue read to its end, one short `*IDN?`, was run on the unit once, 2026-12-09, `:HISTory:TIME?` with history off: `NotApplicableNow` after 3.4 s and the next queries answered): `NotApplicableNow`, nothing latched. That
+  is what was observed, not a cause; the session is usable and the caller decides. A real hang is silence on
+  any step of the follow-up (`_no_reply` latches then, and sends nothing more); an error queue not empty after
+  the 32-entry cap is latched too. `Scope.query` reads `:CURSor?` itself before
+  every cursor value query and refuses unless exactly ON (it saves a timeout and an error in the queue):
+  automatic, no flag; never add a bypass. `:CURSor:SOURce2?` is never sent, in any mode, and the cursor
+  state read sends nothing but the mode in any mode other than `MANual,X` (unverified there). The raw path has
   no cursor value query (only `:CURSor?`, `TAGStyle?`, `XREFerence?`, `YREFerence?`);
   `query`, `_query_bytes` and `_send` refuse text that is not one printable-ASCII line,
   and `_send` refuses a `?` anywhere, quoted or not (one named exemption: the self-cal
   close-out `*IDN?`); `query` and `_query_bytes` refuse any `;`; `quote()` refuses `;`, `?`,
   `'` and `"` (whether the firmware honours quotes is unknown, never test it live); the
   cursor matcher also catches the older `CRVA`/`CRMS`/`CRST`/`CRAU`/`CURSOR_` names.
-  Five other off-feature value queries (DVM, counter, simple and advanced measurement
-  value, edge level under trigger type PULSe) answered zeros and did not hang; the
-  never-tried ones (statistics with statistics off except P1 MEAN, mask, search, history, decode results with their feature off, a DVM/counter
-  source channel that is off, edge level under other types) keep an automatic check.
+  Feature-off value queries (DVM, counter, simple and advanced measurement value and statistics, search,
+  history frame, mask counts, decode result, edge fields under other trigger types) answered a stale or empty
+  value and did not hang: the automatic feature-on checks keep results honest (the tool reports the feature
+  as off) and are not hang prevention; messages say what the unit answered, never "may hang" or "precaution".
+  A DVM/counter source channel that is off was never tried and stays refused.
   Never add raw queries beyond the allow-list in `safety.py`; if a scope stops
-  answering, stop and tell the user (do not retry). Selecting an off channel as the
+  answering (silence on the follow-up too), stop and tell the user (do not retry). Selecting an off channel as the
   waveform source switches it on: check it is on first. docs/safety.md has the rules.
 - Unknown queries get no reply and cost a full timeout, then `-113` in the error
   queue. That is expected, not a dead link; avoid sending them.

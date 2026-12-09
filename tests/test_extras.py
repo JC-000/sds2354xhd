@@ -3,7 +3,7 @@
 import pytest
 
 from fake_scope import FakeScope
-from siglent_sds2354xhd.errors import InstrumentUnresponsive, NotAllowed, NotConfirmed, ScopeError
+from siglent_sds2354xhd.errors import InstrumentUnresponsive, NotAllowed, NotApplicableNow, NotConfirmed, ScopeError
 from siglent_sds2354xhd.extras import parse_sdg
 from siglent_sds2354xhd.scope import Scope
 
@@ -133,14 +133,16 @@ def test_cursor_state_in_any_other_mode_reads_the_mode_and_nothing_more(mode):
     assert not any("SOUR" in c for c in sent) and not fake.wedged and fake.errors == []
 
 
-def test_a_silent_cursor_query_with_minus_200_is_a_probable_hang_like_any_other_command():
-    """`:CURSor:SOURce2?` in MANual,X got no reply and -200 with the unit alive (12:13:36 and 12:15:55). That is not relaxed for
-    anything: the same shape latches as a probable hang, and the false alarm is avoided by never sending the query."""
+def test_a_silent_cursor_query_with_minus_200_is_not_applicable_and_not_a_hang():
+    """`:CURSor:SOURce2?` in MANual,X got no reply and -200 with the unit alive (12:13:36 and 12:15:58): the follow-up was answered
+    in full, so it is `NotApplicableNow`, nothing is latched and the Scope goes on. The tools still never send the query (it only
+    costs a timeout)."""
     fake, s = mk()
     fake.state["CURSor"] = True
-    with pytest.raises(InstrumentUnresponsive, match="probably hung"):
+    with pytest.raises(NotApplicableNow, match="wait and try again"):
         s.query(":CURS:SOUR2?")  # library-level call only: no typed method sends it
-    assert s.dead
+    assert not s.dead and not fake.wedged and fake.errors == []
+    assert s.query(":CURS?").strip().upper() == "ON"
 
 
 def test_cursor_values_discards_the_values_when_the_mode_changes_during_the_read():
@@ -160,8 +162,8 @@ def test_cursor_values_discards_the_values_when_the_mode_changes_during_the_read
         s.cursor_values()
 
 
-def test_a_silent_non_cursor_query_with_minus_200_is_still_a_probable_hang():
-    """The general rule is not weakened: the same shape of failure on any other command latches."""
+def test_a_silent_non_cursor_query_with_minus_200_is_not_applicable_too():
+    """The rule is the same for every query: silence plus -200 with a complete, answered follow-up is not a hang."""
     fake, s = mk()
     orig = fake.respond
 
@@ -172,9 +174,9 @@ def test_a_silent_non_cursor_query_with_minus_200_is_still_a_probable_hang():
         return orig(c)
 
     fake.respond = respond
-    with pytest.raises(InstrumentUnresponsive, match="probably hung"):
+    with pytest.raises(NotApplicableNow):
         s.query(":TIM:SCAL?")
-    assert s.dead
+    assert not s.dead
 
 
 def test_cursor_config_refuses_unobserved_setters_and_changes_while_off():

@@ -26,6 +26,18 @@ class NoReply(TransportError):
         self.errors = errors or []
 
 
+class NotApplicableNow(NoReply):
+    """A query got no reply, the unit logged -200 (execution error), and the unit then answered everything after it: the
+    liveness query, the error queue read to its end (only -200 in it) and a second liveness query. That is an observation, not a
+    cause: on this unit it has been seen when the query does not exist in the current state (a feature that is off, a mode
+    without the field) and once on a unit that was still starting up; it is not the signature of the one hang (the follow-up
+    got no reply there). docs/protocol-notes.md, "No reply plus execution error", lists the cases. A subclass of `NoReply`, so
+    callers that catch that keep working.
+    Nothing is latched: the `Scope` stays usable, and its reply stream is in step unless a late reply arrives after the last check.
+    The -200 may not be this query's own: one left in the queue by an earlier command whose confirmation read was lost can make a
+    merely slow query look like this case (docs/safety.md). `errors` holds the queue entries (all -200)."""
+
+
 class BlockError(SdsError):
     """A binary block reply was malformed or truncated."""
 
@@ -55,8 +67,9 @@ class NotConfirmed(NotAllowed):
 class InstrumentUnresponsive(TransportError):
     """The scope's SCPI processor is not answering anything: not the query, not
     the error queue, not `*IDN?`. Do not retry or try other spellings: on
-    this unit a cursor value query with cursors off has hung it (display frozen,
-    front panel dead) until it was forcibly powered off."""
+    this unit `:CURSor:MITem?` hung it (display frozen, front panel dead) until
+    it was forcibly powered off. A query that got no reply but whose follow-up
+    (liveness query and error queue) was answered is `NotApplicableNow`, not this."""
 
 
 def with_notes(e: BaseException) -> str:

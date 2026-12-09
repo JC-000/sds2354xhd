@@ -4,12 +4,12 @@ history results, internal storage, clock, self-calibration, wavegen status.
 Every setter here is looked up in `status.CMDS` and refused until it has been verified live on this unit
 (or `Scope.allow_unverified` is set by a live-test script). Every value, result or mode-specific query is
 preceded by a read of the owning feature's on/off (and mode, and source channel) and not sent if it is
-not in force. The reasons differ (docs/safety.md): for cursor value queries it is a finding (one such query with
-cursors off hung the instrument, and `Scope.query` enforces it on every typed path); for the five off-feature
-queries that were tried (DVM, counter, simple and advanced measurement value, edge level under trigger
-type PULSe) it only keeps the result honest, they answered zeros; for mask, search, history, decode and
-the statistics it is an untested precaution (the cursor case shows the failure mode exists); the one exception is
-`:MEAS:ADV:P1:STAT? MEAN` with statistics off, which answered the text OFF once (2026-12-09) and may be sent.
+not in force. None of these checks prevents a hang: ONE command hangs this unit, `:CURSor:MITem?`, which is never sent
+(docs/safety.md). With the feature off the unit answers a stale or empty value (DVM and counter: zeros, or the last reading;
+simple and advanced measurement value, statistics, search count and event, history frame, mask counts, decode result, edge fields
+under another trigger type: 2026-12-09 15:08 and earlier), or gets no reply and logs an execution error with the unit alive
+(history time; cursor value queries with cursors off: they cost a timeout and leave -200 in the queue). So the check keeps the
+result honest and saves the timeout, and the tool reports the feature as off instead.
 """
 
 from __future__ import annotations
@@ -249,12 +249,14 @@ class ExtrasMixin(AreasMixin):
             out["mode"] = self.query(":CURS:MODE?").strip()
             # Only what was observed is sent: in `MANual,X` the cursor reads below answered (2026-12-09, one unit). In any other mode or
             # axis (TRACk, MEASure, MANual,Y, MANual,XY) nothing more than the mode is sent (query.cursor_values.other_modes, unverified).
-            # `:CURSor:SOURce2?` is sent in NO mode: it was only ever seen silent with -200 (in `MANual,X`, twice, 12:13:36 and
-            # 12:15:55; the unit stayed alive), and the driver's rule for a missed reply plus -200 is a probable hang.
+            # `:CURSor:SOURce2?` is sent in NO mode: it was silent with -200 in the MANual modes (X at 12:13:36, 12:15:58 and 15:20:04, Y
+            # at 15:20:13, XY at 15:20:17, :28 and :32; the unit stayed alive), so there it only costs a timeout and leaves an error in
+            # the queue (the driver calls it `NotApplicableNow`). It answered in TRACk and MEASure modes (probe log, 15:2x); the
+            # tool still does not send it there (what is sent is not changed by that observation).
             out["source2"] = None
             if _is_manual_x(out["mode"]):
                 out["source1"] = self.query(":CURS:SOUR1?").strip()
-                out["notes"] = ["source2 is null: `:CURSor:SOURce2?` is never sent (no reply and -200 in MANual,X, twice, one unit, "
+                out["notes"] = ["source2 is null: `:CURSor:SOURce2?` is never sent (no reply and -200 in the MANual modes, seven times, one unit, "
                                 "2026-12-09; the unit stayed alive)"]
             else:
                 out["source1"] = None
@@ -333,16 +335,18 @@ class ExtrasMixin(AreasMixin):
 
     def cursor_values(self) -> dict:
         """Manual-cursor X positions and deltas, asked for only while cursors are on and the mode reads `MANual,X`, with cursor
-        source 1 on (a cursor value query with cursors off hangs this firmware for good). Verified with cursors ON in `MANual,X`
+        source 1 on (with cursors off a cursor value query gets no reply and an execution error, -200, and costs a timeout; the unit
+        stays alive: 2026-12-09 15:08). Verified with cursors ON in `MANual,X`
         on one unit (2026-12-09): MODE?, SOURce1?, X1?, X2?, XDELta?, IXDelta? (the last is `ixdel`, 1/delta). The Y values read `***` in
         X mode (not applicable): they are not asked for and come back as null with a note. Every other mode or axis is refused
         (never observed). The explicit check below is for a clear message; `Scope.query` independently reads `:CURSor?` before EACH cursor
-        value query it sends, so the guard does not depend on this method. `:CURSor:MITem?` is never sent (it hangs the unit in every
-        cursor state) and neither is `:CURSor:SOURce2?` (no reply and -200 in MANual,X)."""
+        value query it sends, so the guard does not depend on this method. `:CURSor:MITem?` is never sent (it hung the unit every
+        time, five of five, in either cursor state) and neither is `:CURSor:SOURce2?` (no reply and -200 in MANual,X: it only costs
+        a timeout)."""
         self._require_verified("query.cursor_values")
         if not self._b(":CURS?"):
-            raise NotAllowed("cursors are off: cursor value queries hang this scope (observed 3 of 3 times), so none was sent "
-                             "(switch the cursors on first)")
+            raise NotAllowed("cursors are off: with cursors off a cursor value query gets no reply and an execution error (-200) "
+                             "and costs a timeout (the unit stays alive), so none was sent (switch the cursors on first)")
         mode = self.query(":CURS:MODE?").strip()
         if not _is_manual_x(mode):
             raise NotAllowed(f"cursor mode is {mode!r}: only `MANual,X` values were ever read on this unit; every other mode or axis "
@@ -401,7 +405,8 @@ class ExtrasMixin(AreasMixin):
         in `counts` plus the raw text in `raw`; any other shape is returned raw with a note."""
         self._require_verified("query.mask_counts")
         if not self._b(":MTES?"):
-            raise NotAllowed("mask test is switched off: its counters were not queried (never tried with it off; a precaution)")
+            raise NotAllowed("mask test is switched off: its counters were not queried (with mask test off the unit answers the stale "
+                             "counts of the earlier run, which are not a result now)")
         src = self.query(":MTES:SOUR?").strip()
         if not self._source_on(src):
             raise NotAllowed(f"the mask test source {src!r} is not a channel that is on")
@@ -435,7 +440,8 @@ class ExtrasMixin(AreasMixin):
         if include_event:
             self._require_verified("query.search_event")
         if not self._b(":SEAR?"):
-            raise NotAllowed("search is switched off: its results were not queried (never tried with it off; a precaution)")
+            raise NotAllowed("search is switched off: its results were not queried (with search off the unit answers 0 for the "
+                             "count and the event, which says nothing about the signal)")
         mode = canon_reply(self.query(":SEAR:MODE?"), ("EDGE", "SLOPe", "PULSe", "INTerval", "RUNT"))
         if mode != "EDGE":
             self._require_verified("query.search_count.other_modes")  # verified in EDGE mode only
@@ -462,7 +468,8 @@ class ExtrasMixin(AreasMixin):
         if timestamp:
             self._require_verified("query.history_time")
         if not self._b(":HISTory?"):
-            raise NotAllowed("history is switched off: its frame and time were not queried (never tried with it off; a precaution)")
+            raise NotAllowed("history is switched off: its frame and time were not queried (with history off the unit answers 0 "
+                             "for the frame and gives no reply to the time query, with an execution error: nothing usable)")
         was_running = self.trigger_status().strip().lower() not in ("stop", "fstop")
         if frame is not None:
             if isinstance(frame, bool) or int(frame) < 1:

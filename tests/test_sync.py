@@ -136,7 +136,7 @@ def test_each_sentinel_uses_a_fresh_value(monkeypatch):
 def test_a_stray_that_equals_this_sessions_token_is_flushed_before_the_sentinel(monkeypatch):
     fake, dev = use(monkeypatch)
 
-    def token(self):
+    def token(self, exclude=()):
         self._last_token = 40
         return 40
 

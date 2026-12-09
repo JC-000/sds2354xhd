@@ -18,9 +18,13 @@ firmware), a single `:CURSor:MITem?` hung the whole SCPI processor (the display 
 front panel died, and only a forced power-off recovered it; every time it was sent: four
 single sends, three with cursors off and one with cursors on, and the USB abort did not help). The driver never sends it,
 in any cursor state. It also reads `:CURSor?` itself before every other cursor value query it
-sends and sends nothing unless cursors are on: automatic, nothing to confirm, no way to
-switch it off; the raw path carries no cursor value query at all. Five other off-feature value queries were tried and
-did not hang; the ones never tried keep an automatic check. Raw queries are allow-listed, and a scope that stops answering
+sends and sends nothing unless cursors are on (with cursors off such a query only gets no reply and an execution
+error): automatic, nothing to confirm, no way to
+switch it off; the raw path carries no cursor value query at all. That is the only command known to hang the unit: every
+other off-feature or not-applicable query that was tried answered a stale or empty value, or got no reply plus an execution
+error (-200) and the unit answered afterwards (reported as what was observed, not as a hang and not as a diagnosis: if the unit was
+just powered on, wait and try again); the tools report such a feature as off.
+Raw queries are allow-listed, and a scope that stops answering (silence on the follow-up checks too)
 is reported once and then left alone (a busy scope is given time first). See
 [docs/safety.md](docs/safety.md).
 

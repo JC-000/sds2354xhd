@@ -49,16 +49,22 @@ mcp = MCPServer(
         "saved file if you need more. Files are only written inside the data directory and never "
         "replace existing ones. For a stable record stop the acquisition first (sds_control stop) or "
         "use single and sds_trigger_status with wait_seconds; a running scope can change between chunks. "
-        "Cursor value queries with cursors off hang this firmware's whole SCPI "
-        "processor (one query was enough, three times out of three; :CURSor:MITem? hung it a fourth time "
-        "with cursors ON and is never sent by any tool); the driver reads :CURSor? "
-        "itself before every cursor value query a tool sends and refuses unless cursors are on, so there "
-        "is nothing for you to confirm; sds_raw_query carries no cursor value query at all. Other features "
-        "that are off did not hang it when tried (DVM and counter readings, simple and advanced measurement "
-        "values, edge level under trigger type PULSe: they answered zeros or a text saying there are no "
-        "measurements); the tools skip or refuse those that were never tried. sds_raw_query only "
+        "ONE command hangs this firmware's whole SCPI processor: :CURSor:MITem? (five of five sends, "
+        "cursors off and on); no tool ever sends it. Queries for a feature that is off, or a mode that has "
+        "no such field, do not hang it: they answer a stale or empty value (a tool then reports the feature "
+        "as off), or get no reply and an execution error (-200) with the unit answering afterwards: cursor "
+        "values with cursors off, history time with history off, an invert query under most math operations. The driver reads "
+        ":CURSor? itself before every cursor value query a tool sends and refuses unless cursors are on "
+        "(that avoids a three-second timeout and an error in the queue), so there is nothing for you to "
+        "confirm; sds_raw_query carries no cursor value query at all. A tool that reports a query that "
+        "got no reply while the unit logged -200 and then answered everything after it (a tool error that says "
+        "so) is what was OBSERVED, not a diagnosis: on this unit it has been seen when the query does not exist "
+        "in the current state (a feature that is off, a mode or operation without the field) and once on a "
+        "unit that was still starting up; it is not the hang signature (there the follow-up is silent too). "
+        "If the unit was just powered on, wait and try again. The session is usable; tell the user what was "
+        "asked and what happened, and decide from that whether to go on. sds_raw_query only "
         "allows a short list of queries seen answered. If a tool reports that the scope "
-        "is not answering, or logged -200 after a missed reply, stop: do not retry or try other "
+        "is not answering at all (silence on the follow-up checks too), stop: do not retry or try other "
         "commands, tell the user. The hang is total (display frozen, front panel dead, a USB unplug "
         "does not help) and only a forced power-off recovered it; a second state, USB writes timing out "
         "with a responsive front panel, has also been seen (the tool message explains how to tell them apart); use "
@@ -463,7 +469,7 @@ async def sds_dvm(
 ) -> dict[str, Any]:
     """Digital voltmeter: with no arguments, read it; otherwise change it. The
     value is only read while it is enabled (3-digit reading); with it off, `value` is null
-    (the unit would answer a meaningless 0.00E+00; that is not a hang)."""
+    (the unit would answer a meaningless 0.00E+00 or its last reading; that is not a hang)."""
     return await _run(lambda s: s.set_dvm(enabled=enable, source=source, mode=mode)
                       if any(v is not None for v in (enable, source, mode)) else s.dvm())
 
@@ -476,7 +482,7 @@ async def sds_counter(
 ) -> dict[str, Any]:
     """Hardware frequency counter: with no arguments, read it; otherwise change
     it. The value is only read while it is enabled; with it off, `value` is null (the unit would
-    answer a meaningless 0.00E+00; that is not a hang). A counter this call switches ON read, in two switch-ons on the
+    answer a meaningless 0.00E+00 or its last reading; that is not a hang). A counter this call switches ON read, in two switch-ons on the
     live unit, 0.0 at once and 0.3 s later, and 0.0 at once and the real value about 2.3 s later, so the call waits (up to 2.5 s) and reports `settled_after_s`; a value that is still
     0.0 then comes with a note that it may not have settled. A counter that was already on is not waited for."""
     return await _run(lambda s: s.set_counter(enabled=enable, source=source, mode=mode)
@@ -499,9 +505,11 @@ async def sds_trigger_config(
     LIN, CAN, FlexRay, CAN FD, I2S, SENT). With no arguments it reads the current type's settings (only the
     fields of the type in force are queried). Giving `type` selects it first. Sources must be channels that
     are on. Returns the settings read back, with notes where the scope clipped or ignored a value (for
-    example pulse times depend on the limit mode). The pulse trigger `tlower` is changed only under limit INNer or GREATerthan (both
-    observed applied): the tool reads the limit mode itself just before (or takes the `limit` of the same call); under OUTer it is
-    refused (accepted without error but not applied in one observation) and under LESSthan (never sent). Only settings verified on this unit can be changed; the
+    example pulse times depend on the limit mode). The pulse trigger `tlower` is changed only under limit INNer, GREATerthan or OUTer
+    (all observed applied): the tool reads the limit mode itself just before (or takes the `limit` of the same call); under LESSthan
+    it is refused (never sent). Under OUTer it applied when the upper limit was set first and was accepted without error but not
+    applied once, at 13:57:04, when it had not been: in one call `tupper` is sent first, `tlower` is read back and the result says
+    if it was not applied. Only settings verified on this unit can be changed; the
     list-valued pattern input setter hung the instrument; the delay source setter takes the same list, was
     never sent, and is denied by analogy. Neither is ever sent."""
     return await _run(lambda s: s.trigger_config(type=type, settings=settings, frequency=frequency))
@@ -550,8 +558,8 @@ async def sds_decode_result(bus: Literal[1, 2], max_chars: int = Field(default=4
     """The decoded frames of a bus, as text (cut at max_chars) and, for UART in the shape observed once (one unit, 2026-12-09),
     `uart`: the rx and tx characters as lists plus their text; any other shape comes back raw with a note. Verified for bus 1,
     protocol UART, number format ASCii and a STOPPED acquisition (this tool does not stop it): anything else is refused as
-    unverified. Also refused unless decode is on, the bus is on and every channel the protocol reads is on (a result query with
-    decode off was never tried: an automatic precaution)."""
+    unverified. Also refused unless decode is on, the bus is on and every channel the protocol reads is on (with decode off the
+    unit answers an empty table, `i2c,address,data;`, 2026-12-09 15:08:07, which says nothing: the tool reports decode as off)."""
     return await _run(lambda s: s.decode_result(bus, max_chars=max_chars))
 
 
@@ -681,10 +689,11 @@ async def sds_cursors(
     Verified on one unit (2026-12-09): `enabled` (on/off) and the X positions `x1`, `x2` in `MANual,X`. After switching cursors on
     the tool reads the mode and sets positions only if it reads `MANual,X` (otherwise `positions_set` is false, with a note).
     Mode, axis, source1/2 and the Y positions are unverified and refused with nothing sent. Values: sds_cursor_values. The state read never sends
-    `:CURSor:SOURce2?` (it got no reply and -200 in `MANual,X`, twice, with the unit alive): `source2` is always null, with a note.
+    `:CURSor:SOURce2?` (it got no reply and -200 in the MANual modes, seven times, with the unit alive, and answered in TRACk and MEASure modes: it only costs a timeout): `source2` is
+    always null, with a note.
     In any mode other than `MANual,X` (track, measure, other axes: unverified) it reads nothing more than the mode and says so in a
-    note. And `:CURSor:MITem?` is never sent by any tool (every send hung the unit: four single sends, three with cursors off and one
-    with cursors on, plus the 2026-12-07 sequence)."""
+    note. And `:CURSor:MITem?` is never sent by any tool (every send hung the unit, five of five: four single sends, three with
+    cursors off and one with cursors on, plus the 2026-12-07 sequence)."""
     return await _run(lambda s: s.cursor_config(enabled, mode, axis, source1, source2, x1, x2, y1, y2)
                       if any(v is not None for v in (enabled, mode, axis, source1, source2, x1, x2, y1, y2)) else s.cursor_state())
 
@@ -693,11 +702,13 @@ async def sds_cursors(
 async def sds_cursor_values() -> dict[str, Any]:
     """Manual cursor X positions and deltas (x1, x2, xdel, and ixdel = 1/delta). Refused unless cursors are on, the mode reads
     `MANual,X` and cursor source 1 is a channel that is on. The driver reads `:CURSor?` itself before every cursor value query and
-    sends nothing if cursors are not ON: with cursors off such a query hangs the whole instrument until a forced power-off
-    (observed 3 of 3 times). No confirmation is involved and none is accepted. Verified with cursors ON in `MANual,X` on one unit
+    sends nothing if cursors are not ON: with cursors off such a query gets no reply and an execution error (-200), costs a
+    timeout and leaves the error in the queue, and the unit stays alive (X1?, X2?, XDELta?, IXDelta?, Y1?, 2026-12-09 15:08:20 to
+    15:08:34). No confirmation is involved and none is accepted. Verified with cursors ON in `MANual,X` on one unit
     (2026-12-09); every other mode or axis is unverified and refused. y1, y2 and ydel are null with a note: the unit answers `***`
-    there (not applicable in X mode). `:CURSor:MITem?` is never sent (every send hung the unit: four single sends, three with cursors off and one with cursors on,
-    plus the 2026-12-07 sequence), and neither is `:CURSor:SOURce2?`."""
+    there (not applicable in X mode). `:CURSor:MITem?` is never sent (every send hung the unit, five of five: four single sends,
+    three with cursors off and one with cursors on, plus the 2026-12-07 sequence), and neither is `:CURSor:SOURce2?` (no reply and
+    -200, it only costs a timeout)."""
     return await _run(lambda s: s.cursor_values())
 
 
@@ -719,7 +730,7 @@ async def sds_reference(
 async def sds_mask_counts() -> dict[str, Any]:
     """Mask test pass/fail counts: `counts` is {fail, pass, total} as integers (the unit answers `FAIL,n,PASS,n,TOTAL,n`, observed
     with the mask test on, one unit, 2026-12-09) and `raw` the text; another shape comes back raw with a note. Refused unless mask
-    test is on (never tried with it off) and its source channel is on. Start and stop the test with sds_mask_test (`operate`,
+    test is on (with it off the unit answers the stale counts of the earlier run, 2026-12-09 15:08:07) and its source channel is on. Start and stop the test with sds_mask_test (`operate`,
     verified only with the mask test already on); creating a mask is unverified."""
     return await _run(lambda s: s.mask_counts())
 
@@ -977,8 +988,8 @@ async def sds_raw_query(
     any query never seen answered is (use `sds_cursor_values`), and `:CURSor:IXDelta?` and
     `:CURSor:MITem?` are refused by name. The query must be one line of printable ASCII.
     The DVM, counter and edge-level readings are allowed, but are checked automatically and
-    refused as untested when their source channel is off (DVM, counter) or the trigger type is
-    not EDGE/PULSe (edge level). This tool is not
+    refused when their source channel is off (never tried: the value would be stale or meaningless) or the trigger type is
+    not EDGE/PULSe (edge level: under other types the unit answers the stored edge level, which is not the trigger in force). This tool is not
     marked read-only because two allow-listed queries change instrument state: `:SYSTem:ERRor?`
     pops the error queue (which the driver's setter confirmation and its hang check depend on)
     and `*ESR?` clears the event status register. The reply is cut at 8000 characters."""

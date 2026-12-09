@@ -7,27 +7,25 @@ instrument (tests/fixtures/wavedesc_c1_byte.bin) patched for the current state.
 It is a `Transport`, so the driver runs on it unchanged, and `respond()` can
 stand behind a fake USB device (fake_usb.py).
 
-The wedge. On the real scope a cursor value query sent while cursors were off (a
-single `:CURSor:MITem?` was enough, 3 of 3 times with cursors off; earlier also `IXDelta?` with a
-`-200`) stopped the whole SCPI processor answering (display frozen, front panel
-dead) until forcibly powered off, and no USBTMC abort helped. The fake reproduces
-that for every cursor query except `:CURSor?`, `TAGStyle?`, `XREFerence?` and
-`YREFerence?` (`wedge_delay` makes a -200 readable for a few more commands first). The -200 is an ASSUMPTION: no -200 was ever
-read in the three single-query runs (the unit never answered again). The cursor values answered with cursors ON are made up
-too: none was ever observed. The fake parses like a (forgiving) real parser: line breaks, NUL and `;` split the text and EVERY
-segment is answered, so a cursor query hidden behind another command wedges it.
-Once wedged it answers nothing, whatever is sent or aborted, until `reset_wedge()`.
-Observed with cursors ON in `MANual,X` (2026-12-09, one unit) and modelled: `:CURSor:MITem?` wedges the fake in EVERY cursor state (every send hung
-the unit); `:CURSor:SOURce2?` in a MANual mode gets no reply and a -200 and the unit stays alive; Y1?/Y2?/YDELta? answer `***`
-in `MANual,X`; IXDelta? answers 1/XDELta.
-Five other off-feature queries ANSWERED on the real unit and the fake answers them as
-it did: `:DVM:CURRent?` and `:COUNter:CURRent?` with the function off (0.00E+00),
-`:MEASure:SIMPle:VALue? PKPK` with measurement off ("The number of measurements is
-zero"), `:MEASure:ADVanced:P1:VALue?` with measurement off (0.000000E+00),
-`:TRIGger:EDGE:LEVel?` under trigger type PULSe (0.00E+00; one run, no other type tried). The fake still
-*assumes* a hang for the untried ones (measurement value with the item off but
-measurement on, other edge fields, statistics, mask/search/history/decode results):
-guesses that make the tests strict, not observed behaviour.
+The wedge. ONE command hangs the real scope: `:CURSor:MITem?` (five of five sends: cursors off three times, cursors ON in
+`MANual,X` once, and the 2026-12-07 sequence). It stops the whole SCPI processor answering (display frozen, front panel dead)
+until forcibly powered off, and no USBTMC abort helped. The fake reproduces that for `:CURSor:MITem?` in EVERY cursor state
+(`wedge_delay` makes its -200 readable for a few more commands first; that -200 is an ASSUMPTION: the unit never answered the
+error queue afterwards). The fake parses like a (forgiving) real parser: line breaks, NUL and `;` split the text and EVERY
+segment is answered, so a MITem query hidden behind another command wedges it. Once wedged it answers nothing, whatever is
+sent or aborted, until `reset_wedge()`.
+Everything else that was once assumed to hang does NOT (live evidence 2026-12-09, probe log 15:08, and 12:13 to 13:27): a query
+that does not apply gets NO REPLY and a -200 in the error queue, and the unit stays alive and answers the next query. The fake
+does that for cursor value queries with cursors off (X1?, X2?, XDELta?, IXDelta?, Y1? observed; Y2?, YDELta?, SOURce2? modelled
+alike), `:CURSor:SOURce2?` in a MANual mode, `:HISTory:TIME?` with history off and `:FUNCtion1:INVert?` under FFT. With cursors
+off `:CURSor:MODE?` and `:CURSor:SOURce1?` answer. Y1?/Y2?/YDELta? answer `***` in `MANual,X` with cursors on; IXDelta? answers
+1/XDELta; the other cursor values answered with cursors ON are made up.
+The other feature-off queries ANSWER, as they did on the real unit: advanced statistics with measurement off (the text OFF),
+search count and event (0), history frame (0), mask count (the stale counts), decode result (an empty `i2c,address,data;`
+table), edge level/source/slope under other trigger types, `:DVM:CURRent?` and `:COUNter:CURRent?` with the function off (zeros
+on 2026-12-08, stale last readings at 15:08: the fake answers zeros), `:MEASure:SIMPle:VALue? PKPK` with measurement off ("The
+number of measurements is zero"), `:MEASure:ADVanced:P1:VALue?` with measurement off (0.000000E+00). Variants that were never
+sent (measurement on with the item off, other statistics, the history list) are modelled like the observed ones.
 
 Measured on the real scope and modelled: reading a waveform whose channel is off
 switches that channel on (and halves the sample rate), and the reply is the short
@@ -485,26 +483,27 @@ class FakeScope(Transport):
         return self._respond(command)
 
     def _respond(self, command: str) -> bytes | None:
-        if self._cursor_value_query_with_cursors_off(command):
-            # observed on the real scope: IXDelta?/MITem? with cursors off (every other cursor query is assumed alike). The fake is
-            # deliberately more forgiving than the standard about what it takes for a cursor query (any prefix of two letters or more of
-            # CURSOR, a numeric suffix, whitespace before `?`, any text after it), so that a spelling the driver misses wedges it.
-            self._wedge("cursor value or setting query while cursors are off", delay=self.wedge_delay)
-            return None
         if "?" in command and re.search(r"(?i)CURSOR_MI", command):
             # the older-style long spelling (`CURSOR_MITEM?`), and any abbreviation of the MITem part from two letters: the fake is
             # more forgiving than the driver's matcher on purpose
             self._wedge("cursor MITem? in the older-style spelling", delay=self.wedge_delay)
             return None
+        if self._is_mitem_query(command):
+            # THE ONE command that hangs the real unit: five of five sends (cursors off three times, ON in MANual,X once, plus the
+            # 2026-12-07 sequence): no reply, and then nothing, whatever follows. Forgiving on purpose (any abbreviation from two
+            # letters, a numeric suffix, any text after it), so that a spelling the driver misses wedges the fake.
+            self._wedge("cursor MITem? (hung the real unit with cursors on and off)", delay=self.wedge_delay)
+            return None
+        if self._cursor_value_query_with_cursors_off(command) and not self._answers_with_cursors_off(command):
+            # observed 2026-12-09 15:08 (cursors off): X1?, X2?, XDELta?, IXDelta?, Y1? got no reply and -200 and the unit stayed alive
+            # every time; MODE? and SOURce1? answered. The other cursor queries (Y2?, YDELta?, SOURce2?) are assumed alike.
+            self.push_error(-200, "Execution error")
+            return None
         cm = re.match(r"\s*:*\s*([A-Za-z]+)\d*\s*:+\s*([A-Za-z]+)(\d*)_?\s*(\?)?", command)
         if cm and len(cm.group(1)) >= 2 and "CURSOR".startswith(cm.group(1).upper()):
             word, suffix, q = cm.group(2).upper(), cm.group(3), bool(cm.group(4))
-            if q and len(word) >= 2 and "MITEM".startswith(word):
-                # every send hung the real unit: cursors off (3 single sends) and ON in MANual,X (2026-12-09 12:16): no reply, then nothing
-                self._wedge("cursor MITem? (hung the real unit with cursors on and off)", delay=self.wedge_delay)
-                return None
             if q and word.startswith("SOUR") and suffix == "2" and self.state["CURSor:MODE"].upper().startswith("MAN"):
-                # observed twice with cursors ON in MANual,X: no reply and -200, the unit stays alive
+                # observed with cursors ON in MANual,X (12:13:36 and 12:15:58): no reply and -200, the unit stays alive
                 self.push_error(-200, "Execution error")
                 return None
             if q and self.state["CURSor:MODE"].upper().replace(" ", "") == "MANUAL,X" and (word + suffix) in ("Y1", "Y2", "YDEL", "YDELTA"):
@@ -582,8 +581,8 @@ class FakeScope(Transport):
                 and self.state["TRIGger:TYPE"] != "EDGE":
             if header_matches("TRIGger:EDGE:LEVel", mnemonics) and self.state["TRIGger:TYPE"].upper() in ("PULSE", "PULS"):
                 return b"0.00E+00\n"  # observed (2026-12-08, once): answered under type PULSe, the unit stayed alive
-            self._wedge("edge-trigger query while another trigger type is selected (assumed; LEVel under PULSe is the one observed answer)")
-            return None
+            # observed 2026-12-09 15:08:16 under SLOPe, UART and INTerval: LEVel?, SOURce?, SLOPe? all answered (no hang); the generic
+            # entries below answer with the stored values
         if header_matches("ACQuire:POINts", mnemonics) and is_query:
             if self._stale and self._stale[2] > 0:
                 self._stale = (self._stale[0], self._stale[1], self._stale[2] - 1)
@@ -619,8 +618,8 @@ class FakeScope(Transport):
             if not self.state["MEASure"]:
                 return b"The number of measurements is zero\n"  # observed (2026-12-08, PKPK, measurement OFF): no hang
             if item not in self.measure_items:
-                self._wedge("measurement value query with the item off, measurement on (assumed, never tried)", delay=self.wedge_delay)
-                return None
+                # never tried with measurement on and the item off; modelled like the observed measurement-off answer (no wedge)
+                return b"The number of measurements is zero\n"
             if item not in self.measure_values:
                 return self._undefined(command, is_query)
             v = self.measure_values[item]
@@ -652,6 +651,21 @@ class FakeScope(Transport):
             return g
         return self._undefined(command, is_query)
 
+    @staticmethod
+    def _is_mitem_query(segment: str) -> bool:
+        m = re.match(r"\s*:*\s*([A-Za-z]+)\d*\s*:+\s*([A-Za-z]+)\d*_?", segment)
+        return bool(m and "?" in segment and len(m.group(1)) >= 2 and "CURSOR".startswith(m.group(1).upper())
+                    and len(m.group(2)) >= 2 and "MITEM".startswith(m.group(2).upper()))
+
+    @staticmethod
+    def _answers_with_cursors_off(segment: str) -> bool:
+        """MODE? and SOURce1? answered with cursors off (observed 2026-12-09 15:08:17); they are handled by the generic entries."""
+        m = re.match(r"\s*:*\s*[A-Za-z]+\d*\s*:+\s*([A-Za-z]+)(\d*)_?\s*\?\s*$", segment)
+        if not m:
+            return False
+        word, suffix = m.group(1).upper(), m.group(2)
+        return ("MODE".startswith(word) and len(word) >= 2) or (word.startswith("SOUR") and "SOURCE".startswith(word) and suffix == "1")
+
     def _cursor_value_query_with_cursors_off(self, segment: str) -> bool:
         if self.state["CURSor"]:
             return False
@@ -671,8 +685,8 @@ class FakeScope(Transport):
         return self._gq(f":{name}?").upper() == "ON"
 
     def _computed_query(self, mnemonics, is_query, args, command):
-        """Value/result queries of features that must be on (assumed to hang when off, like the observed cursor
-        case) and the one-off commands of the surface tools."""
+        """Value/result queries of features that are off (they answer a stale or empty value, as observed 2026-12-09 15:08; history
+        TIME? gets no reply and -200) and the one-off commands of the surface tools."""
         n = tuple(a for a, _ in _norm(mnemonics))
         digits = [d for _, d in _norm(mnemonics)]
         if is_query and len(n) == 4 and n[0].startswith("MEAS") \
@@ -683,14 +697,13 @@ class FakeScope(Transport):
             ok = self.state["MEASure"] and self._gq(":MEAS:ADV:LIN?") != "" and self.state["MEASure:MODE"] == "ADVanced" \
                 and self._gq(f":MEASure:ADVanced:P{k}?").upper() == "ON"
             if n[3].startswith("STAT") and ok and not self.state["MEASure:ADVanced:STATistics"]:
-                # observed once (2026-12-09 12:53:45): P1 STAT? MEAN with statistics OFF answered the text OFF. Any other
-                # statistics query with statistics off was never sent: still assumed to hang.
-                if str(digits[2]) == "1" and args.strip().upper() == "MEAN":
-                    return b"OFF\n"
+                # observed (2026-12-09 12:53:45): P1 STAT? MEAN with statistics OFF answered the text OFF. The other statistics were
+                # never sent with statistics off; modelled alike (the text OFF), below
                 ok = False
             if not ok:
-                self._wedge("advanced measurement value/statistics query with the feature off (assumed)")
-                return None
+                # observed 2026-12-09 15:08:03 (measurement OFF): P1 STAT? MEAN answered the text OFF. The other off states were never
+                # sent; modelled alike (the text OFF for a statistic, zeros for a value), never a wedge
+                return b"OFF\n" if n[3].startswith("STAT") else b"0.000000E+00\n"
             if int(k) in self.adv_unmeasurable:
                 return b"****\n"  # observed 2026-12-09 13:37:39: type DUTY on a flat input answered `****`
             return (b"1.50E+00\n" if n[3].startswith("VAL") else b"1.50E+00\n")
@@ -699,8 +712,8 @@ class FakeScope(Transport):
             return None  # observed 2026-12-09 12:53:43: accepted, the statistics count restarted (2E+00 afterwards)
         if is_query and len(n) == 2 and n[0].startswith("MTES") and n[1].startswith("COUN"):
             if not self.state["MTESt"]:
-                self._wedge("mask test counters with mask test off (assumed)")
-                return None
+                # observed 2026-12-09 15:08:07 (mask test OFF): the STALE counts of the earlier run, no hang
+                return f"FAIL,0,PASS,{self.mask_total},TOTAL,{self.mask_total}\n".encode()
             # observed 2026-12-09 12:55: `FAIL,0,PASS,0,TOTAL,0` with operate OFF at first, `FAIL,0,PASS,38,TOTAL,38` once
             # operate had been ON, and the same after it went OFF again
             if self._on("MTESt:OPERate"):
@@ -708,12 +721,14 @@ class FakeScope(Transport):
             return f"FAIL,0,PASS,{self.mask_total},TOTAL,{self.mask_total}\n".encode()
         if is_query and len(n) == 2 and n[0].startswith("SEAR") and n[1].startswith(("COUN", "EVEN")):
             if not self.state["SEARch"]:
-                self._wedge("search result query with search off (assumed)")
-                return None
+                return b"0\n"  # observed 2026-12-09 15:08:03 (search OFF): COUNt? and EVENt? both answered 0, no hang
             return b"3\n" if n[1].startswith("COUN") else b"1\n"
         if is_query and len(n) == 2 and n[0].startswith("HIST") and n[1].startswith(("FRAM", "TIME", "LIST")):
             if not self._on("HISTORy"):
-                self._wedge("history frame/time/list query with history off (assumed)")
+                if n[1].startswith("FRAM"):
+                    return b"0\n"  # observed 2026-12-09 15:08:03 (history OFF): FRAMe? answered 0
+                # observed 15:08:07: TIME? got no reply and -200 and the unit stayed alive. LIST? was never sent: modelled alike
+                self.push_error(-200, "Execution error")
                 return None
             # observed 2026-12-09: the frame reads back as set, and the time comes as `HH: MM: SS. uuuuuu`
             return f"{self.history_frame}\n".encode() if n[1].startswith("FRAM") else b"07: 48: 09. 253827\n"
@@ -722,8 +737,8 @@ class FakeScope(Transport):
             return None
         if is_query and len(n) == 3 and n[0].startswith("DEC") and n[1].startswith("BUS") and n[2].startswith("RES"):
             if not self._on("DECode") or not self._on(f"DECode:BUS{digits[1]}"):
-                self._wedge("decode result query with decode off (assumed)")
-                return None
+                # observed 2026-12-09 15:08:07 (decode OFF): an empty table, `i2c,address,data;`, no hang
+                return b"i2c,address,data;\n"
             if self._gq(f":DECode:BUS{digits[1]}:PROTocol?").upper().startswith("UART"):
                 # observed 2026-12-09 13:06 (UART, bus 1, "SDS2" at 9600 baud): both channels, one `<char>,;` record per character
                 return (b"uart,rx,rx_err;\nS,;\nD,;\nS,;\n2,;\nuart,tx,tx_err;\nS,;\nD,;\nS,;\n2,;\n")
@@ -845,8 +860,13 @@ class FakeScope(Transport):
         if names == ("TRIGGER", "PULSE", "TLOWER"):
             lim = next((self.generic.get(k, d) for k, (_mn, d) in _GENERIC.items()
                         if tuple(x for x, _ in k) == ("TRIGGER", "PULSE", "LIMIT")), "")
-            if lim.upper().startswith("OUT"):
-                return None  # observed 2026-12-09 13:57:04: under limit OUTer 1.0E-04 was accepted without error and read back 2.00E-09
+            if lim.upper().startswith("OUT") and not getattr(self, "_pulse_tupper_first", False):
+                return None  # observed 2026-12-09 13:57:04: under OUTer 1.0E-04 was accepted without error and read back 2.00E-09
+                # (applied at 15:22:06 when the upper limit had been set first)
+        if names == ("TRIGGER", "PULSE", "TUPPER"):
+            self._pulse_tupper_first = True
+        if names == ("TRIGGER", "PULSE", "LIMIT"):
+            self._pulse_tupper_first = False  # a new limit mode: the upper limit must be set again before the lower one
         self.generic[key] = a
         return None
 

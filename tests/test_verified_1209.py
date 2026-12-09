@@ -44,7 +44,7 @@ def test_rows_marked_verified(cid):
                                  "query.advanced_value.other_type", "query.advanced_statistics.when_off",
                                  "decode.list_view.d2", "decode.list_view.other_state", "math.source1.other_operation",
                                  "decode.enable.other_bus", "display.clear_sweeps", "math.operation.other_values",
-                                 "trigger.pulse.tlower.outer", "trigger.pulse.tlower.other_limit"])
+                                 "trigger.pulse.tlower.other_limit"])
 def test_rows_left_unverified(cid):
     assert "unverified" in cmd_refusal(cid)
 
@@ -579,21 +579,26 @@ def test_pulse_tlower_is_sent_under_the_limits_where_it_was_applied(limit):
     assert ":TRIG:PULS:LIM?" in fake.commands()
 
 
-def test_pulse_tlower_under_outer_is_refused_before_sending_and_the_fake_ignores_it_like_the_unit():
+def test_pulse_tlower_under_outer_is_sent_and_read_back_and_a_failure_to_apply_is_reported():
     fake, s = mk()
     s.trigger_config(type="PULSe", settings={"limit": "OUTer"})
-    n = len(fake.writes())
-    with pytest.raises(NotAllowed, match="tlower.outer.*accepted without error but NOT applied"):
-        s.trigger_config(settings={"tlower": 1.0e-4})  # limit read from the unit
-    with pytest.raises(NotAllowed, match="NOT applied"):
-        s.trigger_config(settings={"limit": "OUTer", "tlower": 1.0e-4})  # limit given in the same call
-    assert len(fake.writes()) == n
-    assert fake.state["TRIGger:TYPE"] == "PULSe"
-    # the fake, as the unit did (13:57:04): accepted without error, read back unchanged
-    s.allow_unverified = True
+    # as at 13:57:04: the upper limit was not set first, the unit accepts tlower without error and does not apply it
     before = s.trigger_config()["settings"]["tlower"]
     out = s.trigger_config(settings={"tlower": 1.0e-4})
     assert len(tlow_writes(fake)) == 1 and out["settings"]["tlower"] == before and out["applied"] is False and fake.errors == []
+    assert any("OUTer" in n and "did not apply" in n and "13:57:04" in n for n in out["notes"])
+
+
+def test_pulse_tupper_and_tlower_in_one_call_write_tupper_first_and_tlower_applies_under_outer():
+    fake, s = mk()
+    s.trigger_config(type="PULSe", settings={"limit": "OUTer"})
+    start = len(fake.writes())
+    out = s.trigger_config(settings={"tlower": 1.0e-4, "tupper": 2.0e-4})  # given in the other order on purpose
+    w = [c.upper() for c in fake.writes()[start:]]
+    i_up = next(i for i, c in enumerate(w) if "TUPPER " in c)
+    i_low = next(i for i, c in enumerate(w) if "TLOWER " in c)
+    assert i_up < i_low
+    assert out["applied"] is True and out["settings"]["tlower"] == pytest.approx(1.0e-4)
 
 
 def test_pulse_tlower_under_lessthan_and_with_an_unreadable_limit_is_refused_before_sending():
@@ -608,6 +613,35 @@ def test_pulse_tlower_under_lessthan_and_with_an_unreadable_limit_is_refused_bef
     assert fake.writes()[-1].upper().endswith("LIMIT LESSTHAN") and tlow_writes(fake) == [] and fake2.writes() == []
     out = s2.trigger_config(type="PULSe", settings={"limit": "GREATerthan", "tlower": 1e-4})  # limit given: judged on it
     assert out["applied"] is True
+
+
+def test_pulse_limit_and_tlower_in_one_call_apply_the_limit_first_read_it_back_and_then_send_tlower():
+    fake, s = mk()
+    s.trigger_config(type="PULSe", settings={"limit": "LESSthan"})
+    start = len(fake.commands())
+    out = s.trigger_config(settings={"limit": "INNer", "tlower": 1.5e-4})
+    cmds = [c for c in fake.commands()[start:] if "PULS" in c.upper()]
+    i_lim = next(i for i, c in enumerate(cmds) if c.upper().endswith("LIMIT INNER"))
+    i_back = next(i for i, c in enumerate(cmds) if i > i_lim and c.upper().endswith("LIM?"))
+    i_low = next(i for i, c in enumerate(cmds) if "TLOWER " in c.upper())
+    assert i_lim < i_back < i_low  # limit written, read back, only then tlower
+    assert out["applied"] is True and out["settings"]["limit"] == "INNer"
+
+
+def test_pulse_tlower_is_not_sent_when_the_limit_write_was_ignored_and_the_read_back_is_a_refused_limit():
+    fake, s = mk()
+    s.trigger_config(type="PULSe", settings={"limit": "LESSthan"})
+    real = fake.write
+
+    def write(cmd, *a, **k):
+        if cmd.upper().endswith("LIMIT INNER"):
+            return  # the unit ignores this limit write: the limit stays LESSthan
+        real(cmd, *a, **k)
+    fake.write = write
+    with pytest.raises(NotAllowed, match="other_limit"):
+        s.trigger_config(settings={"limit": "INNer", "tlower": 1.0e-4})
+    assert tlow_writes(fake) == []
+    assert ":TRIG:PULS:LIM?" in fake.commands()
 
 
 def math_on(fake, op="ADD"):
@@ -683,9 +717,13 @@ def test_math_operation_and_source1_in_one_call_apply_the_operation_first_then_g
         if "OPERation FFT" in cmd:
             fake2.state["FUNCtion1:OPERation"] = "SUBTract"  # the unit ends in another operation than asked
     fake2.write = write
-    with pytest.raises(NotAllowed, match="other_operation"):
+    with pytest.raises(NotAllowed, match="other_operation") as ei:
         s2.math_config(1, settings={"operation": "FFT", "source1": "C2"})
     assert not any("SOURce1 " in c for c in fake2.writes())
+    # R36-7: the refusal says the operation was already written, and to what
+    assert "The operation write WAS sent" in str(ei.value)
+    assert "FFT was written" in str(ei.value) and "now reports SUBTract" in str(ei.value)
+    assert any("OPERation FFT" in c for c in fake2.writes())
 
 
 @pytest.mark.parametrize("op,field,value,prefix", [("FILTer", "filter_type", "HPASs", ":FUNCtion1:FILTer:TYPe"),
@@ -852,14 +890,15 @@ def test_math_read_under_other_operations_sends_only_what_is_known():
     assert "invert" in out["settings"]
 
 
-def test_the_fake_answers_invert_under_fft_with_silence_and_minus_200_and_the_missed_reply_rule_is_unchanged():
-    from siglent_sds2354xhd.errors import InstrumentUnresponsive
+def test_the_fake_answers_invert_under_fft_with_silence_and_minus_200_and_it_is_not_a_hang():
+    from siglent_sds2354xhd.errors import NotApplicableNow
 
     fake, s = mk()
     math_on(fake, "FFT")
-    with pytest.raises(InstrumentUnresponsive, match="probably hung"):
-        s.query(":FUNCtion1:INVert?")  # library-level call: the rule for a silent query plus -200 is not relaxed
-    assert s.dead
+    with pytest.raises(NotApplicableNow, match="wait and try again"):
+        s.query(":FUNCtion1:INVert?")  # library-level call (13:27:37): the unit answered the follow-up in full, so nothing is latched
+    assert not s.dead and not fake.wedged and fake.errors == []
+    assert s.query(":FUNCtion1:OPERation?").strip().upper() == "FFT"
 
 
 def decode_live(fake, bus_on=True, decode_on=True):
@@ -898,9 +937,9 @@ def test_decode_list_view_d2_and_other_states_are_refused_with_nothing_sent():
 
 # ------------------------------------------------------------------------- round 35 fixes
 def test_new_rows_left_unverified_and_the_note_travels_with_the_refusal():
-    for cid in ("math.operation.other_values", "trigger.pulse.tlower.outer", "trigger.pulse.tlower.other_limit"):
+    for cid in ("math.operation.other_values", "trigger.pulse.tlower.other_limit"):
         assert "unverified" in cmd_refusal(cid)
-    assert "accepted without error but NOT applied" in cmd_refusal("trigger.pulse.tlower.outer")
+    assert "OUTer (15:22:06" in cmd_refusal("trigger.pulse.tlower.other_limit")
 
 
 def test_advanced_item_setters_with_statistics_off_were_observed_at_13_57_and_stay_allowed():
