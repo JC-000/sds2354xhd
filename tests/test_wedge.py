@@ -311,7 +311,7 @@ def run_tool(name, args):
 # A tool may refuse (unverified setter, feature off, confirmation missing, hang-class setter); it may
 # never reach the wedge and never fail any other way.
 REFUSAL = re.compile(r"unverified on this firmware|switched off|is off|confirm|belongs to|not a channel|never sent|"
-                     r"hung the instrument|off: switch|only manual-cursor|cursors are off|mask test is off|not ADVanced|is not")
+                     r"hung the instrument|off: switch|only .MANual,X. values|cursors are off|mask test is off|not ADVanced|is not")
 
 
 @pytest.mark.parametrize("name,args", TOOL_CALLS)
@@ -493,9 +493,9 @@ def test_first_write_timeout_inside_the_session_sync_already_carries_the_guidanc
 # ============================================================================================
 from siglent_sds2354xhd.safety import CURSOR_SAFE_QUERIES, is_cursor_value_query  # noqa: E402
 
-CURSOR_VALUE_QUERIES = [":CURSor:MITem?", ":CURS:MIT?", ":CURS:IXD?", ":CURSor:IXDelta?", ":CURS:X1?", ":CURS:X2?",
+CURSOR_VALUE_QUERIES = [":CURS:IXD?", ":CURSor:IXDelta?", ":CURS:X1?", ":CURS:X2?",
                         ":CURSor:XDELta?", ":CURS:Y1?", ":CURS:Y2?", ":CURS:YDEL?", ":CURS:MODE?", ":CURS:SOUR1?",
-                        ":CURS:SOUR?", "::curs:x1?", "CURS:X1?", ":CURS:MITEM?", ":CURS:NEVERHEARDOF?"]
+                        ":CURS:SOUR?", "::curs:x1?", "CURS:X1?", ":CURS:NEVERHEARDOF?"]
 
 
 @pytest.mark.parametrize("cmd", CURSOR_VALUE_QUERIES)
@@ -515,9 +515,98 @@ def test_the_driver_refuses_a_cursor_value_query_with_cursors_off_before_it_is_s
 def test_the_refusal_says_what_cursors_answered_and_that_the_query_was_not_sent():
     fake, s = mk()
     with pytest.raises(NotAllowed) as ei:
-        s.query(":CURSor:MITem?")
+        s.query(":CURSor:X1?")
     msg = str(ei.value)
     assert "the query was not sent" in msg and "'OFF'" in msg and "forced power-off" in msg
+
+
+# `:CURSor:MITem?` hung the unit every time it was sent (four single sends: cursors off 2026-12-08 22:12, 2026-12-09 03:33 and 03:41,
+# cursors ON in MANual,X 2026-12-09 12:16; plus the 2026-12-07 sequence): it is never sent, in any cursor state, by any path; not
+# even the guard's `:CURSor?` read goes out for it. Every abbreviation the parser could accept (two letters or more, any case) and the
+# older-style `CURSOR_MITEM` spelling count.
+MITEM_FORMS = [":CURSor:MITem?", ":CURS:MIT?", ":CURS:MITEM?", ":cursor:mitem?", ":CURS:MITE?", "CURS:MIT?", ":CURS:MIT ?",
+               ":TIM:SCAL?;:CURS:MIT?", ":CURS:MODE?;MIT?", ":CURSor:MITem 1", ":CURS:MIT 1", ":CURS:MIT",
+               ":CURS:MI?", ":CURS:mi?", ":cu:mi?", ":CUR:MITe?", "CURSOR_MITEM?", "cursor_mitem?", "CURSOR_MI?", "C1:CURSOR_MITEM?",
+               ":CURS1:MIT?", "::CURS::MIT?", ":CURS : MIT ?", ":CURS:MITEM_?"]
+
+# Headers that are not the cursor MITem: never caught, so the matcher does not over-reach.
+NOT_MITEM = [":MEAS:MIT?", ":SYST:MITem?", ":CURS:MODE MIT", ":CURS:X1?", ":CURSor:SOURce2?", ":TIM:SCAL?", ":MEAS:MI?"]
+
+
+@pytest.mark.parametrize("cmd", NOT_MITEM)
+def test_the_mitem_matcher_does_not_catch_unrelated_headers(cmd):
+    from siglent_sds2354xhd.safety import is_cursor_mitem
+    assert not is_cursor_mitem(cmd)
+
+
+@pytest.mark.parametrize("cmd", MITEM_FORMS)
+def test_the_mitem_matcher_catches_every_listed_spelling(cmd):
+    from siglent_sds2354xhd.safety import is_cursor_mitem
+    assert is_cursor_mitem(cmd)
+
+
+@pytest.mark.parametrize("cmd", [c for c in MITEM_FORMS if "?" in c])  # query forms only: the set forms are not queries
+def test_the_fake_wedges_on_every_listed_mitem_spelling_in_both_cursor_states_when_asked_as_a_query(cmd):
+    for state in (False, True):
+        fake = FakeScope()
+        fake.state["CURSor"] = state
+        fake.respond(cmd)
+        assert fake.wedged, (cmd, state)
+
+
+@pytest.mark.parametrize("cursors_on", [False, True])
+@pytest.mark.parametrize("cmd", MITEM_FORMS)
+def test_mitem_is_never_sent_by_query_query_bytes_or_write_in_either_cursor_state(cmd, cursors_on):
+    fake, s = mk()
+    s.allow_unverified = True
+    fake.state["CURSor"] = cursors_on
+    with pytest.raises(NotAllowed):
+        s.query(cmd)
+    with pytest.raises(NotAllowed):
+        s._query_bytes(cmd, 1.0)
+    with pytest.raises(NotAllowed):
+        s.write(cmd)
+    assert fake.commands() == [] and not fake.wedged and not s.dead  # nothing on the wire at all, not even the guard read
+
+
+@pytest.mark.parametrize("cursors_on", [False, True])
+def test_the_fake_hangs_on_mitem_in_both_cursor_states(cursors_on):
+    """The fake models every send hanging the unit: the query wedges it with cursors off AND on (the driver would never send it; this is the fake)."""
+    fake = FakeScope()
+    fake.state["CURSor"] = cursors_on
+    assert fake.respond(":CURSor:MITem?") is None
+    assert fake.wedged and fake.wedge_cause
+    assert fake.respond("*IDN?") is None  # and it stays hung
+
+
+@pytest.mark.parametrize("cursors_on", [False, True])
+def test_no_public_path_puts_mitem_on_the_wire(tools, cursors_on):
+    """Typed methods, snapshot/status, every MCP tool that touches cursors, and the raw path: the wire log never holds MITem."""
+    tools.state["CURSor"] = cursors_on
+    for name, args in (("sds_cursors", {}), ("sds_cursor_values", {}), ("sds_status", {}),
+                       ("sds_raw_query", {"command": ":CURSor:MITem?"}), ("sds_raw_query", {"command": ":CURS:MIT?"}),
+                       ("sds_raw_write", {"command": ":CURSor:MITem 1"})):
+        try:
+            run_tool(name, args)
+        except ToolError:
+            pass
+    assert not any(re.search(r"MIT", c, re.I) for c in tools.commands()), tools.commands()
+    assert not tools.wedged
+
+
+def test_no_cli_command_puts_mitem_on_the_wire(monkeypatch, capsys):
+    import siglent_sds2354xhd.cli as cli
+    fake = FakeScope()
+    fake.state["CURSor"] = True
+
+    @contextmanager
+    def connect(**kw):
+        yield Scope(fake, sleep=lambda s: None, liveness_timeout=0.01)
+
+    monkeypatch.setattr(cli, "connect", connect)
+    for argv in (["raw", ":CURSor:MITem?"], ["raw", ":CURS:MIT 1"], ["status"]):
+        cli.main(argv)
+    assert not any(re.search(r"MIT", c, re.I) for c in fake.commands()) and not fake.wedged
 
 
 def test_with_cursors_on_the_guard_reads_cursor_state_immediately_before_every_value_query():

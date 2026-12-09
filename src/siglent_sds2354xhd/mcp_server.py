@@ -50,7 +50,8 @@ mcp = MCPServer(
         "replace existing ones. For a stable record stop the acquisition first (sds_control stop) or "
         "use single and sds_trigger_status with wait_seconds; a running scope can change between chunks. "
         "Cursor value queries with cursors off hang this firmware's whole SCPI "
-        "processor (one query was enough, three times out of three); the driver reads :CURSor? "
+        "processor (one query was enough, three times out of three; :CURSor:MITem? hung it a fourth time "
+        "with cursors ON and is never sent by any tool); the driver reads :CURSor? "
         "itself before every cursor value query a tool sends and refuses unless cursors are on, so there "
         "is nothing for you to confirm; sds_raw_query carries no cursor value query at all. Other features "
         "that are off did not hang it when tried (DVM and counter readings, simple and advanced measurement "
@@ -336,7 +337,8 @@ async def sds_set_channel(
 ) -> dict[str, Any]:
     """Change settings of one channel (only the arguments you give) and return
     the channel read back. Selecting 50 ohm is refused unless the user has
-    confirmed the source and you pass confirm_50_ohm_source=true."""
+    confirmed the source and you pass confirm_50_ohm_source=true. Switching a channel off (enabled=false) is refused while it is the
+    edge trigger source (the trigger tool also requires a source that is on): change the trigger source first."""
     def act(s: Scope):
         st = s.set_channel(channel, enabled=enabled, scale=scale, offset=offset, coupling=coupling,
                            bandwidth_limit=bandwidth_limit, probe=probe, impedance=impedance,
@@ -388,10 +390,13 @@ async def sds_set_trigger(
     level: float | None = Field(default=None, description="Volts"),
     slope: Literal["RISing", "FALLing", "ALTernate"] | None = None,
     coupling: Literal["DC", "AC", "LFReject", "HFReject"] | None = None,
-    holdoff: float | None = Field(default=None, ge=0, description="Seconds; switches the hold-off to TIME. 0 = hold-off OFF"),
+    holdoff: float | None = Field(default=None, ge=0, description="Seconds. This tool sends :TRIG:EDGE:HOLD TIME with the time, so the hold-off MODE becomes TIME. 0 sends :TRIG:EDGE:HOLD OFF, which switches the mode back to OFF (observed twice, one unit)"),
 ) -> dict[str, Any]:
     """Edge-trigger setup (selects the edge trigger type if another is active). The source must
-    be a channel that is on. Returns the trigger state read back."""
+    be a channel that is on. Returns the trigger state read back. With `holdoff`, the result also has
+    `holdoff_mode_before` (read before the change; null if it was not read) and `holdoff_mode` (after), plus, for a time above
+    zero, a note: this tool sends `:TRIG:EDGE:HOLD TIME` with the time, so the mode is TIME afterwards, and `holdoff=0` switches
+    it back to OFF (observed twice, one unit, 2026-12-09)."""
     return await _run(lambda s: s.set_trigger(mode=mode, source=source, level=level, slope=slope,
                                               coupling=coupling, holdoff=holdoff).to_dict())
 
@@ -642,18 +647,26 @@ async def sds_cursors(
     y1: float | None = Field(default=None, description="Volts (manual mode)"),
     y2: float | None = None,
 ) -> dict[str, Any]:
-    """Cursor setup. With no arguments it reads the state (on/off and style; mode and sources only while on).
-    Changes need cursors on; positions need manual mode. Values: sds_cursor_values."""
+    """Cursor setup. With no arguments it reads the state (on/off and style; mode while on; source 1 in `MANual,X` only).
+    Changes need cursors on; positions need manual mode. Values: sds_cursor_values. The state read never sends
+    `:CURSor:SOURce2?` (it got no reply and -200 in `MANual,X`, twice, with the unit alive): `source2` is always null, with a note.
+    In any mode other than `MANual,X` (track, measure, other axes: unverified) it reads nothing more than the mode and says so in a
+    note. And `:CURSor:MITem?` is never sent by any tool (every send hung the unit: four single sends, three with cursors off and one
+    with cursors on, plus the 2026-12-07 sequence). The cursor setters are
+    unverified and refused."""
     return await _run(lambda s: s.cursor_config(enabled, mode, axis, source1, source2, x1, x2, y1, y2)
                       if any(v is not None for v in (enabled, mode, axis, source1, source2, x1, x2, y1, y2)) else s.cursor_state())
 
 
 @mcp.tool(annotations=ACTION)
 async def sds_cursor_values() -> dict[str, Any]:
-    """Manual cursor positions and deltas. Refused unless cursors are on, in manual mode, with both sources on. The driver reads
-    `:CURSor?` itself before every cursor value query and sends nothing if cursors are not ON: with cursors off such a query hangs
-    the whole instrument until a forced power-off (observed 3 of 3 times). No confirmation is involved and none is accepted.
-    Never tried with cursors ON on this unit (unverified)."""
+    """Manual cursor X positions and deltas (x1, x2, xdel, and ixdel = 1/delta). Refused unless cursors are on, the mode reads
+    `MANual,X` and cursor source 1 is a channel that is on. The driver reads `:CURSor?` itself before every cursor value query and
+    sends nothing if cursors are not ON: with cursors off such a query hangs the whole instrument until a forced power-off
+    (observed 3 of 3 times). No confirmation is involved and none is accepted. Verified with cursors ON in `MANual,X` on one unit
+    (2026-12-09); every other mode or axis is unverified and refused. y1, y2 and ydel are null with a note: the unit answers `***`
+    there (not applicable in X mode). `:CURSor:MITem?` is never sent (every send hung the unit: four single sends, three with cursors off and one with cursors on,
+    plus the 2026-12-07 sequence), and neither is `:CURSor:SOURce2?`."""
     return await _run(lambda s: s.cursor_values())
 
 

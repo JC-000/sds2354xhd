@@ -3,7 +3,7 @@
 import pytest
 
 from fake_scope import FakeScope
-from siglent_sds2354xhd.errors import NotAllowed, NotConfirmed, ScopeError
+from siglent_sds2354xhd.errors import InstrumentUnresponsive, NotAllowed, NotConfirmed, ScopeError
 from siglent_sds2354xhd.extras import parse_sdg
 from siglent_sds2354xhd.scope import Scope
 
@@ -89,21 +89,90 @@ def test_cursor_state_reads_mode_only_while_on_and_values_are_gated():
     assert not any(c.startswith((":CURS:X1", ":CURS:X2")) or "XDEL" in c for c in fake.commands()) and not fake.wedged
 
 
-def test_cursor_values_need_manual_mode_and_sources_on_and_never_send_the_hanging_queries():
-    fake, s = mk(allow=True)
+def test_cursor_values_need_manual_x_mode_and_source1_on_and_never_send_mitem_or_source2():
+    fake, s = mk()  # verified status, not allow_unverified: the reads of MANual,X are verified
     fake.state["CURSor"] = True
-    fake.state["CURSor:MODE"] = "TRACk"
-    with pytest.raises(NotAllowed, match="manual"):
-        s.cursor_values()
-    fake.state["CURSor:MODE"] = "MANual,XY"
-    fake.state["CURSor:SOURce2"] = "C2"
+    for mode in ("TRACk", "MANual,XY", "MANual,Y", "MEASure"):
+        fake.state["CURSor:MODE"] = mode
+        with pytest.raises(NotAllowed, match="MANual,X"):
+            s.cursor_values()
+    fake.state["CURSor:MODE"] = "MANual,X"
+    fake.state["CURSor:SOURce1"] = "C2"  # C2 is off in the fake
     with pytest.raises(NotAllowed, match="not a channel that is on"):
         s.cursor_values()
-    fake.state["CURSor:SOURce2"] = "C1"
+    fake.state["CURSor:SOURce1"] = "C1"
     out = s.cursor_values()
-    assert set(out) >= {"x1", "x2", "xdel", "y1", "y2", "ydel"}
+    assert out["mode"] == "MANual,X" and out["source1"] == "C1"
+    assert out["x1"] == -2e-6 and out["x2"] == 2e-6 and out["xdel"] == 4e-6
+    assert out["ixdel"] == pytest.approx(2.5e5, rel=1e-2)  # 1 / XDELta
+    assert out["y1"] is None and out["y2"] is None and out["ydel"] is None and "not applicable" in out["notes"][0]
     sent = " ".join(fake.commands()).upper()
-    assert "IXD" not in sent and "MIT" not in sent and not fake.wedged
+    assert "MIT" not in sent and "SOUR2" not in sent and ":CURS:Y" not in sent and not fake.wedged and fake.errors == []
+
+
+def test_cursor_state_in_manual_mode_does_not_send_source2():
+    fake, s = mk()
+    fake.state["CURSor"] = True
+    st = s.cursor_state()
+    assert st["mode"] == "MANual,X" and st["source1"] == "C1" and st["source2"] is None and "SOURce2" in st["notes"][0]
+    assert not any("SOUR2" in c.upper() for c in fake.commands()) and fake.errors == [] and not fake.wedged
+
+
+@pytest.mark.parametrize("mode", ["TRACk", "MEASure", "MANual,Y", "MANual,XY"])
+def test_cursor_state_in_any_other_mode_reads_the_mode_and_nothing_more(mode):
+    """Only what was observed (MANual,X) is read: in every other mode the state read says the rest is unverified and sends no
+    source query at all (not SOURce1, not SOURce2)."""
+    fake, s = mk()
+    fake.state["CURSor"] = True
+    fake.state["CURSor:MODE"] = mode
+    st = s.cursor_state()
+    assert st["mode"] == mode and st["source1"] is None and st["source2"] is None and "unverified" in st["notes"][0]
+    sent = [c.upper() for c in fake.commands() if c.upper().startswith(":CURS:")]
+    assert not any("SOUR" in c for c in sent) and not fake.wedged and fake.errors == []
+
+
+def test_a_silent_cursor_query_with_minus_200_is_a_probable_hang_like_any_other_command():
+    """`:CURSor:SOURce2?` in MANual,X got no reply and -200 with the unit alive (12:13:36 and 12:15:55). That is not relaxed for
+    anything: the same shape latches as a probable hang, and the false alarm is avoided by never sending the query."""
+    fake, s = mk()
+    fake.state["CURSor"] = True
+    with pytest.raises(InstrumentUnresponsive, match="probably hung"):
+        s.query(":CURS:SOUR2?")  # library-level call only: no typed method sends it
+    assert s.dead
+
+
+def test_cursor_values_discards_the_values_when_the_mode_changes_during_the_read():
+    fake, s = mk()
+    fake.state["CURSor"] = True
+    orig = fake.respond
+    seen = []
+
+    def respond(c):
+        if c.strip().upper() == ":CURS:XDEL?" and not seen:
+            seen.append(1)
+            fake.state["CURSor:MODE"] = "TRACk"  # a panel change in the middle of the reads
+        return orig(c)
+
+    fake.respond = respond
+    with pytest.raises(ScopeError, match="mode changed"):
+        s.cursor_values()
+
+
+def test_a_silent_non_cursor_query_with_minus_200_is_still_a_probable_hang():
+    """The general rule is not weakened: the same shape of failure on any other command latches."""
+    fake, s = mk()
+    orig = fake.respond
+
+    def respond(c):
+        if c.strip().upper() == ":TIM:SCAL?":
+            fake.push_error(-200, "Execution error")
+            return None
+        return orig(c)
+
+    fake.respond = respond
+    with pytest.raises(InstrumentUnresponsive, match="probably hung"):
+        s.query(":TIM:SCAL?")
+    assert s.dead
 
 
 def test_cursor_config_refuses_changes_while_off_and_when_unverified():
@@ -208,7 +277,7 @@ def test_the_self_calibration_status_query_is_withheld_whatever_the_flags_and_se
 def test_value_queries_are_refused_as_unverified_with_nothing_sent():
     fake, s = mk()
     fake.state["MTESt"] = fake.state["SEARch"] = fake.state["CURSor"] = True
-    for call in (s.cursor_values, s.mask_counts, lambda: s.search_results(include_event=True), lambda: s.decode_result(1)):
+    for call in (s.mask_counts, lambda: s.search_results(include_event=True), lambda: s.decode_result(1)):
         with pytest.raises(NotAllowed, match="unverified on this firmware"):
             call()
     assert fake.commands() == []

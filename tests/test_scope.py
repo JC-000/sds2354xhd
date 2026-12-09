@@ -345,6 +345,55 @@ def test_holdoff_time_switches_the_holdoff_on(scope, fake):
     assert t.holdoff_mode == "OFF"
 
 
+def test_holdoff_result_reports_the_mode_before_and_after_and_says_the_mode_changed(scope, fake):
+    """2026-12-09 12:33:57, one unit: holdoff=1e-6 then 8e-9 left the mode reading TIME where it had read OFF, because the tool sends
+    `:TRIG:EDGE:HOLD TIME` with the time; 12:54:06: `:TRIG:EDGE:HOLD OFF` switched it back (observed twice: also 13:06:15 through the tool)."""
+    assert scope.trigger().holdoff_mode == "OFF"
+    t = scope.set_trigger(holdoff=1e-6)
+    assert t.holdoff_mode_before == "OFF" and t.holdoff_mode == "TIME"
+    assert any("sends :TRIG:EDGE:HOLD TIME" in n and "holdoff=0 switches the mode back to OFF (observed twice" in n for n in t.notes)
+    d = t.to_dict()
+    assert d["holdoff_mode_before"] == "OFF" and d["holdoff_mode"] == "TIME" and d["notes"]
+    t2 = scope.set_trigger(holdoff=8e-9)  # the second call: before is now TIME
+    assert t2.holdoff_mode_before == "TIME" and t2.holdoff_mode == "TIME"
+    t3 = scope.set_trigger(level=0.1)  # no holdoff argument: no holdoff report, no note
+    assert t3.holdoff_mode_before is None and t3.notes == []
+    t4 = scope.set_trigger(holdoff=0)  # verified live once: the mode goes back to OFF, no note
+    assert t4.holdoff_mode_before == "TIME" and t4.holdoff_mode == "OFF" and t4.notes == []
+    assert ":TRIG:EDGE:HOLD OFF" in fake.writes()
+
+
+def test_holdoff_under_another_trigger_type_does_not_read_the_mode_first(scope, fake):
+    fake.state["TRIGger:TYPE"] = "PULSe"
+    t = scope.set_trigger(holdoff=1e-6)
+    assert ":TRIG:TYPE EDGE" in fake.writes() and t.holdoff_mode_before is None
+    assert any("not read" in n for n in t.notes)
+
+
+def test_a_channel_that_is_the_edge_trigger_source_is_not_switched_off(scope, fake):
+    """A consistency rule (set_trigger requires a source that is on); the unit accepted it once without harm (2026-12-09 12:40:49)."""
+    scope.set_channel(3, enabled=True)
+    scope.set_trigger(source="C3")
+    n = len(fake.writes())
+    with pytest.raises(ScopeError, match="trigger source: change the trigger source first"):
+        scope.set_channel(3, enabled=False)
+    assert len(fake.writes()) == n and scope.channel(3).enabled
+    scope.set_trigger(source="C1")
+    assert scope.set_channel(3, enabled=False).enabled is False
+    scope.set_channel(3, enabled=True)
+    assert scope.set_channel(3, enabled=True, scale=1.0).enabled  # switching ON is never refused
+    scope.set_channel(2, enabled=True)
+    assert scope.set_channel(2, enabled=False).enabled is False  # a channel that is not the source is switched off as before
+
+
+def test_switching_a_channel_off_is_not_checked_against_the_source_of_a_non_edge_trigger(scope, fake):
+    """Documented limit: only trigger type EDGE is checked (the edge source field is read only under EDGE)."""
+    fake.state["TRIGger:TYPE"] = "PULSe"
+    scope.set_channel(3, enabled=True)
+    assert scope.set_channel(3, enabled=False).enabled is False
+    assert not any(c.upper().startswith(":TRIG:EDGE:SOUR?") for c in fake.commands())
+
+
 def test_an_off_channel_is_refused_as_trigger_source_without_sending(scope, fake):
     with pytest.raises(ScopeError, match="channel C3 is off"):
         scope.set_trigger(source="C3")

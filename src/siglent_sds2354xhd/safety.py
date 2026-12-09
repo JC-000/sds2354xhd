@@ -2,8 +2,10 @@
 
 Raw commands skip the driver's validation, and this firmware can hang its whole
 SCPI processor (display and front panel included, until a forced power-off) on a
-query it dislikes: a single `:CURSor:MITem?` sent while cursors were off stopped
-everything (3 of 3 single sends, 2026-12-08 and 2026-12-09; no software recovery).
+query it dislikes: a single `:CURSor:MITem?` stopped everything every time it was sent: four
+single sends (cursors off three times, 2026-12-08 22:12, 2026-12-09 03:33 and 03:41; cursors ON
+once, 2026-12-09 12:16) and the 2026-12-07 sequence that included it (cursors off); no software
+recovery. `Scope` never sends it in any cursor state (`is_cursor_mitem`).
 The raw path carries NO cursor value query (only `:CURSor?` and the three other
 queries that answered with cursors off). As defence in depth for the typed methods,
 `Scope.query` reads `:CURSor?` itself right before any cursor value query
@@ -20,7 +22,8 @@ decision is made on the parsed form, and anything ambiguous is refused:
   on (or the trigger type is the one the field belongs to) before sending, so the
   reply means something. Computed values, results, lists, statistics and binary
   replies (waveform, screenshot) are not on the list, and neither is any cursor
-  value query (X1, Y1, MODE, SOURce, ...: never seen answered); `:CURSor:IXDelta?` and
+  value query (X1, Y1, MODE, SOURce, ...: answered only with cursors ON, in `MANual,X`; the typed
+  `sds_cursor_values` reads them); `:CURSor:IXDelta?` and
   `:CURSor:MITem?` are denied by name.
 - **Writes** must match an entry of `WRITE_ALLOW` the same way. These are the
   configuration setters the driver itself uses, except impedance, autoset,
@@ -80,10 +83,12 @@ DENY_RULES: tuple[tuple[str, str, str], ...] = (
      "probe; USB writes then timed out for a long period): never sent"),
     ("TRIGger:DELay:SOURce", "set", "the same X/L/H list setter as TRIGger:PATTern:INPut, which hung the instrument's USB writes: "
      "never sent"),
-    ("CURSor:IXDelta", "any", "one of the two cursor queries of the first hang (2026-12-07); how it behaves with cursors ON was "
-     "never tested, and no tool sends it"),
-    ("CURSor:MITem", "any", "this single query, sent with cursors off, hung the whole instrument (3 of 3 times, 2026-12-08 and "
-     "2026-12-09); how it behaves with cursors ON was never tested, and no tool sends it"),
+    ("CURSor:IXDelta", "any", "one of the two cursor queries of the first hang (2026-12-07; -200 and no reply with cursors off, the unit "
+     "kept answering); with cursors ON it answered (1.429E+03, MANual,X, 2026-12-09), but the raw path carries no cursor value query: "
+     "sds_cursor_values reads it"),
+    ("CURSor:MITem", "any", "this query hung the whole instrument every time it was sent: four single sends (cursors off three times, "
+     "2026-12-08 22:12, 2026-12-09 03:33 and 03:41; cursors ON once, MANual,X, 2026-12-09 12:16) and the 2026-12-07 sequence; never "
+     "sent by any path, in any cursor state. The set form was never sent either"),
 )
 
 # Cursor queries that answered with cursors OFF (`:CURSor?` OFF, `:CURSor:TAGStyle?`, `XREFerence?`, `YREFerence?`: docs/research/
@@ -151,6 +156,26 @@ def is_cursor_value_query(command: str) -> bool:
     if len(segments) > 1:
         return "?" in command
     return "?" in cursor[0] and not _is_safe_cursor_query(cursor[0])
+
+
+def is_cursor_mitem(command: str) -> bool:
+    """True when `command` addresses `:CURSor:MITem` in any form: query or set, any abbreviation of two letters or more
+    (`MI`, `MIT`, `MITE`, `MITEM`: the firmware's parser may accept any of them), any case, and the older-style spelling
+    `CURSOR_MITEM` (and its abbreviations), anywhere in a `;`, line-break or NUL separated text that has a segment under CURSor. The
+    query hung the unit every time it was sent (five hangs: four single sends, three with cursors OFF and one with cursors ON in
+    `MANual,X` on 2026-12-09 12:16, plus the 2026-12-07 sequence that included it with cursors off), so `Scope` refuses it before
+    anything is sent, in every cursor state. Fails closed: when the text has several segments and any is under CURSor, every mnemonic
+    of every segment is looked at (a later segment may be relative to the cursor path). Text with no segment under CURSor (`:MEAS:MIT?`)
+    is not caught. The set form `:CURSor:MITem <...>` was never sent and there is no evidence for it either: refused too."""
+    segments = command.replace("\r", "\n").replace("\n", ";").replace("\x00", ";").split(";")
+    if not any(_cursorish(s) for s in segments):
+        return False
+    for seg in segments:
+        for part in seg.split(":"):
+            word = re.match(r"\s*(?:CURSOR_)?([A-Za-z]+)", part, re.IGNORECASE)
+            if word and len(word.group(1)) >= 2 and "MITEM".startswith(word.group(1).upper()):
+                return True
+    return False
 
 # Mnemonic prefixes refused anywhere in a header: firmware update, deleting.
 # Prefixes (not SCPI short forms) so that :TIMebase:DELay is not caught by DELete.

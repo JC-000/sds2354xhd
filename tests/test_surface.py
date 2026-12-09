@@ -221,6 +221,17 @@ def test_a_setter_naming_a_blocked_option_is_refused_unsent_even_in_live_test_mo
     assert fake.writes() == []
 
 
+@pytest.mark.parametrize("value", ["EVENts", "EVEN", "events", "OFF", "TIME"])
+def test_trigger_config_refuses_the_edge_holdoff_mode_with_nothing_on_the_wire(value):
+    """The status table cannot limit a setter to some of its values and EVENts was never sent on the edge trigger, so the
+    typed setter stays refused; sds_set_trigger sends only TIME and OFF (holdoff=0)."""
+    fake, s = mk()
+    with pytest.raises(NotAllowed):
+        s.trigger_config(type="EDGE", settings={"holdoff": value})
+    assert fake.writes() == [] and not fake.wedged
+    assert not any("HOLD" in c.upper() for c in fake.commands())
+
+
 def test_the_guides_lsm_typo_is_not_in_the_field_tables():
     from siglent_sds2354xhd.groups import group
     from siglent_sds2354xhd.specs import SPECS

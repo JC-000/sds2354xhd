@@ -6,13 +6,26 @@ screen). This firmware adds one more: it can hang.
 
 ## The hang
 
-One unit, one firmware, three observations (details and logs: docs/protocol-notes.md,
-"The hang"). A single `:CURSor:MITem?` sent with cursors OFF stopped the whole SCPI
-processor, `*IDN?` included: the display froze at the moment of the query, the front
+One unit, one firmware, five hangs (details and logs: docs/protocol-notes.md,
+"The hang"). Every send of `:CURSor:MITem?` stopped the whole SCPI processor, `*IDN?`
+included: four single sends (three with cursors OFF, 2026-12-08 22:12, 2026-12-09 03:33 and
+03:41; one with cursors ON in `MANual,X`, 2026-12-09 12:16) and the 2026-12-07 sequence that
+included it with cursors off. The display froze at the moment of the query, the front
 panel was dead, and only a forced power-off recovered it (settings kept, but see "what a
 forced power cycle resets" in protocol-notes.md). The driver's own USBTMC abort and
-clear-halt after the timeout did not help, so there is no software recovery. Cursor
-value queries with cursors ON were never tested.
+clear-halt after the timeout did not help, so there is no software recovery. **`:CURSor:MITem?`
+is never sent by any path, in any cursor state** (`Scope.query`, `_query_bytes` and `_send` refuse
+it, query or set form, before anything is written, not even the guard's `:CURSor?` read).
+The other cursor value queries need cursors ON; with cursors ON in `MANual,X` the reads of mode,
+source 1, X1, X2, X delta and 1/delta were seen answering (one unit, one mode; every other
+mode is unverified).
+- **A false alarm, avoided by not sending the query:** `:CURSor:SOURce2?` with cursors ON in
+  `MANual,X` got no reply and `-200`, twice, and the unit stayed alive. The driver calls any no-reply
+  plus `-200` a probable hang, for every command, cursor queries included (no exception: a unit that
+  goes silent during the error-queue read must still latch). So `:CURSor:SOURce2?` is never sent, in
+  any mode (`source2` is reported as null with a note), and in any cursor mode other than `MANual,X`
+  the state read sends only the mode (`:CURSor:SOURce1?` and the value reads were observed in
+  `MANual,X` only).
 
 - **The cursor guard (automatic, narrow, not switchable).** `Scope.query` reads
   `:CURSor?` itself, in the same session, immediately before ANY cursor value query, and
@@ -39,8 +52,9 @@ value queries with cursors ON were never tested.
   value queries.
   The raw path (`sds_raw_query`, `raw`) carries NO cursor value query: it allows only the
   four safe ones above; `X1/X2/XDELta/Y1/Y2/YDELta`, `MODE`, `SOURce1/2` and the rest are
-  refused as not on the allow-list (never seen answered, with cursors on or off), and
-  `:CURSor:IXDelta?` and `:CURSor:MITem?` are refused by name. The read is not atomic:
+  refused as not on the allow-list (never seen answered on the raw path), and
+  `:CURSor:IXDelta?` and `:CURSor:MITem?` are refused by name (`MITem` is also refused by
+  `Scope` itself, on every path). The read is not atomic:
   someone at the front panel can switch cursors off between it and the query.
 - **Other off-feature value queries did not hang when tried (one run each, 2026-12-08):**
   `:DVM:CURRent?` (DVM off), `:MEASure:SIMPle:VALue? PKPK` (measurement off),

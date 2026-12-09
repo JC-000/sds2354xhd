@@ -8,7 +8,7 @@ It is a `Transport`, so the driver runs on it unchanged, and `respond()` can
 stand behind a fake USB device (fake_usb.py).
 
 The wedge. On the real scope a cursor value query sent while cursors were off (a
-single `:CURSor:MITem?` was enough, 3 of 3 times; earlier also `IXDelta?` with a
+single `:CURSor:MITem?` was enough, 3 of 3 times with cursors off; earlier also `IXDelta?` with a
 `-200`) stopped the whole SCPI processor answering (display frozen, front panel
 dead) until forcibly powered off, and no USBTMC abort helped. The fake reproduces
 that for every cursor query except `:CURSor?`, `TAGStyle?`, `XREFerence?` and
@@ -17,6 +17,9 @@ read in the three single-query runs (the unit never answered again). The cursor 
 too: none was ever observed. The fake parses like a (forgiving) real parser: line breaks, NUL and `;` split the text and EVERY
 segment is answered, so a cursor query hidden behind another command wedges it.
 Once wedged it answers nothing, whatever is sent or aborted, until `reset_wedge()`.
+Observed with cursors ON in `MANual,X` (2026-12-09, one unit) and modelled: `:CURSor:MITem?` wedges the fake in EVERY cursor state (every send hung
+the unit); `:CURSor:SOURce2?` in a MANual mode gets no reply and a -200 and the unit stays alive; Y1?/Y2?/YDELta? answer `***`
+in `MANual,X`; IXDelta? answers 1/XDELta.
 Five other off-feature queries ANSWERED on the real unit and the fake answers them as
 it did: `:DVM:CURRent?` and `:COUNter:CURRent?` with the function off (0.00E+00),
 `:MEASure:SIMPle:VALue? PKPK` with measurement off ("The number of measurements is
@@ -484,6 +487,27 @@ class FakeScope(Transport):
             # CURSOR, a numeric suffix, whitespace before `?`, any text after it), so that a spelling the driver misses wedges it.
             self._wedge("cursor value or setting query while cursors are off", delay=self.wedge_delay)
             return None
+        if "?" in command and re.search(r"(?i)CURSOR_MI", command):
+            # the older-style long spelling (`CURSOR_MITEM?`), and any abbreviation of the MITem part from two letters: the fake is
+            # more forgiving than the driver's matcher on purpose
+            self._wedge("cursor MITem? in the older-style spelling", delay=self.wedge_delay)
+            return None
+        cm = re.match(r"\s*:*\s*([A-Za-z]+)\d*\s*:+\s*([A-Za-z]+)(\d*)_?\s*(\?)?", command)
+        if cm and len(cm.group(1)) >= 2 and "CURSOR".startswith(cm.group(1).upper()):
+            word, suffix, q = cm.group(2).upper(), cm.group(3), bool(cm.group(4))
+            if q and len(word) >= 2 and "MITEM".startswith(word):
+                # every send hung the real unit: cursors off (3 single sends) and ON in MANual,X (2026-12-09 12:16): no reply, then nothing
+                self._wedge("cursor MITem? (hung the real unit with cursors on and off)", delay=self.wedge_delay)
+                return None
+            if q and word.startswith("SOUR") and suffix == "2" and self.state["CURSor:MODE"].upper().startswith("MAN"):
+                # observed twice with cursors ON in MANual,X: no reply and -200, the unit stays alive
+                self.push_error(-200, "Execution error")
+                return None
+            if q and self.state["CURSor:MODE"].upper().replace(" ", "") == "MANUAL,X" and (word + suffix) in ("Y1", "Y2", "YDEL", "YDELTA"):
+                return b"***\n"  # observed: not applicable in X mode
+            if q and word in ("IXD", "IXDEL", "IXDELTA"):
+                x = self.state["CURSor:XDELta"]
+                return (_f(1.0 / x) if x else "***").encode() + b"\n"
         mnemonics, is_query, args = header_parts(command)
         if not mnemonics:
             return None

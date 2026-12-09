@@ -89,7 +89,8 @@ CMDS: dict[str, tuple[str, str]] = {
     "query.advanced_statistics.other_types": ("unverified", "CURRent, MAXimum, MINimum, STDev, COUNt: never sent (only MEAN)"),
     "query.search_count.other_modes": ("unverified", ":SEARch:COUNt? in a mode other than EDGE: never sent"),
     "query.advanced_statistics": ("verified", ":MEASure:ADVanced:P<n>:STATistics? MEAN answered a number with more digits (8.93229E-04); other types not sent"),
-    "query.cursor_values": ("unverified", ":CURSor:X1?/X2?/XDELta?/Y1?/Y2?/YDELta?: never sent with cursors ON (TODO-VERIFY); MITem? was sent only with cursors OFF and hung the unit (3 of 3 single sends); IXDelta? was sent only with cursors OFF, logged -200 twice and the unit kept answering (2026-12-07); no tool sends either. Every cursor value query is preceded by an automatic `:CURSor?` read and not sent unless it answers ON"),
+    "query.cursor_values": ("verified", "with cursors ON in mode `MANual,X` only (one unit, 2026-12-09): :CURSor:MODE?, SOURce1?, X1?, X2?, XDELta?, IXDelta? each answered once with the unit alive and the error queue empty. Y1?/Y2?/YDELta? answered `***` (not applicable in X mode; the tool returns null). Every cursor value query is preceded by an automatic `:CURSor?` read and not sent unless it answers ON"),
+    "query.cursor_values.other_modes": ("unverified", "cursor value queries in any mode other than `MANual,X` (track, measure, Y and XY manual), and :CURSor:SOURce2? in any mode (no reply and -200 in MANual,X, the unit stayed alive): never observed answering, and no tool sends them (in any other mode the state read sends only the mode, and the value read is refused after the mode read). :CURSor:MITem? is not in this list: every send hung the unit (four single sends, three with cursors off and one with cursors ON in MANual,X, plus the 2026-12-07 sequence) and it is never sent by any path, set form included"),
     "query.mask_counts": ("unverified", ":MTESt:COUNt?"),
     "query.search_count": ("verified", ":SEARch:COUNt? answered an integer (0 on an open input) with search on, EDGE mode, source on"),
     "query.search_event": ("unverified", ":SEARch:EVENt?: the guide defines it with the acquisition stopped; a flat trace may have no events (needs a signal)"),
@@ -306,6 +307,13 @@ VERIFIED["function"].add("operation")
 for _k in ['fft_hcenter', 'fft_mode', 'fft_points', 'fft_rlevel', 'fft_scale', 'fft_search_excursion', 'fft_search_threshold', 'fft_span']:
     NOTES.setdefault(("function", _k), "verified with a same-value write only")
 NOTES[("function", "operation")] = "verified (FFT, FILTer, ADD) only while the function is ON: ignored while it is off"
+
+# 2026-12-09, one unit: `:TRIG:EDGE:HOLD TIME` and `:TRIG:EDGE:HOLD OFF` were each sent live, but the row stays UNVERIFIED: this
+# table cannot limit a setter to some of its values, and EVENts was never sent on the edge trigger. sds_set_trigger has no table
+# gate and sends only TIME (with a hold-off time) and OFF (holdoff=0); sds_trigger_config refuses the setter.
+NOTES[("trigger.edge", "holdoff")] = ("NOT verified: TIME and OFF were each sent live (observed twice each, 2026-12-09) through sds_set_trigger "
+                                      "(TIME by setting a hold-off time, OFF by holdoff=0); EVENts was never sent on the edge trigger. "
+                                      "sds_trigger_config refuses this setter")
 
 
 if __name__ == "__main__":

@@ -14,12 +14,12 @@ offline against a fake scope and a fake USB device that model what was measured.
 hardware".
 
 **Read this before using it on a real scope:** on the unit this was built on (one unit, one
-firmware), a single cursor value query sent while cursors were off hung the whole SCPI
-processor (the display froze, the front panel died, and only a forced power-off recovered
-it; three times out of three, and the USB abort did not help). The driver therefore reads
-`:CURSor?` itself before every cursor value query it sends and sends nothing unless
-cursors are on: automatic, nothing to confirm, no way to switch it off; the raw path
-carries no cursor value query at all. Five other off-feature value queries were tried and
+firmware), a single `:CURSor:MITem?` hung the whole SCPI processor (the display froze, the
+front panel died, and only a forced power-off recovered it; every time it was sent: four
+single sends, three with cursors off and one with cursors on, and the USB abort did not help). The driver never sends it,
+in any cursor state. It also reads `:CURSor?` itself before every other cursor value query it
+sends and sends nothing unless cursors are on: automatic, nothing to confirm, no way to
+switch it off; the raw path carries no cursor value query at all. Five other off-feature value queries were tried and
 did not hang; the ones never tried keep an automatic check. Raw queries are allow-listed, and a scope that stops answering
 is reported once and then left alone (a busy scope is given time first). See
 [docs/safety.md](docs/safety.md).

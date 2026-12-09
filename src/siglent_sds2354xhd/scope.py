@@ -13,8 +13,8 @@ Two firmware behaviours shape the design:
   queue): `NoReply`, with the error-queue text attached.
 * A cursor value query sent while cursors are off hangs the whole SCPI
   processor, display and front panel included, until it is forcibly powered off
-  (one `:CURSor:MITem?` was enough, 3 of 3 times on this unit; the USBTMC abort
-  does not help). `query` therefore reads `:CURSor?` itself immediately before
+  (one `:CURSor:MITem?` was enough, and it hung the unit with cursors ON too: every send hung it, four single sends and the
+  2026-12-07 sequence, so it is never sent at all; the USBTMC abort does not help). `query` therefore reads `:CURSor?` itself immediately before
   ANY cursor value query, whoever asks (typed methods, anything), and
   refuses unless the answer is exactly ON: nothing cursor-valued goes on the wire
   otherwise, and nothing can switch that off. `query`, `_query_bytes` and `_send`
@@ -49,7 +49,7 @@ from typing import Any, Callable, ClassVar, Iterator
 from .blocks import extract_png, parse_block
 from .errors import (TransportError, WriteTimeout, hang_guidance, BlockError, CommandRejected, InstrumentUnresponsive, NoReply, NotAllowed, NotConfirmed,
                      ScopeError, SdsError)
-from .safety import check_raw, is_cursor_value_query, require_one_line
+from .safety import check_raw, is_cursor_mitem, is_cursor_value_query, require_one_line
 from .scpi import (MEASURE_ITEMS, ScpiError, canon_reply, choose, fmt_num, onoff, parse_bool, parse_error,
                    parse_float, parse_float_or_none, parse_int, quote, unquote, header_matches)
 
@@ -270,6 +270,8 @@ class TriggerState:
     coupling: str | None = None
     holdoff: float | None = None
     holdoff_mode: str | None = None  # OFF, EVENts or TIME: the hold-off time only applies for TIME
+    holdoff_mode_before: str | None = None  # set only by `set_trigger(holdoff=...)`: the mode read before the change (None: not read)
+    notes: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -386,6 +388,7 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
             raise NotAllowed(f"refused, nothing was sent: {command!r} contains a query mark (a '?' anywhere, even inside a quoted "
                              "string, is refused); queries go through query() (a query sent as a write would leave its reply "
                              "unread for the next read to mistake for its own)")
+        self._refuse_cursor_mitem(command)  # the set form `:CURSor:MITem <...>`: no evidence for it, the query hung the unit every time
         if mark and self._affects_readings(command):
             self._mark_changed()
         try:
@@ -439,7 +442,8 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
         """The cursor guard, automatic and unconditional (no flag, no environment switch): before a cursor value query is sent, read
         `:CURSor?` now, in this session, and refuse unless it answers ON. A single `:CURSor:MITem?` with cursors off hung the unit
         for good (docs/protocol-notes.md, "Cursor hang"). Not atomic: a person at the front panel can switch cursors off between
-        this read and the query. TODO-VERIFY: cursor value queries with cursors ON were never sent."""
+        this read and the query. Cursor value queries with cursors ON were answered in `MANual,X` only (one unit, 2026-12-09);
+        TODO-VERIFY: every other cursor mode."""
         # A real request-reply pair: no write can leave a reply queued (`_send` refuses every query), and `_guard()` has just refused
         # a Scope that is dead or out of step after an interrupt. Anything but a clean ON (silence, text that is not ON/OFF, a stale
         # or foreign reply) refuses, and nothing more is sent: NoReply goes up as it is, with the driver's usual liveness check only.
@@ -450,6 +454,17 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
                              f"{reply.strip()[:40]!r}, not a clean ON. With cursors off such a query hangs this scope's whole SCPI processor "
                              "until a forced power-off (observed 3 of 3 times). Switch the cursors on first (sds_cursors / "
                              "cursor_config(enabled=True))")
+
+    @staticmethod
+    def _refuse_cursor_mitem(command: str) -> None:
+        """`:CURSor:MITem` is never sent, query or set, in any cursor state: every send hung the unit (four single sends: cursors
+            off three times, 2026-12-08 22:12, 2026-12-09 03:33 and 03:41, and cursors ON in `MANual,X` once, 2026-12-09 12:16; plus
+            the 2026-12-07 sequence that included it, cursors off; docs/protocol-notes.md, "The hang"). Runs before the cursor guard
+            so that not even `:CURSor?` goes out for it."""
+        if is_cursor_mitem(command):
+            raise NotAllowed(f"refused, nothing was sent: {command!r} addresses :CURSor:MITem, which hung this scope every time it was "
+                             "sent (four single sends, three with cursors off and one with cursors ON) and is never sent, whatever "
+                             "the cursor state. This is a cursor value query that has no safe state")
 
     @staticmethod
     def _require_single_query(command: str) -> None:
@@ -465,6 +480,7 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
         self._guard()
         require_one_line(command)
         self._require_single_query(command)
+        self._refuse_cursor_mitem(command)
         if is_cursor_value_query(command):
             self._require_cursors_on(command)
         try:
@@ -483,6 +499,7 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
         self._guard()
         require_one_line(command)
         self._require_single_query(command)
+        self._refuse_cursor_mitem(command)
         if is_cursor_value_query(command):
             self._require_cursors_on(command)
         try:
@@ -1603,6 +1620,13 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
         if label_visible is not None:
             cmds.append(f"{p}:LAB {onoff(label_visible)}")
         if enabled is not None:
+            if not enabled:
+                # A consistency rule, not a known hazard: `set_trigger` requires a source that is on, so this does not switch off the
+                # channel that is the edge trigger source. (2026-12-09 12:40:49 the unit accepted it once, no error, nothing odd seen afterwards; its behaviour in
+                # that case is not documented in docs/protocol-notes.md.) The edge source is only read under trigger type EDGE.
+                if self.query(":TRIG:TYPE?").strip().upper() == "EDGE" and self.query(":TRIG:EDGE:SOUR?").strip().upper() == f"C{n}":
+                    raise ScopeError(f"channel {n} is the edge trigger source: change the trigger source first "
+                                     f"(sds_set_trigger source=...), then switch channel {n} off. Nothing was sent")
             cmds.append(f"{p}:SWIT {onoff(enabled)}")
         for c in cmds:
             self.write(c)
@@ -1784,11 +1808,20 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
         """Edge-trigger setup. Setting any edge parameter first selects the edge
         trigger type if another type is active. The source must be a channel that is
         on (measured: the scope answers an off channel with -200). `holdoff` in seconds
-        sets the hold-off time and switches the hold-off to TIME; 0 switches it OFF."""
+        sets the hold-off time AND this tool sends `:TRIG:EDGE:HOLD TIME` with it (the time does nothing while the mode is OFF), so the
+        mode changes to TIME; 0 sends `:TRIG:EDGE:HOLD OFF`, which switches the mode back to OFF (verified live once, 2026-12-09
+        12:54:06, one unit: read TIME before, OFF after, error queue empty, the unit kept triggering). Live (12:33:57): `holdoff=1e-6`
+        then `8e-9` left the mode reading TIME where it had read OFF. The returned state carries
+        `holdoff_mode_before` (read before the change, when the trigger type was already EDGE; else None), `holdoff_mode` (after) and
+        a note when the mode changed."""
         cmds: list[str] = []
         edge_args = any(v is not None for v in (source, level, slope, coupling, holdoff))
-        if edge_args and self.query(":TRIG:TYPE?").strip().upper() != "EDGE":
-            cmds.append(":TRIG:TYPE EDGE")
+        mode_before: str | None = None
+        if edge_args:
+            if self.query(":TRIG:TYPE?").strip().upper() != "EDGE":
+                cmds.append(":TRIG:TYPE EDGE")
+            elif holdoff is not None:
+                mode_before = self.query(":TRIG:EDGE:HOLD?").strip()  # an edge field, read only under trigger type EDGE
         if source is not None:
             src = _source(source)
             if not self._source_on(src):
@@ -1819,7 +1852,14 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
             # arming a single or forcing a trigger is an explicit run-state act (as `single()` and `force_trigger()`): a stop the
             # driver had recorded as its own is no longer the reason the acquisition is stopped. AUTO and NORMal change no run state.
             self._clear_stop()
-        return self.trigger()
+        state = self.trigger()
+        if holdoff is not None:
+            state.holdoff_mode_before = mode_before
+            if holdoff > 0:
+                state.notes.append("this tool sends :TRIG:EDGE:HOLD TIME with the hold-off time, so the hold-off mode is TIME "
+                                   f"(before: {mode_before if mode_before is not None else 'not read'}; now: {state.holdoff_mode}); "
+                                   "holdoff=0 switches the mode back to OFF (observed twice, one unit, 2026-12-09)")
+        return state
 
     # ---------------------------------------------------------- measurements
     def measure(self, source: str, items: list[str] | tuple[str, ...], enable: bool = False,

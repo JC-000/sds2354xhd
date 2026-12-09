@@ -36,6 +36,11 @@ WAVEGEN_MAX_HZ = 1e6  # conservative: the sine of a 350 MHz scope's generator is
 _NAME = re.compile(r"[A-Za-z0-9_\-]{1,32}")
 
 
+def _is_manual_x(mode: str) -> bool:
+    """The one cursor mode whose reads were observed on this unit (`MANual,X`, 2026-12-09), short or long form, any case."""
+    return mode.upper().replace(" ", "") in ("MANUAL,X", "MAN,X")
+
+
 def _item(n: int) -> int:
     if isinstance(n, bool) or not isinstance(n, int) or not 1 <= n <= ADV_LINES:
         raise ValueError(f"measurement item must be 1-{ADV_LINES}")
@@ -194,8 +199,19 @@ class ExtrasMixin(AreasMixin):
                                "y_reference": self.query(":CURS:YREF?").strip()}
         if on:
             out["mode"] = self.query(":CURS:MODE?").strip()
-            out["source1"] = self.query(":CURS:SOUR1?").strip()
-            out["source2"] = self.query(":CURS:SOUR2?").strip()
+            # Only what was observed is sent: in `MANual,X` the cursor reads below answered (2026-12-09, one unit). In any other mode or
+            # axis (TRACk, MEASure, MANual,Y, MANual,XY) nothing more than the mode is sent (query.cursor_values.other_modes, unverified).
+            # `:CURSor:SOURce2?` is sent in NO mode: it was only ever seen silent with -200 (in `MANual,X`, twice, 12:13:36 and
+            # 12:15:55; the unit stayed alive), and the driver's rule for a missed reply plus -200 is a probable hang.
+            out["source2"] = None
+            if _is_manual_x(out["mode"]):
+                out["source1"] = self.query(":CURS:SOUR1?").strip()
+                out["notes"] = ["source2 is null: `:CURSor:SOURce2?` is never sent (no reply and -200 in MANual,X, twice, one unit, "
+                                "2026-12-09; the unit stayed alive)"]
+            else:
+                out["source1"] = None
+                out["notes"] = [f"source1 and source2 are null: nothing more than the mode is read in mode {out['mode']!r} "
+                                "(cursor reads were verified in MANual,X only, one unit, 2026-12-09; other modes are unverified)"]
         return out
 
     def cursor_config(self, enabled: bool | None = None, mode: str | None = None, axis: str | None = None,
@@ -248,31 +264,32 @@ class ExtrasMixin(AreasMixin):
         return self.cursor_state()
 
     def cursor_values(self) -> dict:
-        """Manual-cursor positions and deltas, asked for only while cursors are on, in manual mode, with
-        both cursor sources on (a cursor value query with cursors off hangs this firmware for good). The explicit check below is
-        for a clear message; `Scope.query` independently reads `:CURSor?` before EACH cursor value query it sends, so the guard does not
-        depend on this method. The `:CURSor:IXDelta?` and `:CURSor:MITem?` queries are never sent by this method. TODO-VERIFY: cursor
-        value queries with cursors ON have never been sent on this unit (docs/protocol-notes.md)."""
+        """Manual-cursor X positions and deltas, asked for only while cursors are on and the mode reads `MANual,X`, with cursor
+        source 1 on (a cursor value query with cursors off hangs this firmware for good). Verified with cursors ON in `MANual,X`
+        on one unit (2026-12-09): MODE?, SOURce1?, X1?, X2?, XDELta?, IXDelta? (the last is `ixdel`, 1/delta). The Y values read `***` in
+        X mode (not applicable): they are not asked for and come back as null with a note. Every other mode or axis is refused
+        (never observed). The explicit check below is for a clear message; `Scope.query` independently reads `:CURSor?` before EACH cursor
+        value query it sends, so the guard does not depend on this method. `:CURSor:MITem?` is never sent (it hangs the unit in every
+        cursor state) and neither is `:CURSor:SOURce2?` (no reply and -200 in MANual,X)."""
         self._require_verified("query.cursor_values")
         if not self._b(":CURS?"):
             raise NotAllowed("cursors are off: cursor value queries hang this scope (observed 3 of 3 times), so none was sent "
                              "(switch the cursors on first)")
         mode = self.query(":CURS:MODE?").strip()
-        if not mode.upper().startswith("MAN"):
-            raise NotAllowed(f"cursor mode is {mode!r}: only manual-cursor values are read here")
-        for hdr in ("SOUR1", "SOUR2"):
-            src = self.query(f":CURS:{hdr}?").strip()
-            if not self._source_on(src):
-                raise NotAllowed(f"cursor source {src!r} is not a channel that is on")
-        axis = mode.split(",")[1].strip().upper() if "," in mode else "X"
-        out: dict[str, Any] = {"mode": mode}
-        names = []
-        if "X" in axis:
-            names += ["X1", "X2", "XDEL"]
-        if "Y" in axis:
-            names += ["Y1", "Y2", "YDEL"]
-        for nm in names:
-            out[nm.lower()] = parse_float_or_none(self.query(f":CURS:{nm}?"))
+        if not _is_manual_x(mode):
+            raise NotAllowed(f"cursor mode is {mode!r}: only `MANual,X` values were ever read on this unit; every other mode or axis "
+                             "is unverified and refused (query.cursor_values.other_modes)")
+        src = self.query(":CURS:SOUR1?").strip()
+        if not self._source_on(src):
+            raise NotAllowed(f"cursor source {src!r} is not a channel that is on")
+        out: dict[str, Any] = {"mode": mode, "source1": src}
+        for nm, key in (("X1", "x1"), ("X2", "x2"), ("XDEL", "xdel"), ("IXD", "ixdel")):
+            out[key] = parse_float_or_none(self.query(f":CURS:{nm}?"))
+        if self.query(":CURS:MODE?").strip() != mode:  # a panel change between the first read and the values: discard them
+            raise ScopeError(f"the cursor mode changed from {mode!r} while the values were read (front panel?): the values were "
+                             "discarded; read again")
+        out["y1"] = out["y2"] = out["ydel"] = None
+        out["notes"] = ["y1, y2 and ydel are null: not applicable in X mode (the unit answers `***`; 2026-12-09, one unit)"]
         return out
 
     # ----------------------------------------------------------- references

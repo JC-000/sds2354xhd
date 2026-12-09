@@ -14,11 +14,20 @@ belong in `CLAUDE.local.md`, which is not committed.
 - Do not invent instrument behaviour. A command or field the hardware probe did
   not verify is implemented from the programming guide and marked `TODO-VERIFY`
   in the code, with a line in docs/protocol-notes.md.
-- A cursor value query with cursors OFF hangs the scope's whole SCPI processor,
-  display and front panel included, until it is forcibly powered off (one
-  `:CURSor:MITem?` did it, 3 of 3 times; abort and USB unplug do not help).
-  `Scope.query` reads `:CURSor?` itself before every cursor value query and
-  refuses unless exactly ON: automatic, no flag; never add a bypass. The raw path has
+- `:CURSor:MITem?` hung the scope's whole SCPI processor, display and front panel
+  included, until it was forcibly powered off, every time it was sent: five hangs, four
+  single sends (three with cursors OFF, 2026-12-08 22:12, 2026-12-09 03:33 and 03:41;
+  one with cursors ON in `MANual,X`, 2026-12-09 12:16) and the 2026-12-07 sequence that
+  included it with cursors off (abort and USB unplug do not help): it is never sent, by
+  any path, in any cursor state (`Scope.query`, `_query_bytes` and `_send` refuse it, set
+  form too, every abbreviation from two letters and `CURSOR_MITEM`). Other
+  cursor value queries need cursors ON (with cursors OFF they are assumed to hang
+  it too, from that one query). `Scope.query` reads `:CURSor?` itself before every cursor
+  value query and refuses unless exactly ON: automatic, no flag; never add a bypass.
+  `:CURSor:SOURce2?` in `MANual,X` was silent plus `-200` with the unit alive (twice); the
+  driver treats such a missed reply as a probable hang like any other (no exception for
+  cursor queries), so it is never sent, in any mode, and the cursor state read sends nothing
+  but the mode in any mode other than `MANual,X` (unverified there). The raw path has
   no cursor value query (only `:CURSor?`, `TAGStyle?`, `XREFerence?`, `YREFerence?`);
   `query`, `_query_bytes` and `_send` refuse text that is not one printable-ASCII line,
   and `_send` refuses a `?` anywhere, quoted or not (one named exemption: the self-cal

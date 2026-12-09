@@ -163,7 +163,8 @@ on a unit that was just powered on is told apart from a hang only by waiting unt
 One unit, one firmware (`*IDN?` version field `2.5.0.1.2.3.4`), a handful of
 observations. Everything below is what was seen, not a rule of the firmware.
 
-**What hangs it: a single cursor value query with cursors off.** A lone
+**What hangs it: a single `:CURSor:MITem?`, with cursors off (three times) and with cursors ON (once, see below): every send so
+far hung the unit (five hangs in all: four single sends, plus the 2026-12-07 sequence that included it with cursors off).** A lone
 `:CURSor:MITem?` with cursors OFF stopped the whole SCPI processor (`*IDN?`
 included, display, touch and keys too) until a forced power-off. It was sent
 first and alone, after `:CURSor?` answered `OFF` and `:CURSor:TAGStyle?` answered
@@ -188,15 +189,39 @@ enough. (Live-run logs of the three runs; not committed.)
   against a send at 22:12:18 host time, with no clock check before it: about 9 s
   earlier than expected, unexplained (a misread is one possibility). Nothing more
   general than this is known about when the display freezes.
-- **Not tested:** cursor value queries with cursors ON (never sent). Cursor
-  value queries other than `MITem?` (and the 2026-12-07 `IXDelta?`, which
-  logged `-200` first) were not sent alone with cursors off; treat all of them
-  as dangerous with cursors off. The queries that were observed to answer with
-  cursors off are `:CURSor?`, `:CURSor:TAGStyle?`, `:CURSor:XREFerence?` and
-  `:CURSor:YREFerence?` (docs/research/command-matrix.md). `:CURSor:MODE?` and
-  `:CURSor:SOURce?` answered at the first probe, when the cursor state was not
-  read, so they count as value queries. TODO-VERIFY: what cursor value queries
-  answer with cursors ON.
+- **Cursors ON, 2026-12-09 (one unit, one mode: `MANual,X`, cursors switched on at
+  the front panel, a 1 kHz square wave on C1).** Each query sent once, the unit
+  alive and the error queue empty after each (live-run log of the cursor probe,
+  not committed): `:CURSor:MODE?` -> `MANual,X`; `:CURSor:SOURce1?` -> `C1`;
+  `:CURSor:X1?` -> `-6.50E-04`; `:CURSor:X2?` -> `5.00E-05`; `:CURSor:XDELta?` ->
+  `7.00E-04`; `:CURSor:IXDelta?` -> `1.429E+03`; `:CURSor:Y1?`, `Y2?` and
+  `YDELta?` -> `***` (not applicable in X mode). These six reads are verified in
+  that mode only; other modes (track, measure, manual Y and XY), the Y values and
+  every cursor setter were never tried.
+  - **`:CURSor:SOURce2?` in `MANual,X`: no reply and `-200`, twice, and the unit
+    stayed alive** (once through `sds_cursors` at 12:13:36, once alone at
+    12:15:55; the clock kept counting, traces stayed live, the owner's keys
+    worked, `*IDN?` answered). It is not a hang. The driver had called it one
+    ("probably hung", the `-200` rule) and stopped; that rule is unchanged for every
+    command. The false alarm is avoided by never sending the query: the state read
+    sends `:CURSor:SOURce2?` in no mode (source 2 is reported as null with a note).
+    The guide documents the query without saying in which modes it applies.
+  - **`:CURSor:MITem?` with cursors ON (`MANual,X`), 2026-12-09 12:16: no reply, then
+    `:SYST:ERR?` and `*IDN?` silent: hung, forced power-off.** With the three
+    single sends with cursors OFF (2026-12-08 22:12, 2026-12-09 03:33 and 03:41) that is four single sends, four
+    hangs, in both cursor states, and the 2026-12-07 sequence (cursors off) is a fifth hang that included it. Whether it answers in a measure cursor mode is unknown
+    and must not be tried casually. No path sends it, in any cursor state; the set
+    form `:CURSor:MITem <...>` was never sent and is refused too.
+  - **Cursors stayed ON across the forced power-off** (`:CURSor?` read ON at
+    12:33:38), so cursors being ON at the next session says nothing about the
+    cursors having been switched on by a person in that session.
+- **Cursor queries other than these:** the 2026-12-07 `IXDelta?` logged `-200`
+  with cursors OFF and the unit kept answering. The queries that were observed to
+  answer with cursors off are `:CURSor?`, `:CURSor:TAGStyle?`,
+  `:CURSor:XREFerence?` and `:CURSor:YREFerence?` (docs/research/command-matrix.md).
+  `:CURSor:MODE?` and `:CURSor:SOURce?` answered at the first probe, when the
+  cursor state was not read, so they count as value queries (guarded). TODO-VERIFY:
+  what any cursor value query answers in a mode other than `MANual,X`.
 - **Guard in the driver:** the raw path (`sds_raw_query`, CLI `raw`) carries no
   cursor value query at all, only the four that answered with cursors off. The
   typed methods go through `Scope.query`, which reads `:CURSor?` immediately
@@ -377,6 +402,19 @@ on C1. Every setter was read back and restored; the final state matched the foun
 - **Trigger:** level, slope (RISing/FALLing/ALTernate), coupling (DC/AC/LFReject/HFReject),
   mode (AUTO/NORMal) accepted. `:TRIG:EDGE:HLDTime` changes nothing visible while
   `:TRIG:EDGE:HOLDoff` is `OFF`; the driver sets `HOLDoff TIME` with it and `OFF` for 0.
+  So `sds_set_trigger(holdoff=...)` itself switches the hold-off MODE to TIME (it sends
+  `:TRIG:EDGE:HOLD TIME` with the time): 2026-12-09 12:33:57, `holdoff=1e-6` then `8e-9` left the
+  mode reading `TIME` where it had read `OFF`; the same TIME result was seen again through the tool at 13:05:06 (`holdoff=0.02`).
+  **`:TRIG:EDGE:HOLD OFF` was then sent live (2026-12-09, one unit), twice:** at 12:54:06 as a single command
+  (`:TRIG:EDGE:HOLD?` read `TIME` before, `OFF` after, the error queue stayed empty and the unit kept triggering), and at 13:06:15
+  through `sds_set_trigger(holdoff=0)` (`holdoff_mode` read back `OFF`). So `holdoff=0` switches the mode back to OFF (observed twice);
+  `sds_trigger_config(settings={"holdoff": "OFF"})` had been refused as unverified (12:36:33) and still is: the status table
+  keeps the edge `holdoff` row unverified, because it cannot limit a setter to some of its values and EVENts was never sent on the
+  edge trigger. `holdoff=0` in `sds_set_trigger` rests on the two OFF sends above (it has no table gate and only ever sends OFF or
+  TIME). The tool reports `holdoff_mode_before` and `holdoff_mode` and says so in a note.
+  Edge trigger source: switching off the channel that is the edge trigger source was accepted once, no error,
+  nothing odd seen afterwards (12:40:49, C3, one unit; nothing was read between the switch-off and the next trigger move, and it is not documented as safe anywhere else), and the driver now refuses
+  it as a consistency rule (the trigger tool already requires a source that is on).
   **An off channel is refused as the edge trigger source (`-200`, no hang, no side effect)**;
   the driver refuses it without sending.
 - **Run control:** `:TRIG:STOP` -> status `Stop`; `:TRIG:RUN` -> `Auto`. `single()` (STOP then
@@ -451,6 +489,8 @@ on C1. Every setter was read back and restored; the final state matched the foun
 - Whether the scope locks its front panel during transfers.
 - Measurement values with a real signal (only the open-input zeros were seen).
 - Why timebase writes are sometimes ignored (settling after autoset is the only hint).
+- Open (round 34, present before the cursor change): the raw write path passes any argument to `:TRIGger:EDGE:HOLDoff`, so it can send `:TRIG:EDGE:HOLD EVENts`, which was never sent on the edge trigger.
+- Open (round 34): prefixed forms such as `C1:CURS:MIT?` are not recognised by the cursor matcher; they are reachable only from library `Scope.query` (the raw path refuses them, no typed method builds them).
 
 ## Exercised only offline
 
@@ -522,10 +562,12 @@ digital, counter and DVM settings; cursors; references; mask creation; storage (
 waveform files); `:SYSTem:DATE` and `:SYSTem:TIME` (assumed `YYYYMMDD` and `HHMMSS`, the shapes of the replies;
 the guide's text for TIME says 8 digits); the generator (`C1:BSWV`, `C1:OUTP`). Value and result queries are
 gated and were not sent at all: advanced measurement values and statistics, mask counts, search count and event,
-history frame and time, decode results, cursor values (`IXDelta?` and `MITem?` are never sent by any tool, and were sent only
-with cursors OFF, where `MITem?` hung the unit: see "The hang"). TODO-VERIFY: no cursor value query has ever been sent with cursors ON on
-this unit; the driver's `:CURSor?` read before each one is the only protection, and an unverified tool refuses until one has been verified
-live. The reply shapes of those queries are unknown; the fake invents plausible ones (marked assumed in tests/fake_scope.py).
+history frame and time, decode results, cursor values in any mode other than `MANual,X` (in that mode MODE, SOURce1, X1, X2, XDELta and
+IXDelta were read with cursors ON on 2026-12-09, one unit: see "The hang"; `MITem?` is never sent by any tool, in any cursor state, it hung
+the unit every time it was sent: four single sends, three with cursors off and one with cursors on, plus the 2026-12-07 sequence;
+`SOURce2?` is never sent either). TODO-VERIFY: every other cursor mode (the state read sends nothing more there); the driver's `:CURSor?` read before each cursor value query is the protection, and an
+unverified tool refuses until one has been verified live. The reply shapes of the unobserved queries are unknown; the fake invents plausible ones
+(marked assumed in tests/fake_scope.py).
 Self-calibration: see "Self-calibration (observed)" below.
 
 ### Outcome of the second event (observed)
