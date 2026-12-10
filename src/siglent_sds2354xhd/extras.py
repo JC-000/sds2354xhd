@@ -94,14 +94,22 @@ class ExtrasMixin(AreasMixin):
         out: dict[str, Any] = {"measure_enabled": self._b(":MEAS?"), "mode": self.query(":MEAS:MODE?").strip(),
                                "lines": int(self._f(":MEAS:ADV:LIN?")),
                                "statistics": self._b(":MEAS:ADV:STATistics?"), "items": []}
+        unread_src2: list[int] = []
         for n in [_item(i) for i in (items or ADV_SAMPLED)]:
             on = self._b(f":MEAS:ADV:P{n}?")
             item: dict[str, Any] = {"item": n, "enabled": on}
             if on:
                 item["type"] = self.query(f":MEAS:ADV:P{n}:TYPE?").strip()
                 item["source1"] = self.query(f":MEAS:ADV:P{n}:SOUR1?").strip()
-                item["source2"] = self.query(f":MEAS:ADV:P{n}:SOUR2?").strip()
+                if n in ADV_SAMPLED:
+                    item["source2"] = self.query(f":MEAS:ADV:P{n}:SOUR2?").strip()
+                else:
+                    item["source2"] = None  # `SOURce2?` was sent live for items 1, 2 and 12 only: not read back for the others
+                    unread_src2.append(n)
             out["items"].append(item)
+        if unread_src2:
+            out["notes"] = [f"source2 not read back for item(s) {', '.join(str(i) for i in unread_src2)}: `:MEASure:ADVanced:P<n>:SOURce2?` was sent on the unit for items 1, 2 and 12 only "
+                            "(the 2026-12-10 run read enable, type and source1 of all twelve items, not source2)"]
         return out
 
     def advanced_config(self, items: list[dict[str, Any]] | None = None, statistics: bool | None = None,
@@ -109,8 +117,9 @@ class ExtrasMixin(AreasMixin):
         """Configure advanced measurement items (`{"item": 3, "type": "FREQ", "source1": "C2", "enabled": true}`),
         statistics on/off and reset. Sources must be channels that are on. Verified on this unit (one unit, 2026-12-09) for: item
         numbers 3 and 4, the fifteen types in `status.ADV_SET_TYPES`, source1 C1 and C2, item on/off, statistics on/off and reset, with
-        measurement ON and mode ADVanced, the item setters with statistics ON (12:53, 13:37) and OFF (13:57:01). Allowed BY EXTENSION,
-        never sent: items 1, 2 and 5-12, source1 C3 and C4. A reset is refused unless statistics are already ON (read just before) and
+        measurement ON and mode ADVanced, the item setters with statistics ON (12:53, 13:37) and OFF (13:57:01); and (2026-12-10, measurement ON,
+        mode ADVanced) for items 1, 2 and 5-12: type FREQ, source1 C2 and enable (P1 and P2 OFF and back ON, P5-P12 ON and back OFF); the
+        other types on those items were not set (they are allowed as for items 3 and 4). Allowed BY EXTENSION, never sent: source1 C3 and C4. A reset is refused unless statistics are already ON (read just before) and
         no statistics switch is in the same call. The style (`settings`) was set with measurement OFF only and is sent only with it read
         OFF just before. Anything else (other types such as OVSP or ALL, source2, another state) is refused as unverified and nothing is sent."""
         settings = dict(settings or {})
@@ -128,17 +137,17 @@ class ExtrasMixin(AreasMixin):
                     raise ValueError(f"unknown measurement type {it['type']!r}")
                 if ty not in ADV_SET_TYPES:
                     self._require_verified("advanced.config.other_types")  # only the fifteen set on 2026-12-09 13:37
-                cmds.append(f":MEAS:ADV:P{n}:TYPE {ty}")
-            for k, hdr in (("source1", "SOUR1"), ("source2", "SOUR2")):
+                cmds.append(f":MEASure:ADVanced:P{n}:TYPE {ty}")  # the long form of the 2026-12-10 run (the short form worked on 2026-12-09)
+            for k, hdr in (("source1", "SOURce1"), ("source2", "SOURce2")):
                 if it.get(k) is not None:
                     src = source_name(it[k])
                     if k == "source2":
                         self._require_verified("advanced.config.source2")  # never sent
                     if not self._source_on(src):
                         raise ScopeError(f"channel {src} is off: switch it on before measuring it")
-                    cmds.append(f":MEAS:ADV:P{n}:{hdr} {src}")
+                    cmds.append(f":MEASure:ADVanced:P{n}:{hdr} {src}")
             if "enabled" in it:
-                cmds.append(f":MEAS:ADV:P{n} {onoff(coerce_bool(it['enabled']))}")
+                cmds.append(f":MEASure:ADVanced:P{n} {onoff(coerce_bool(it['enabled']))}")
         if statistics is not None or reset_statistics:
             self._require_verified("advanced.statistics")
         if cmds or statistics is not None or reset_statistics:
@@ -159,7 +168,68 @@ class ExtrasMixin(AreasMixin):
         for c in cmds:
             self.write(c)
         self._gwrite(plan)
-        return self.advanced_state()
+        # the items this call touched are read back too: enable, type and source1 of every item were read on 2026-12-10 (P1-P12); `SOURce2?` only for items 1, 2 and 12
+        touched = {_item(it.get("item")) for it in items or []}
+        return self.advanced_state(sorted(touched | set(ADV_SAMPLED)) if touched else None)
+
+    def advanced_reach(self, direction: str, alone: bool = True) -> dict:
+        """Get to the state the advanced item setters need (measurement ON, mode ADVanced), or back to measurement OFF and mode SIMPle. The state
+        is read first (`:MEAS?`, `:MEAS:MODE?`) and each step is sent only in a state it was observed in (2026-12-10 09:27:53-54 and 09:28:17,
+        2026-12-09 13:37, 13:57, 15:15:16, 15:15:50-51). `enter` accepts OFF+SIMPle (`:MEASure ON`, then `:MEASure:MODE ADVanced`) and ON+SIMPle
+        (only `:MEASure:MODE ADVanced`; the second step of the pair was sent from exactly that state); ON+ADVanced is already there (nothing sent).
+        `leave` accepts ON+ADVanced (`:MEASure:MODE SIMPle`, then `:MEASure OFF`), ON+SIMPle (only `:MEASure OFF`) and OFF+ADVanced (only
+        `:MEASure:MODE SIMPle`, sent in that state at 15:15:16); OFF+SIMPle is already there (nothing sent). Every other state, and an unreadable
+        mode, is refused with nothing sent. Each step is read back before the next; a step that does not read back as sent stops the sequence
+        there (nothing further is sent) and the error says exactly what was written and what state the unit reads. Nothing else is sent."""
+        from .status import cmd_refusal
+
+        if not alone:
+            raise NotAllowed("refused, nothing was sent: `reach` goes alone in its call (the sequence was observed without items, statistics, reset or settings)")
+        d = str(direction).strip().lower()
+        if d not in ("enter", "leave"):
+            raise ValueError(f"reach must be 'enter' or 'leave', not {direction!r}")
+        mode_adv = (":MEASure:MODE ADVanced", ":MEAS:MODE?", "ADVANCED")
+        mode_sim = (":MEASure:MODE SIMPle", ":MEAS:MODE?", "SIMPLE")
+        meas_on = (":MEASure ON", ":MEAS?", True)
+        meas_off = (":MEASure OFF", ":MEAS?", False)
+        if d == "enter":
+            table = {(False, "SIMPLE"): [meas_on, mode_adv], (True, "SIMPLE"): [mode_adv], (True, "ADVANCED"): []}
+            accepted = "measurement OFF with mode SIMPle (both steps), measurement ON with mode SIMPle (only the mode step), or already ON with ADVanced (nothing sent)"
+        else:
+            table = {(True, "ADVANCED"): [mode_sim, meas_off], (True, "SIMPLE"): [meas_off], (False, "ADVANCED"): [mode_sim], (False, "SIMPLE"): []}
+            accepted = ("measurement ON with mode ADVanced (both steps), ON with SIMPle (only the OFF step), OFF with ADVanced (only the mode step), "
+                        "or already OFF with SIMPle (nothing sent)")
+        on = self._b(":MEAS?")
+        mode = self.query(":MEAS:MODE?").strip()
+        steps = table.get((on, mode.upper()))
+        if steps is None:
+            raise NotAllowed(f"refused, nothing was sent: measurement is {'ON' if on else 'OFF'} and the mode reads {mode!r}; `{d}` is sent only from {accepted}. "
+                             + (cmd_refusal("measure.reach.other_state") or ""))
+        sent: list[str] = []
+        for cmd, read, expect in steps:
+            self.write(cmd)
+            sent.append(cmd)
+            try:
+                got = self._b(read) if isinstance(expect, bool) else self.query(read).strip()
+                ok = (got == expect) if isinstance(expect, bool) else (got.upper() == expect)
+                seen = ("ON" if got else "OFF") if isinstance(got, bool) else repr(got)
+            except ValueError as e:  # a reply that does not parse: the write went out, so the error still says so
+                ok, seen = False, f"an unparsable reply ({e})"
+            if not ok:
+                try:
+                    now_on = self._b(":MEAS?")
+                    now_mode = self.query(":MEAS:MODE?").strip()
+                    state = f"the unit now reads measurement {'ON' if now_on else 'OFF'} and mode {now_mode!r}"
+                except (ScopeError, ValueError):
+                    state = "the state could not be read again"
+                raise ScopeError(f"sent {cmd!r} but {read} reads {seen}: stopped, nothing further sent. Written by this call, in order: {', '.join(sent)}. "
+                                 f"Started from measurement {'ON' if on else 'OFF'} and mode {mode!r}; {state}")
+        out = self.advanced_state() if d == "enter" else {"measure_enabled": False, "mode": "SIMPle"}
+        out["reach"] = d
+        out["sent"] = sent
+        if not sent:
+            out["note"] = f"already in the requested state (measurement {'ON' if on else 'OFF'}, mode {mode}): nothing was sent"
+        return out
 
     def _advanced_gate(self, n: int) -> str:
         """Everything that must hold before a value of item n is asked for, equal to the state the query was verified in:
@@ -188,8 +258,8 @@ class ExtrasMixin(AreasMixin):
         """Value (and optionally statistics) of advanced items, with the gate: measurement on, ADVanced mode, item on, one analog
         source that is on, no second source, and an item type that was observed answering (PKPK, OVSP, MAX, MIN, AMPL, TOP, BASE,
         MEAN, RMS, FREQ, PER, RISE, FALL, PWID, NWID, DUTY; one unit, 2026-12-09). All six statistics kinds are allowed on such an item
-        while statistics are ON. Other types and items with a second source are refused as unverified. Values were read on items 1-4 only:
-        items 5-12 are allowed by extension, never queried. With statistics off, only P1 MEAN may be asked, with P1 on and of type PKPK
+        while statistics are ON. Other types and items with a second source are refused as unverified. Values were read on items 1-5 (item 5:
+        value and all six statistics, 2026-12-10 11:47): items 6-12 are allowed by extension, never queried. With statistics off, only P1 MEAN may be asked, with P1 on and of type PKPK
         (read, not assumed): the unit answered the text `OFF` (reported as `statistics_off`, not as a number). A value or statistic the unit
         answers with `****` (not measurable on the current signal) is returned as null with a note. Statistics are asked for after a
         2 s settle wait (what the live run used)."""

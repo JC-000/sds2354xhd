@@ -18,15 +18,22 @@ from typing import Any
 
 from .decode_results import PARSERS, PROTOCOL_NOTES, can_wrong_signal_shape, cut_warnings, parse_uart_result  # noqa: F401  (parse_uart_result is re-exported)
 from .errors import NotAllowed, ScopeError
-from .groups import GroupMixin, coerce_bool, group, source_name
+from .groups import PER_SOURCE_LEVEL_GROUPS, GroupMixin, coerce_bool, group, source_name
 from .scpi import canon_reply, choose, onoff, parse_int
-from .status import DECODE_RESULT_FORMATS, MATH_SET_OPERATIONS, PARTNER_SOURCES, TIME_LIMIT_OBSERVED
+from .status import (DECODE_RESULT_FORMATS, HOLD_MODES, HOLDOFF_OBSERVED, MATH_SET_OPERATIONS, PARTNER_ONE_WAY, PARTNER_SOURCES,
+                     TIME_LIMIT_OBSERVED)
 
 TRIGGER_TYPES = ("EDGE", "PULSe", "SLOPe", "INTerval", "PATTern", "RUNT", "WINDow", "DROPout", "VIDeo",
                  "QUALified", "NEDGe", "DELay", "SHOLd", "IIC", "SPI", "UART", "LIN", "CAN", "FLEXray",
                  "CANFd", "IIS", "SENT")
 MATH_GENERIC_FIELDS = frozenset({"invert", "label", "label_text", "position", "scale", "source2"})
 MATH_INVERT_OPS = ("ADD", "SUBTract", "MULTiply", "DIVision")  # the operations under which INVert? answers (the rest: -200, no reply)
+# the operation-specific field group each operation reads (every one was read under its operation with the function ON on F1, 2026-12-09 and 2026-12-10; on F2-F4 only FFT and FILTer)
+MATH_OP_PREFIX = {"FFT": "fft_", "FILTer": "filter_", "AVERage": "average_", "INTegrate": "integrate_", "DIFF": "diff_", "ERES": "eres_",
+                  "INTErpolate": "interpolate_", "MAXHold": "maxhold_", "MINHold": "minhold_"}
+MATH_F2_4_READ_OPS = ("FFT", "FILTer")  # the operations whose fields were read on F2-F4 (2026-12-10: the FFT fields and the filter fields)
+MATH_F2_4_FFT_UNREAD = frozenset({"fft_hscale", "fft_load"})  # read on F1 only
+MATH_ADD_ONLY_FIELDS = frozenset({"invert", "position", "scale", "source2", "label"})  # set under operation ADD only (2026-12-10)
 
 
 def _math_canon(op: str) -> str:
@@ -35,26 +42,108 @@ def _math_canon(op: str) -> str:
 
 
 PULSE_LIMITS = ("LESSthan", "GREATerthan", "INNer", "OUTer")
+_TRIGGER_GATES = (("limit", TIME_LIMIT_OBSERVED, "limit"), ("holdoff", HOLDOFF_OBSERVED, "hold-off mode"))  # (gate key, {(group, key): modes observed applied}, label)
 DECODE_PROTOCOLS = ("IIC", "SPI", "UART", "CAN", "LIN", "FLEXray", "CANFd", "IIS", "M1553", "SENT", "MANChester")
 DECODE_FORMATS = ("BINary", "DECimal", "HEX", "ASCii")
 
 
 def _bus(bus: int) -> int:
-    if bus not in (1, 2) or isinstance(bus, bool):
+    if isinstance(bus, bool) or not isinstance(bus, int) or bus not in (1, 2):
         raise ValueError(f"decode bus must be 1 or 2, not {bus!r}")
     return bus
+
+
+def top_applied(applied: dict) -> bool | None:
+    """The one flag for a call: False when any setting was not applied as asked, None when none was False but any could not be told (no read-back, or a
+    read-back that cannot tell a write from no write: it is never reported as applied), True when every one was."""
+    if any(v is False for v in applied.values()):
+        return False
+    return None if any(v is None for v in applied.values()) else True
 
 
 def merge_applied(out: dict, applied: dict, notes: list[str]) -> None:
     """Put the per-setting `applied` flags (and the notes that explain a False) into a tool result."""
     if applied:
         out["applied_detail"] = applied
-        out["applied"] = False if any(v is False for v in applied.values()) else True
+        out["applied"] = top_applied(applied)
     if notes:
         out.setdefault("notes", []).extend(notes)
 
 
 class SurfaceMixin(GroupMixin):
+    def _gapply_sources_first(self, gname: str, plan: list, values: dict[str, Any], n: int | None = None) -> tuple[dict[str, Any], list[str]]:
+        """`_gapply`, but when the call changes a source AND a level, the source is written and read back first and the level goes out only if the
+        source reads as asked: a level belongs to the selected source (observed 2026-12-10, live check: a level written before the source change stayed on the old source)."""
+        src_plan = [p for p in plan if p[0].kind == "s"]
+        lvl_plan = [p for p in plan if p[0].key.endswith("level")]
+        if gname not in PER_SOURCE_LEVEL_GROUPS or not (src_plan and lvl_plan):
+            # only the interval, runt and dropout triggers were seen to keep their levels per source: every other group is written in one batch, in spec order
+            return self._gapply(gname, plan, values, n) if plan else ({}, [])
+        applied, notes = self._gapply(gname, src_plan, values, n)
+        rest = [p for p in plan if p not in src_plan]
+        if all(applied.get(p[0].key) is True for p in src_plan):
+            a2, n2 = self._gapply(gname, rest, values, n)
+            return {**applied, **a2}, notes + n2
+        other = [p for p in rest if p not in lvl_plan]
+        a2, n2 = self._gapply(gname, other, values, n) if other else ({}, [])
+        applied.update(a2)
+        for p in lvl_plan:
+            applied[p[0].key] = None
+        return applied, notes + n2 + [f"{', '.join(p[0].key for p in lvl_plan)} NOT sent: the source did not read back as asked, and a level belongs to the selected source "
+                                      "(the level would have been written to the old one)"]
+
+    def _pair_order(self, gname: str, vals: dict[str, Any], limit: str | None, written: str = "") -> None:
+        """A single upper or lower time limit under a limit mode that uses both (INNer, OUTer) is judged against the partner limit STORED in the unit (read here, before the
+        write): the upper limit must stay above the lower one. Observed 2026-12-10 (live check, interval INNer): `TUPPer 5E-5` with the stored tlower 1E-4 was clamped
+        and read back 1.01E-4. With both limits in the call the call's own values are compared by the callers."""
+        if limit not in ("INNer", "OUTer") or ("tupper" in vals) == ("tlower" in vals):
+            return
+        key, other = ("tupper", "tlower") if "tupper" in vals else ("tlower", "tupper")
+        stored = self._gread(gname, only={other}).get(other)
+        self._pair_seen = {other: stored}  # what this judgement rested on (trigger_config reads it again after a type write)
+        want = float(vals[key])
+        tail = f" Already written by this call: {written}." if written else ""
+        if not isinstance(stored, float):
+            raise NotAllowed(f"{gname} {key}: the stored {other} could not be read, so the order of the two limits cannot be judged. Nothing of the time fields was sent." + tail)
+        if (key == "tupper" and want <= stored) or (key == "tlower" and want >= stored):
+            way = (f"Set {other} first (or give both in one call)" if not gname.startswith("search.") else
+                   "Under INNer or OUTer a lone tlower and a down pair are refused for search (never observed): set limit GREATerthan with tlower, then limit INNer or OUTer with tupper")
+            raise NotAllowed(f"{gname} {key} {want:g} would not keep the upper limit above the lower one: the unit stores {other} {stored:g}, and the unit clamped an upper limit "
+                             f"below the stored lower limit (interval trigger, 2026-12-10; the same is assumed for the search modes, by extension). {way}. "
+                             "Nothing of the time fields was sent." + tail)
+
+    def _pair_write_order(self, gname: str, vals: dict[str, Any], search: bool = False, written: str = "") -> str:
+        """Both limits in one call under INNer or OUTer: read BOTH stored limits (before any write of the call) and return the key to write first. `tupper` first when the new upper
+        limit is above the stored lower limit (every up move: no state in between has the upper limit at or below the lower one); otherwise `tlower` first, when the new lower
+        limit is below the stored upper limit (the down move that applied on 2026-12-09 15:22:52: `TLOW 2E-4` then `TUPP 4E-4` with 9E-4 and 1.1E-3 stored). The stored values are
+        the ones the unit REPORTS (under INNer it reports a tupper below the stored tlower clamped above it, so the reported pair is normally in order). When the reported pair is itself
+        out of order (tlower 2E-3 over tupper 4E-4, as under LESSthan at 15:23:24; there `TUPP 1.1E-3` then `TLOW 9E-4` was sent and applied) `tupper` goes first, the order on record. Search
+        modes: only `tupper` first was ever observed, so a call that would need the lower limit first is refused with nothing written."""
+        new_u, new_l = float(vals["tupper"]), float(vals["tlower"])
+        stored = self._gread(gname, only={"tlower", "tupper"})
+        self._pair_seen = dict(stored)
+        old_l, old_u = stored.get("tlower"), stored.get("tupper")
+        tail = f" Already written by this call: {written}." if written else ""
+        if not (isinstance(old_l, float) and isinstance(old_u, float)):
+            raise NotAllowed(f"{gname}: the stored time limits could not be read, so the order in which to write the two limits cannot be judged. Nothing of the time fields was sent." + tail)
+        if new_u > old_l:
+            return "tupper"
+        if not search:
+            return "tlower" if new_l < old_u and old_u > old_l else "tupper"
+        raise NotAllowed(f"{gname} tupper {new_u:g} is not above the stored tlower {old_l:g}: the upper limit would pass below the lower limit, which the unit clamps, and writing "
+                         "the lower limit first was never observed for the search modes. Get there in steps that were observed: set limit GREATerthan with tlower first, then set "
+                         "limit INNer or OUTer together with tupper (a single tupper is judged against the stored tlower). Nothing of the time fields was sent." + tail)
+
+    @staticmethod
+    def _gate_refusal(gname: str, key: str, gate_key: str, label: str, state: str, ok: tuple[str, ...], sent: list[str]) -> str:
+        """The text of a refusal of a gated field (a time limit under the wrong limit mode, a hold-off value under the wrong hold-off mode); `sent` lists every write this call
+        made before the refusal, in order (empty: nothing was sent)."""
+        cmd_id = "trigger.time_limit.other_limit" if gate_key == "limit" else "trigger.holdoff.other_mode"
+        tail = (f"Written by this call, in order: {', '.join(sent)}. Nothing else of this call was sent." if sent else "Nothing was sent.")
+        return (f"{gname} {key}: unverified under {label} {state or '(unreadable)'} on this firmware ({cmd_id}): it was seen applied only under {', '.join(ok)}"
+                + (" (the unit accepts it without error and ignores it under some other limits)" if gate_key == "limit" else "")
+                + f". Set the {label} first. {tail}")
+
     # ------------------------------------------------------------ triggers
     def trigger_config(self, type: str | None = None, settings: dict[str, Any] | None = None,
                        frequency: bool = False) -> dict:
@@ -118,53 +207,130 @@ class SurfaceMixin(GroupMixin):
                 and source_name(settings[partner[0]]) == source_name(settings[partner[1]]):
             raise ScopeError(f"{gname}: {partner[0]} and {partner[1]} cannot both be {source_name(settings[partner[0]])}: the unit accepts "
                              "that without error and ignores it (observed 2026-12-09). Nothing was sent")
+        # Everything that can refuse the call is judged HERE, before the first write of the call (the type write included), on what the call asks and on what the unit stores
+        # (the stored fields of a trigger type that is not selected read back at what they held, 2026-12-09 part 2). A time limit applies only under some limit modes, and a
+        # hold-off event count or time was seen applied only after the hold-off mode was set to the matching mode: a limit or hold-off mode of the call is judged as asked, otherwise
+        # the stored one is read now. The mode read again after this call's own write of it is judged below.
+        pre_state: dict[str, str] = {}
+        for gate_key, observed, label in _TRIGGER_GATES:
+            g_keys = [k for k in (settings or {}) if (gname, k) in observed]
+            if not g_keys:
+                continue
+            cmd_id = "trigger.time_limit.other_limit" if gate_key == "limit" else "trigger.holdoff.other_mode"
+            if gate_key in settings:
+                gate_want = choose(settings[gate_key], group(gname).field(gate_key).options, label)
+                for k in g_keys:
+                    if gate_want.upper() not in {o.upper() for o in observed[(gname, k)]}:
+                        raise NotAllowed(f"{gname} {k}: unverified under {label} {gate_want} on this firmware ({cmd_id}): it was seen applied only under "
+                                         f"{', '.join(observed[(gname, k)])}, and this call sets the {label} to {gate_want} itself. Nothing was sent.")
+            else:
+                lg0 = group(gname)
+                pre_state[gate_key] = canon_reply(self.query(lg0.header(lg0.field(gate_key)) + "?"), PULSE_LIMITS if gate_key == "limit" else HOLD_MODES)
+                for k in g_keys:
+                    if pre_state[gate_key] not in observed[(gname, k)]:
+                        raise NotAllowed(self._gate_refusal(gname, k, gate_key, label, pre_state[gate_key], observed[(gname, k)], []))
+        interval_first: str | None = None
+        self._pair_seen = None
+        if gname == "trigger.interval" and settings and ("tupper" in settings or "tlower" in settings):
+            if "tupper" in settings and "tlower" in settings:
+                if float(settings["tupper"]) <= float(settings["tlower"]):
+                    # the interval limits were only ever sent with tupper above tlower (2026-12-09 0.9/1.1 ms; 2026-12-10 2E-3 over 1E-7), as on the search path
+                    raise NotAllowed(f"{gname} tupper {settings['tupper']!r} is not above tlower {settings['tlower']!r}: the interval limits were only sent with the upper limit "
+                                     "above the lower one. Nothing was sent")
+                # both stored limits are read now, and the write order is chosen from them: no state in between has the upper limit at or below the lower one
+                interval_first = self._pair_write_order(gname, settings)
+            else:
+                lim_i = choose(settings["limit"], PULSE_LIMITS, "limit") if "limit" in settings else pre_state["limit"]
+                self._pair_order(gname, settings, lim_i)
+        # two-source triggers silently ignore a source equal to the partner source: refused before anything is sent, and the two are written in an order that
+        # never passes through an equal pair
+        if partner is not None:
+            pg = group(gname)
+            have = {k: source_name(self.query(pg.header(pg.field(k)) + "?").strip()) for k in partner}
+            final = {k: (source_name(settings[k]) if k in settings else have[k]) for k in partner}
+            a, b = partner
+            ignored_key = PARTNER_ONE_WAY.get(gname)  # only a write of this key is ignored when it equals its partner (the other may equal it)
+            if final[a] == final[b] and (ignored_key is None or ignored_key in settings):
+                other = b if a in settings else a
+                raise ScopeError(f"{gname}: {a if a in settings else b} {final[a if a in settings else b]} equals the partner source {other} "
+                                 f"({final[other]}): the unit accepts that without error and ignores it, so it is refused. Move the other source "
+                                 "first. Nothing was sent.")
+            if a in settings and b in settings:
+                if final[a] == have[b] and final[b] == have[a]:
+                    raise ScopeError(f"{gname}: swapping {a} and {b} would pass through an equal pair, which the unit ignores; use a third "
+                                     "source in between. Nothing was sent.")
+                first = b if final[a] == have[b] else a
+                # the partner order among the sources (as at the base commit: no other reordering of a two-source trigger)
+                plan.sort(key=lambda p: p[0].key != first if p[0].key in partner else False)
         sent_type = want != cur
+        sent_labels: list[str] = []  # everything this call wrote, in order, for a refusal that can only come after a write
         if sent_type:
             self.write(f":TRIG:TYPE {want}")
+            sent_labels.append("the `:TRIG:TYPE` write")
             now = canon_reply(self.query(":TRIG:TYPE?"), TRIGGER_TYPES)
             if now != want:
                 raise ScopeError(f"asked for trigger type {want}, the scope reports {now}")
+            # what the judgements above rested on was read while another type was selected: read again now that this type is, and stop if it reads differently (R46-6)
+            changed = []
+            if self._pair_seen:
+                again = self._gread(gname, only=set(self._pair_seen))
+                changed += [f"{k} read {self._pair_seen[k]!r} before and {again.get(k)!r} now" for k in self._pair_seen if again.get(k) != self._pair_seen[k]]
+            if partner is not None:
+                have_now = {k: source_name(self.query(pg.header(pg.field(k)) + "?").strip()) for k in partner}
+                changed += [f"{k} read {have[k]} before and {have_now[k]} now" for k in partner if have_now[k] != have[k]]
+            if changed:
+                raise ScopeError(f"{gname}: after the `:TRIG:TYPE {want}` write the stored values this call was judged on read differently ({'; '.join(changed)}), so the write order or the "
+                                 "judgement made before the write may not hold. Written by this call: the `:TRIG:TYPE` write. Nothing else of this call was sent; the trigger type is now "
+                                 f"{want} (the previous type was not restored)")
         pre_applied: dict[str, Any] = {}
         pre_notes: list[str] = []
         gsettings: dict[str, Any] = dict(settings or {})
-        sent_say = " The `:TRIG:TYPE` write WAS sent." if sent_type else " Nothing was sent."
-        if partner is not None:
-            # two-source triggers silently ignore a source equal to the partner source: refuse that before sending, and write the
-            # two in an order that never passes through an equal pair
-            pg = group(gname)
-            have = {k: source_name(self.query(pg.header(pg.field(k)) + "?").strip()) for k in partner}
-            final = {k: (source_name(gsettings[k]) if k in gsettings else have[k]) for k in partner}
-            a, b = partner
-            if final[a] == final[b]:
-                other = b if a in gsettings else a
-                raise ScopeError(f"{gname}: {a if a in gsettings else b} {final[a if a in gsettings else b]} equals the partner source {other} "
-                                 f"({final[other]}): the unit accepts that without error and ignores it, so it is refused. Move the other source "
-                                 f"first.{sent_say}")
-            if a in gsettings and b in gsettings:
-                if final[a] == have[b] and final[b] == have[a]:
-                    raise ScopeError(f"{gname}: swapping {a} and {b} would pass through an equal pair, which the unit ignores; use a third "
-                                     f"source in between.{sent_say}")
-                first = b if final[a] == have[b] else a
-                plan.sort(key=lambda p: p[0].key != first if p[0].key in partner else False)
-        tl_keys = [k for k in gsettings if (gname, k) in TIME_LIMIT_OBSERVED]
-        if tl_keys:
-            # a time limit applies only under some limit modes: judge it on the limit the unit reports after any limit write of this call
-            if "limit" in gsettings:
-                a_, n_ = self._gapply(gname, [p for p in plan if p[0].key == "limit"], {"limit": gsettings["limit"]})
+        gate_writes = any(gk in gsettings and any((gname, k) in obs for k in gsettings) for gk, obs, _l in _TRIGGER_GATES)
+        src_pre = [p for p in plan if p[0].kind == "s"] if gate_writes else []
+        if src_pre:
+            # the source goes and is read back BEFORE the limit and hold-off writes: whether the hold-off or the limit is kept per source was never read, and a level belongs
+            # to the selected source (interval, runt and dropout), so the level goes out only against the source the unit now reports
+            a_, n_ = self._gapply(gname, src_pre, gsettings)
+            pre_applied.update(a_)
+            pre_notes += n_
+            plan = [p for p in plan if p not in src_pre]
+            sent_labels.append(f"the {', '.join(p[0].key for p in src_pre)} write")
+            lvl_hold = [p for p in plan if p[0].key.endswith("level")] if gname in PER_SOURCE_LEVEL_GROUPS else []
+            if lvl_hold and not all(a_.get(p[0].key) is True for p in src_pre):
+                plan = [p for p in plan if p not in lvl_hold]
+                for p in lvl_hold:
+                    pre_applied[p[0].key] = None
+                pre_notes.append(f"{', '.join(p[0].key for p in lvl_hold)} NOT sent: the source did not read back as asked, and a level belongs to the selected source "
+                                 "(the level would have been written to the old one)")
+        # the state the gated field is judged on is the one the unit reports right before sending, after any write of that state in this call
+        for gate_key, observed, label in _TRIGGER_GATES:
+            canon_opts = PULSE_LIMITS if gate_key == "limit" else HOLD_MODES
+            g_keys = [k for k in gsettings if (gname, k) in observed]
+            if not g_keys:
+                continue
+            wrote = gate_key in gsettings
+            if wrote:
+                a_, n_ = self._gapply(gname, [p for p in plan if p[0].key == gate_key], {gate_key: gsettings[gate_key]})
                 pre_applied.update(a_)
                 pre_notes += n_
-                plan = [p for p in plan if p[0].key != "limit"]
-                del gsettings["limit"]
-                sent_say = " The limit write WAS sent." + (" So was the `:TRIG:TYPE` write." if sent_type else "")
-            lg = group(gname)
-            lim = canon_reply(self.query(lg.header(lg.field("limit")) + "?"), PULSE_LIMITS)
-            for k in tl_keys:
-                ok = TIME_LIMIT_OBSERVED[(gname, k)]
-                if lim not in ok:
-                    raise NotAllowed(f"{gname} {k}: unverified under limit {lim or '(unreadable)'} on this firmware: it was seen applied only under "
-                                     f"{', '.join(ok)} (the unit accepts it without error and ignores it under some other limits). Set the limit "
-                                     f"first.{sent_say} Nothing else of this call was sent.")
+                plan = [p for p in plan if p[0].key != gate_key]
+                del gsettings[gate_key]
+                sent_labels.append(f"the {label} write")
+            if wrote or sent_type:
+                lg = group(gname)
+                state_now = canon_reply(self.query(lg.header(lg.field(gate_key)) + "?"), canon_opts)
+            else:
+                state_now = pre_state[gate_key]  # read before any write of this call and nothing was written since
+            for k in g_keys:
+                if state_now not in observed[(gname, k)]:
+                    raise NotAllowed(self._gate_refusal(gname, k, gate_key, label, state_now, observed[(gname, k)], sent_labels))
+        if any((gname, k) in TIME_LIMIT_OBSERVED for k in gsettings):
             plan.sort(key=lambda p: p[0].key == "tlower")  # the upper limit before the lower one
+        if interval_first == "tlower":
+            iu = next((i for i, p in enumerate(plan) if p[0].key == "tupper"), None)
+            il = next((i for i, p in enumerate(plan) if p[0].key == "tlower"), None)
+            if iu is not None and il is not None:
+                plan[iu], plan[il] = plan[il], plan[iu]  # a down move: the lower limit first (the order that applied 2026-12-09 15:22:52), the other fields keep their places
         if gname == "trigger.pulse" and settings and "tlower" in settings and "limit" in settings:
             # R36-5: the limit alone first, read back, and `tlower` gated on the limit the unit actually reports (a limit write the unit
             # ignored would otherwise send TLOWer under the old limit, OUTer or LESSthan)
@@ -179,11 +345,11 @@ class SurfaceMixin(GroupMixin):
                     raise NotAllowed(f"{ex} ({sent}, and the unit now reports limit {got}; tlower and "
                                      "the other settings of this call were not sent)") from None
             rest = {k: v for k, v in settings.items() if k != "limit"}
-            a2, n2 = self._gapply(gname, [p for p in plan if p[0].key != "limit"], rest)
+            a2, n2 = self._gapply_sources_first(gname, [p for p in plan if p[0].key != "limit"], rest)
             applied.update(a2)
             anotes = anotes + n2
         else:
-            applied, anotes = self._gapply(gname, plan, gsettings) if plan else ({}, [])
+            applied, anotes = self._gapply_sources_first(gname, plan, gsettings) if plan else ({}, [])
             applied = {**pre_applied, **applied}
             anotes = pre_notes + anotes
         if sent_type and settings:
@@ -205,11 +371,12 @@ class SurfaceMixin(GroupMixin):
             a_, n_ = self._gapply(gname, data_plan, {"data": settings["data"]})
             applied.update(a_)
             anotes = anotes + n_ + ["data: sent as a list of eight 0/1/X values; the unit has no read-back for it (`:TRIGger:SPI:DATA?` gets no reply and "
-                                    "no error), so the value is NOT confirmed. Observed 2026-12-09: it fires on that value of the selected line (TTYPe) "
-                                    "and not on another"]
+                                    "no error), so the value is NOT confirmed. Observed 2026-12-09 and 2026-12-10: it fires on that value of the selected line (TTYPe) "
+                                    "and not on another; list index 0 is the first bit on the wire (MSB first on the bus that was tested)"]
         out: dict[str, Any] = {"type": want, "mode": self.query(":TRIG:MODE?").strip(),
                                "status": self.trigger_status(), "settings": self._gread(gname)}
-        notes = self._gcheck(gname, settings or {}, out["settings"]) + anotes
+        unsent = {k for k, v in applied.items() if v is None and any("NOT sent" in n and k in n for n in anotes)}  # a level that was not sent is not "asked X, the scope reports Y"
+        notes = self._gcheck(gname, {k: v for k, v in (settings or {}).items() if k not in unsent}, out["settings"]) + anotes
         if (gname == "trigger.pulse" and settings and "tlower" in settings and applied.get("tlower") is not True
                 and str(out["settings"].get("limit", "")).upper().startswith("OUT")):
             notes.append("tlower under limit OUTer: the unit accepted it without error and did not apply it (read-back "
@@ -236,8 +403,8 @@ class SurfaceMixin(GroupMixin):
                                    **self._gread("decode.bus", n)}
             proto = bus.get("protocol")
             if bus["enabled"] and proto in DECODE_PROTOCOLS:
-                # the CAN signal type was read only on bus 1 with decode on
-                skip = {"signal"} if proto == "CAN" and (n != 1 or not out["enabled"]) else None
+                # the CAN signal type was read on bus 1 and bus 2 with decode on only
+                skip = {"signal"} if proto == "CAN" and not out["enabled"] else None
                 bus["settings"] = self._gread(f"decode.{proto.lower()}", n, skip=skip)
             out["buses"].append(bus)
         return out
@@ -250,7 +417,7 @@ class SurfaceMixin(GroupMixin):
         are sent ONLY with decode ON and that bus ON (every one of them was observed in that state only, and the unit ignores decode settings
         while decode is off): the state is judged after this call's own on/off writes (`decode_enabled`, `enabled`) and read again once they were
         applied; otherwise the call is refused before the setters are sent, and the message lists what was already written. `decode_enabled=false`
-        cannot be combined with any of them. Bus 2 also needs bus 1 ON. `list_view` selects the event list: OFF, D1, D2."""
+        cannot be combined with any of them. Bus 2 does not need bus 1 ON (its protocols and fields were set with bus 1 OFF on 2026-12-10). `list_view` selects the event list: OFF, D1, D2."""
         n = _bus(bus)
         cur_proto = canon_reply(self.query(f":DEC:BUS{n}:PROT?"), DECODE_PROTOCOLS)
         proto = cur_proto if protocol is None else choose(protocol, DECODE_PROTOCOLS + ("A429", "USB20"), "decode protocol")
@@ -259,8 +426,6 @@ class SurfaceMixin(GroupMixin):
             bus_values["protocol"] = proto
         if format is not None:
             bus_values["format"] = format
-        if protocol is not None and n == 2 and proto not in ("IIC", "SPI"):
-            self._require_verified("decode.protocol.bus2.other_values")  # bus 2 was set to SPI and back to IIC only (15:40:41)
         bus_plan = self._plan("decode.bus", bus_values, n)  # USB20 (accepted, read back A429) and any unobserved value are refused here
         if settings and proto in ("A429", "USB20"):
             raise ScopeError(f"{proto} has no settings in this driver")
@@ -280,10 +445,9 @@ class SurfaceMixin(GroupMixin):
                              "(decode settings were only ever sent with decode ON): nothing was sent")
         if bus_work and not (decode_after and will_be_on):
             self._require_verified("decode.settings.other_state")
-        if n == 2 and (enabled is not None or protocol is not None):
-            # bus 2 on, protocol SPI and IIC, off were observed with decode ON and bus 1 ON (2026-12-09 15:40:40-15:40:41)
-            if not (decode_after and self._b(":DEC:BUS1?")):
-                self._require_verified("decode.bus2.other_state")
+        if n == 2 and (enabled is not None or protocol is not None) and not decode_after:
+            # bus 2 on and off were observed with decode ON, bus 1 ON (2026-12-09 15:40:40-15:40:41) and bus 1 OFF (2026-12-10): bus 1 is not gated
+            self._require_verified("decode.bus2.other_state")
         if enabled is not None:
             self._require_verified("decode.enable")
             if n != 1:
@@ -304,16 +468,14 @@ class SurfaceMixin(GroupMixin):
             # the state is read back after this call's own switches: a switch the unit ignored must not let a dependent setter go out
             dec_ok = self._b(":DEC?")
             bus_ok = self._b(f":DEC:BUS{n}?") if with_bus else True
-            b1_ok = self._b(":DEC:BUS1?") if n == 2 else True
-            if not (dec_ok and bus_ok and b1_ok):
+            if not (dec_ok and bus_ok):
                 try:
-                    self._require_verified("decode.settings.other_state" if not (dec_ok and bus_ok) else "decode.bus2.other_state")
+                    self._require_verified("decode.settings.other_state")
                 except NotAllowed as e:
                     raise NotAllowed(f"{e} Read after this call's own switches: decode {'ON' if dec_ok else 'OFF'}"
-                                     f"{', bus ' + str(n) + (' ON' if bus_ok else ' OFF') if with_bus else ''}"
-                                     f"{'' if n == 1 else ', bus 1 ' + ('ON' if b1_ok else 'OFF')}. Already written by this call: "
+                                     f"{', bus ' + str(n) + (' ON' if bus_ok else ' OFF') if with_bus else ''}. Already written by this call: "
                                      f"{', '.join(written) or 'nothing'}; {unsent} not sent.") from e
-        if enabled is not None and enabled and not was_on:
+        if enabled is not None and bool(coerce_bool(enabled)) and not was_on:
             if n == 2:
                 reread_switches(False, "the bus 2 switch was")  # the bus 2 switch was observed with decode ON only
             written.append(f":DEC:BUS{n} ON")
@@ -334,21 +496,26 @@ class SurfaceMixin(GroupMixin):
                         raise ScopeError(f"decode bus {n} does not read {proto} after this call's protocol write (it reads {now_proto or 'unreadable'}): "
                                          f"the {proto} settings were not sent. Already written by this call: {', '.join(written) or 'nothing'}"
                                          f" and the protocol/format write ({', '.join(bus_values)})")
-        if enabled is not None and not enabled and was_on:
+        if enabled is not None and not bool(coerce_bool(enabled)) and was_on:
             self.write(f":DEC:BUS{n} OFF")
         if list_view is not None:
             reread_switches(True, "the list view was")  # the list view was observed with decode ON and bus 1 ON only
             self.write(f":DEC:LIST {lv}")
         st = self.decode_state()
+        if settings and any("threshold" in k for k in settings):
+            # a threshold the unit stores one step (about 1/60 V) away from the value asked: both values are reported
+            proto_now = (st["buses"][n - 1].get("settings") or {})
+            anotes += self._gcheck(f"decode.{proto.lower()}", {k: v for k, v in settings.items() if "threshold" in k}, proto_now)
         merge_applied(st, applied, anotes)
         if proto == "UART" and settings and ({"rxthreshold", "txthreshold"} & set(settings)):
             st.setdefault("notes", []).append(
                 "UART thresholds: on the one unit observed (2026-12-09, bus 1, both sources C1) setting the rx threshold also changed "
                 "the tx threshold (both read 1.65 afterwards); check both values in `settings`")
-        if enabled or decode_enabled or protocol is not None:
-            st["note"] = ("measured on this unit: switching decode and a bus on and the protocol to UART rewrote the decode "
-                          "thresholds from 0.2 V to 0.041 V on an open input, and switching back did not undo it (cause unknown, "
-                          "it looks like an automatic threshold); the thresholds in `settings` are the values read back now. "
+        if n == 1 and proto == "UART" and protocol is not None:
+            # the evidence is bus 1 and UART only (2026-12-08, open input); on bus 2 the live check of 2026-12-10 read 0.2 V after selecting UART and IIC
+            st["note"] = ("observed once on bus 1 (2026-12-08, open input): switching decode and the bus on and the protocol to UART rewrote the decode "
+                          "thresholds from 0.2 V to 0.041 V, and switching back did not undo it (cause unknown); not seen on bus 2 (2026-12-10: thresholds read "
+                          "0.2 V after selecting UART and IIC there). The thresholds in `settings` are the values read back now. "
                           "Decode threshold setters are ignored while decode is off")
         return st
 
@@ -458,6 +625,8 @@ SEARCH_INVERTED: dict[tuple[str, str], dict[str, str]] = {
     ("search.runt", "polarity"): {"POSitive": "NEGative", "NEGative": "POSitive"},
 }
 SEARCH_MODES = ("EDGE", "SLOPe", "PULSe", "INTerval", "RUNT")
+SEARCH_TIME_RULE = ("the time fields were seen applied under the limits LESSthan (2026-12-09), GREATerthan, INNer and OUTer (2026-12-10), the lower limit under INNer and OUTer "
+                    "only after the upper limit was set in the same run: give `tupper` in the same call or set the limit first")
 # measurement-setup fields set with measurement OFF only (15:15:05-15:15:16); `gate` and `gate_ga` were set with it ON, the threshold type and source are older rows
 MEASURE_SETUP_OFF_ONLY = {"mode", "astrategy", "astrategy_base", "astrategy_top", "threshold_absolute", "threshold_percent"}
 AREA_ONLY: dict[str, set[str]] = {"acquire_extra": {"amode", "mmanagement", "mode", "resolution", "numacq", "srate"}}
@@ -495,20 +664,57 @@ class AreasMixin(SurfaceMixin):
                     raise ValueError("give `mode` together with `mode_settings` when switching search on in the same call")
                 mode_group = f"search.{want_mode.lower()}"
                 mode_plan = self._plan(mode_group, mode_vals)
+                # a `mode` of the call that is the mode already in force changes nothing: the pre-write reads are as valid as without it (R46-2)
+                mode_same = enabled is None and ("mode" not in settings or canon_reply(self.query(":SEAR:MODE?"), SEARCH_MODES) == want_mode)
                 if "tlower" in mode_vals or "tupper" in mode_vals:
-                    # the time fields were seen applied under limit LESSthan only: judged BEFORE any write of this call, on the limit of the
+                    # the time fields were seen applied under all four limit modes (LESSthan 2026-12-09, GREATerthan, INNer and OUTer 2026-12-10), but the lower
+                    # limit under INNer and OUTer only with the upper limit set first in the same run: judged BEFORE any write of this call, on the limit of the
                     # call or, without one, the limit read now. With a mode change or switch-on and no limit in the call that limit is not
                     # known yet: `_search_apply` judges it after those writes and its refusal lists what was already written
                     lg = group(mode_group)
                     if "limit" in mode_vals:
                         lim = canon_reply(choose(mode_vals["limit"], lg.field("limit").options, "limit"), PULSE_LIMITS)
-                    elif enabled is None and "mode" not in settings:
+                    elif mode_same:
                         lim = canon_reply(self.query(lg.header(lg.field("limit")) + "?"), PULSE_LIMITS)
                     else:
-                        lim = None  # a mode change or switch-on without a limit: not known before sending, judged after those writes, which the refusal lists
-                    if lim is not None and lim != "LESSthan":
-                        raise NotAllowed(f"{mode_group} time fields: unverified under limit {lim or '(unreadable)'} on this firmware: they were seen applied "
-                                         "under LESSthan only (2026-12-09 15:32-15:33). Nothing was sent")
+                        lim = None  # a mode change or switch-on without a limit: not known before sending (refused below when the time fields need it)
+                    if not mode_same and (lim is None or (lim in ("INNer", "OUTer") and "tupper" in mode_vals)):
+                        # the stored partner limit could only be read under another mode or with search off, which this module does not trust: refused with nothing written
+                        raise NotAllowed(f"{mode_group} time fields: this call switches search on or changes the mode, and the time limits need the stored partner limit (or the limit) read under the "
+                                         "mode in force, which cannot be read before the mode is written. Nothing was sent. Change the mode (or switch search on) in one call, then the time limits in the next")
+                    if lim is not None and (lim not in PULSE_LIMITS or (lim in ("INNer", "OUTer") and "tlower" in mode_vals and "tupper" not in mode_vals)):
+                        raise NotAllowed(f"{mode_group} time fields: unverified under limit {lim or '(unreadable)'} on this firmware ({SEARCH_TIME_RULE}). "
+                                         "Nothing was sent")
+                    if lim in ("INNer", "OUTer") and "tlower" in mode_vals and "tupper" in mode_vals and float(mode_vals["tupper"]) <= float(mode_vals["tlower"]):
+                        raise NotAllowed(f"{mode_group} tupper {mode_vals['tupper']!r} is not above tlower {mode_vals['tlower']!r}: under limit {lim} the lower limit was seen applied only "
+                                         "after an upper limit above it was set (tupper 2E-3 or 3E-3 over tlower 1E-7). Nothing was sent")
+                    if lim in ("INNer", "OUTer") and mode_same:
+                        # the stored partner is read now only when no switch-on or mode change of this call comes first (values read with search off, or under the old mode, may not be the
+                        # ones in force then; such a call with a time field that needs it was refused above)
+                        if "tupper" in mode_vals and "tlower" not in mode_vals:
+                            self._pair_order(mode_group, mode_vals, lim)
+                        elif "tupper" in mode_vals and "tlower" in mode_vals:
+                            self._pair_write_order(mode_group, mode_vals, search=True)  # refuses with nothing written when the upper limit would pass below the stored lower one
+        if area == "search" and settings and "copy" in settings:
+            # `SEARch:COPY FROMtrigger` was sent twice (same state): search ON, mode EDGE, trigger type EDGE (2026-12-10); judged on the state read right before, alone in the call
+            if set(settings) != {"copy"} or mode_vals or enabled is not None:
+                raise NotAllowed("search.copy.other_state: `copy` is sent alone in its call (no search switch, mode or other settings with it), against the state it "
+                                 "was observed in (search ON, mode EDGE, trigger type EDGE); nothing was sent")
+            if not (self._b(":SEAR?") and canon_reply(self.query(":SEAR:MODE?"), SEARCH_MODES) == "EDGE"
+                    and canon_reply(self.query(":TRIG:TYPE?"), TRIGGER_TYPES) == "EDGE"):
+                self._require_verified("search.copy.other_state")
+            # the one observed state also had the trigger on the search's own source and both slopes RISing: read right before the command goes out (nothing
+            # is written between this read and the send), and the command is refused in any other source/slope state, which was never observed
+            copy_before = self._gread("search.edge", only={"source", "slope", "level"})
+            copy_trig = self._gread("trigger.edge", only={"source", "slope"})
+            if not (str(copy_before.get("source")).upper() == str(copy_trig.get("source")).upper()
+                    and str(copy_before.get("slope")).upper() == "RISING" and str(copy_trig.get("slope")).upper() == "RISING"):
+                try:
+                    self._require_verified("search.copy.other_state")
+                except NotAllowed as ex:
+                    raise NotAllowed(f"{ex} The unit reads search EDGE source {copy_before.get('source')!r}, slope {copy_before.get('slope')!r} and trigger EDGE source "
+                                     f"{copy_trig.get('source')!r}, slope {copy_trig.get('slope')!r}: it was seen only with the same source and both slopes RISing. "
+                                     "Nothing was sent.") from None
         if area == "search" and settings and not mode_vals:
             if enabled is not None and not bool(coerce_bool(enabled)):
                 raise ScopeError("search is switched OFF in this call: its mode is sent only with search ON, so nothing was sent")
@@ -602,6 +808,13 @@ class AreasMixin(SurfaceMixin):
             anotes += n2
         else:
             applied, anotes = self._gapply(gname, plan, settings or {}) if plan else ({}, [])
+            if area == "search" and settings and "copy" in settings:
+                copy_after = self._gread("search.edge", only={"source", "slope", "level"})
+                anotes.append(f"`SEARch:COPY FROMtrigger` was sent: it changes the search level (observed twice in the same state, 2026-12-10: search EDGE C1 RISing, trigger EDGE C1; "
+                              "the EDGE search level went from 0 to 1.65 V, the trigger level, and the search source and slope read unchanged). Before: search EDGE source "
+                              f"{copy_before.get('source')!r}, slope {copy_before.get('slope')!r}, level {copy_before.get('level')!r}; trigger EDGE source {copy_trig.get('source')!r}, "
+                              f"slope {copy_trig.get('slope')!r}. After: search EDGE source {copy_after.get('source')!r}, slope {copy_after.get('slope')!r}, level "
+                              f"{copy_after.get('level')!r}. The command has no read-back, so `applied` is null")
         written += [f"{k}" for k in (settings or {})]
         if reset_totalizer:
             self.write(":COUNter:TOTalizer:RESet")  # exactly the bare command observed (15:16:18.953), nothing after it
@@ -641,7 +854,9 @@ class AreasMixin(SurfaceMixin):
                 "the read-back may already show PAUSe, or the direction while the frame reads the end frame; read the frame with sds_history_frames")
             if out.get("applied_detail", {}).get("play") is False:
                 out["applied_detail"]["play"] = None  # a read-back of PAUSe after FORWards/BACKWards is the playback having finished
-                out["applied"] = False if any(v is False for v in out["applied_detail"].values()) else True
+                out["applied"] = top_applied(out["applied_detail"])  # an applied play and an ignored one read the same (PAUSe, as before): never a top-level true
+                out["notes"] = [("play: the read-back `PAUSe` cannot tell a finished playback from an ignored write" if n.startswith("play: NOT applied") else n)
+                                for n in out.get("notes", [])]
         if area == "history" and enabled is not None:
             out.setdefault("notes", []).append(
                 "switching history ON stops the acquisition and switching it OFF resumes it (observed: ON once, OFF twice, one unit, "
@@ -704,6 +919,7 @@ class AreasMixin(SurfaceMixin):
         notes: list[str] = []
         applied: dict[str, Any] = {}
         timed = [p for p in plan if p[0].key in ("tlower", "tupper")]
+        two_step = False
         if timed:
             written = already
             if "limit" in vals:
@@ -715,16 +931,47 @@ class AreasMixin(SurfaceMixin):
                 vals = {k: v for k, v in vals.items() if k != "limit"}
             lg = group(mode_group)
             lim = canon_reply(self.query(lg.header(lg.field("limit")) + "?"), PULSE_LIMITS)
-            if lim != "LESSthan":
-                raise NotAllowed(f"{mode_group} {', '.join(p[0].key for p in timed)}: unverified under limit {lim or '(unreadable)'} on this firmware: the time "
-                                 "fields were seen applied under LESSthan only (2026-12-09 15:32-15:33). Nothing of the time fields was sent. "
-                                 f"Already written by this call: {written or 'nothing'}")
+            if lim not in PULSE_LIMITS or (lim in ("INNer", "OUTer") and any(p[0].key == "tlower" for p in timed) and not any(p[0].key == "tupper" for p in timed)):
+                raise NotAllowed(f"{mode_group} {', '.join(p[0].key for p in timed)}: unverified under limit {lim or '(unreadable)'} on this firmware ({SEARCH_TIME_RULE}). "
+                                 f"Nothing of the time fields was sent. Already written by this call: {written or 'nothing'}")
+            if lim in ("INNer", "OUTer") and len(timed) == 2:
+                # the lower limit under INNer and OUTer applied only after an upper limit ABOVE it was in force: the upper one is written alone and read back first
+                if float(vals["tupper"]) <= float(vals["tlower"]):
+                    raise NotAllowed(f"{mode_group} tupper {vals['tupper']!r} is not above tlower {vals['tlower']!r}: under limit {lim} the lower limit was seen applied only after an "
+                                     f"upper limit above it was set (tupper 2E-3 or 3E-3 over tlower 1E-7). Nothing of the time fields was sent. Already written by this call: {written or 'nothing'}")
+                self._pair_write_order(mode_group, vals, search=True, written=written)  # the stored lower limit is read before the first time field goes out; refused if tupper is not above it
+                two_step = True
+            elif lim in ("INNer", "OUTer") and len(timed) == 1:
+                self._pair_order(mode_group, vals, lim, written)  # (tlower alone is refused above; a single tupper is judged against the stored tlower)
         inverted = [p for p in plan if (mode_group, p[0].key) in SEARCH_INVERTED]
         normal = [p for p in plan if p not in inverted]
-        if normal:
-            a_, n_ = self._gapply(mode_group, normal, {p[0].key: vals[p[0].key] for p in normal})
+        normal.sort(key=lambda p: p[0].key == "tlower")  # the upper time limit before the lower one (the lower limit under INNer and OUTer applied after it)
+        batches = [normal]
+        if two_step:
+            batches = [[p for p in normal if p[0].key != "tlower"], [p for p in normal if p[0].key == "tlower"]]
+        for bi, batch in enumerate(batches):
+            if not batch:
+                continue
+            if bi == 1:
+                # the lower limit goes only against the upper limit the unit now reports (a clamped or ignored tupper is `applied` False, and the value read back is judged too)
+                up_now = self._gread(mode_group, only={"tupper"}).get("tupper") if applied.get("tupper") is True else None
+                if not isinstance(up_now, float) or up_now <= float(vals["tlower"]):
+                    applied["tlower"] = None
+                    seen = (f"the upper limit read back from the unit is {up_now!r}, not above the requested tlower {vals['tlower']!r}" if isinstance(up_now, float)
+                            else f"the upper limit was not read (tupper applied: {applied.get('tupper')!r})")
+                    notes.append(f"tlower was NOT sent: {seen}, and under this limit the lower limit was seen applied only after an upper limit above it was in force")
+                    continue
+            drag = "llevel" in vals and "hlevel" not in vals and mode_group in ("search.slope", "search.runt")
+            h_before = self._gread(mode_group, only={"hlevel"}).get("hlevel") if drag else None
+            a_, n_ = self._gapply_sources_first(mode_group, batch, {p[0].key: vals[p[0].key] for p in batch})
             applied.update(a_)
             notes += n_
+            if drag:
+                h_after = self._gread(mode_group, only={"hlevel"}).get("hlevel")
+                if h_after != h_before:
+                    notes.append(f"hlevel moved from {h_before!r} to {h_after!r} although it was not written: raising the lower level above the upper level "
+                                 "drags the upper level along (observed 2026-12-10: `LLEVel 0.3` with both levels 0 left HLEVel at 0.3, and writing LLEVel 0 back did not "
+                                 "bring it back); check both levels in `settings` and write the upper level back if it matters")
         for f, _cmd, _arg in inverted:
             pairs = SEARCH_INVERTED[(mode_group, f.key)]
             before = self._gread(mode_group, only={f.key})[f.key]
@@ -754,7 +1001,7 @@ class AreasMixin(SurfaceMixin):
         """Math function F1-F4: operation, sources, scale/position and the settings of the operation in
         force (FFT, filter, integrate, ...). Operator-specific fields are read and written only while the
         function is on and its operation matches (the filter frequency queries gave -200 otherwise)."""
-        if function not in (1, 2, 3, 4) or isinstance(function, bool):
+        if isinstance(function, bool) or not isinstance(function, int) or function not in (1, 2, 3, 4):
             raise ValueError("function must be 1-4")
         n = function
         settings = dict(settings or {})
@@ -773,14 +1020,9 @@ class AreasMixin(SurfaceMixin):
         check_fields(settings, op)
         if want_op is not None and op.upper() not in {o.upper() for o in MATH_SET_OPERATIONS}:
             self._require_verified("math.operation.other_values")  # only ADD, FFT and FILTer were ever set
-        if n != 1 and settings:
-            # F2-F4 were observed with the function ON: operation ADD (a same-value write) and source1 C2 then C1 under ADD, nothing else
-            # (2026-12-09 15:31:44-15:31:49); every other setting of F2-F4 was never sent
-            other = set(settings) - {"operation", "source1"}
-            # the operation is written only as ADD over an operation that already READS ADD (each of F2-F4 read `OPER? ADD` before `OPER ADD`)
-            if other or (want_op is not None and (_math_canon(op) != "ADD" or _math_canon(cur_op) != "ADD")) or \
-                    ("source1" in settings and _math_canon(op if want_op is not None else cur_op) != "ADD"):
-                self._require_verified("math.function2to4.other_settings")
+        if n != 1 and "source1" in settings and _math_canon(op if want_op is not None else cur_op) != "ADD":
+            # F2-F4: source1 was set under ADD only (2026-12-09 15:31:44-15:31:49); the other F2-F4 fields are limited by the index rows of the status table
+            self._require_verified("math.source1.other_operation")
         plan = self._plan("function", settings, n)
         # an operation change together with any other field: the operation goes alone first, is read back, and the rest is
         # sent only against the operation then in force (an operation-specific field is never written under the old operation)
@@ -796,6 +1038,8 @@ class AreasMixin(SurfaceMixin):
             gate_op = op if want_op is not None else cur_op
             if "source1" in settings and _math_canon(gate_op) not in ("ADD", "FFT"):
                 self._require_verified("math.source1.other_operation")
+            if MATH_ADD_ONLY_FIELDS & set(settings) and _math_canon(gate_op) != "ADD":
+                self._require_verified("math.generic.other_operation")  # invert, position, scale, source2 and label were set under ADD only (2026-12-10)
             fgate = {"filter_lfrequency": "LPASs", "filter_hfrequency": "BPASs"}  # the filter type each frequency setter was set under
             if any(k in settings for k in fgate):
                 if enabled is not None or want_op is not None or "filter_type" in settings:
@@ -827,6 +1071,12 @@ class AreasMixin(SurfaceMixin):
                     raise NotAllowed(f"{e} The operation write WAS sent: {op} was written and the unit now reports {now_op}; "
                                      "source1 and the other settings of this call were not sent (an `enabled` write of this call, "
                                      "if there was one, had already gone out).") from e
+            if MATH_ADD_ONLY_FIELDS & set(rest) and _math_canon(now_op) != "ADD":
+                try:
+                    self._require_verified("math.generic.other_operation")
+                except NotAllowed as e:
+                    raise NotAllowed(f"{e} The operation write WAS sent: {op} was written and the unit now reports {now_op}; the other settings of "
+                                     "this call were not sent (an `enabled` write of this call, if there was one, had already gone out).") from e
             a2, n2 = self._gapply("function", [p for p in plan if p[0].key != "operation"], rest, n)
             applied.update(a2)
             anotes = anotes + n2
@@ -846,8 +1096,13 @@ class AreasMixin(SurfaceMixin):
             keep |= (MATH_GENERIC_FIELDS - {"invert"}) | {"source1", "label", "label_text"}
             if canon in MATH_INVERT_OPS:
                 keep.add("invert")
-        prefix_ok = {"FFT": "fft_", "FILTer": "filter_"}.get(canon) if on else None
+        prefix_ok = MATH_OP_PREFIX.get(canon) if on else None
+        f2_4_unread = n != 1 and on and canon in MATH_OP_PREFIX and canon not in MATH_F2_4_READ_OPS
+        if n != 1 and canon not in MATH_F2_4_READ_OPS:
+            prefix_ok = None  # F2-F4 were read under FFT and FILTer only (2026-12-10): the other operations' fields were read on F1 alone
         skip = {f.key for f in g.fields if f.key not in keep and not (prefix_ok and f.key.startswith(prefix_ok))}
+        if n != 1 and prefix_ok == "fft_":
+            skip |= MATH_F2_4_FFT_UNREAD  # the FFT fields read on F2-F4 were the fifteen without HSCale and LOAD
         if canon == "FILTer" and on:
             skip.discard("filter_hfrequency")
             ftype = self.query(f":FUNC{n}:FILT:TYP?").strip()
@@ -864,8 +1119,13 @@ class AreasMixin(SurfaceMixin):
         if not on and canon != "ADD":
             notes_m.append(f"with the function off only the operation is read under {op_now or 'this operation'} (the other fields were observed with "
                            "the function on)")
-        if on and canon not in ("ADD", "FFT", "FILTer") and canon:
+        if on and canon not in MATH_OP_PREFIX and canon != "ADD" and canon:
             notes_m.append("the operation-specific fields of this operation were never read on this unit (TODO-VERIFY)")
+        if f2_4_unread:
+            notes_m.append(f"not read back: the {canon} fields of function {n}: they were read on F1 only (2026-12-09 and 2026-12-10), never on F2-F4 (only the FFT and filter fields "
+                           "and the generic fields under ADD were read there), so a setting of them cannot be confirmed here")
+        if n != 1 and prefix_ok == "fft_":
+            notes_m.append("not read back on F2-F4: fft_hscale and fft_load (read on F1 only)")
         if "fft_autoset" in settings:
             notes_m.append("fft_autoset changes the span, the centre frequency and the reference level (observed 2026-12-09 15:30:50: span 5.00E+08, "
                            "centre 9.54E+02, reference level +14 after an autoset that found span 5.00E+06, centre 2.00E+06, level -13): read them "

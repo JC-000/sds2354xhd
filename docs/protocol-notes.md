@@ -641,7 +641,7 @@ allows only what was observed and refuses the rest as unverified (named in each 
   succeeds (the stop entry and the session marker are only useful if the next session opens). (b) The vocabulary of `:TRIG:STAT?`: the stop entry is dropped only on `Auto`, `Arm`, `Ready`, `Trig'd` or `Roll` (the strings seen or
   documented so far), read as "no longer stopped", not as "acquiring"; in the dead-acquisition state the status read `Auto` while
   nothing was acquired. The strings after a driver stop followed by Run, Single and Normal at the panel were collected on
-  2026-12-08 (open inputs; "`:TRIG:STAT?` vocabulary" below): `Auto`, `Stop`, `Ready`, `Arm`, `FStop`. `Trig'd` and `Roll` were not seen (no signal, no roll timebase tried). (c) What a scope power cycle does to the run state: the
+  2026-12-08 (open inputs; "`:TRIG:STAT?` vocabulary" below): `Auto`, `Stop`, `Ready`, `Arm`, `FStop`. `Trig'd` and `Roll` were not seen then (no signal, no roll timebase tried); both have been seen since: `Trig'd` with a real signal and `Roll` in ROLL mode, 2026-12-09. (c) What a scope power cycle does to the run state: the
   host cannot see one, and a stop entry is kept across it until the status is read. (d) The self-calibration `asking` phase: first
   exercised with a real calibration on 2026-12-08 (one run: the close-out reported `finished: true`, answered after 900.0 s, empty error queue,
   panel not locked, no release command sent); one observation.
@@ -676,7 +676,7 @@ allows only what was observed and refuses the rest as unverified (named in each 
 - Whether the guide's formula multiplies the offset by the probe ratio (needs a signal).
 - What `:ACQ:RES? 16Bits` means for the 12-bit ADC.
 - Whether the scope locks its front panel during transfers.
-- Measurement values with a real signal (only the open-input zeros were seen).
+- Measurement values with signals other than the ones tried: with open inputs only zeros were seen on 2026-12-07; on 2026-12-09 a 1 kHz square wave read 1000.0002 Hz and a duty of 49.999 %.
 - Why timebase writes are sometimes ignored (settling after autoset is the only hint).
 - Open (round 34, present before the cursor change): the raw write path passes any argument to `:TRIGger:EDGE:HOLDoff`, so it can send `:TRIG:EDGE:HOLD EVENts`, which was never sent on the edge trigger.
 - Open (round 34): prefixed forms such as `C1:CURS:MIT?` are not recognised by the cursor matcher; they are reachable only from library `Scope.query` (the raw path refuses them, no typed method builds them).
@@ -1276,21 +1276,23 @@ areas it did not reach are listed under "Not reached by any of the five runs". T
 
 Each setter is sent only in the state it was observed in, read by the driver immediately before (after the call's own switches where the call makes them), and refused with nothing sent otherwise:
 
-- Decode protocol selection, number format and every protocol setting: decode ON and that bus ON (all 50 bus-1 protocol sets, both bus-2 protocol sets and all 266 field sets were made so; the unit ignores decode settings while decode is off). Bus 2 also with bus 1 ON.
-- Search mode and mode settings: search ON (15:32:05-15:33:02). Time fields: under limit LESSthan only. For the four fields read back inverted the read-back is interpreted through the inversion: the requested value in force is applied, an unchanged read-back showing the other value is NOT applied.
+- Decode protocol selection, number format and every protocol setting: decode ON and that bus ON (all 50 bus-1 protocol sets, both bus-2 protocol sets and all 266 field sets were made so; the unit ignores decode settings while decode is off). Bus 2 was first observed with bus 1 ON (2026-12-09) and then with bus 1 OFF (2026-12-10): bus 1 is not gated.
+- Search mode and mode settings: search ON (15:32:05-15:33:02). Time fields: under limit LESSthan on 2026-12-09, and under GREATerthan, INNer and OUTer on 2026-12-10 (lower limit after the upper one under INNer and OUTer). For the four fields read back inverted the read-back is interpreted through the inversion: the requested value in force is applied, an unchanged read-back showing the other value is NOT applied.
 - Counter totalizer fields and the reset: counter ON, mode TOTalizer (15:16:10-15:16:18). The reset was the bare `:COUNter:TOTalizer:RESet` (15:16:18.953); a form with an argument was never sent.
 - Measurement top/base strategy: strategy MANual (15:15:12). Measurement mode, strategy, base/top, threshold triples and advanced style: measurement OFF (15:15:05-15:15:16).
 - Filter frequencies: `HFRequency` under BPASs (15:31:42-43), `LFRequency` under LPASs (15:31:16-17); `HFRequency?` answers under BPASs and BREJect only, `LFRequency?` under all four types.
-- Math functions 2-4: operation ADD written while the operation read ADD (15:31:44-49).
+- Math functions 2-4: the function ON; `source1`, `source2` and `position` under ADD (15:31:44-49 and 2026-12-10); the 22 operations written with the function ON (2026-12-10). What was READ on F2-F4: `source1`, `source2`, `scale` and `position` under ADD only (`label`, `label text` and `invert` never; the tool reads the generic fields on F2-F4 under every operation by extension from F1, where they answered under all 22),
+  the fifteen FFT fields under FFT (without `HSCale` and `LOAD`, which were read on F1 only) and the filter fields under FILTer; the operation-specific fields of the other operations were read on F1 only, so the tool
+  does not query them on F2-F4 (it lists them in `not_read` with a note). Advanced items: `SOURce2?` was sent on the unit for items 1, 2 and 12 only; the 2026-12-10 run read enable, type and source1 of all twelve.
 - Pattern and delay per-channel levels: channel C1 only (15:13:35, 15:44:24).
 - Decode result reads (2026-12-09 16:18-16:38): bus 1, decode ON, bus ON, the protocol selected, every source channel on, the acquisition stopped, and the number format seen for that protocol (UART ASCii; IIC, SPI, LIN, CAN, I2S, Manchester, SENT HEX). CAN: the signal type read just before (CANH or CANL).
-- CAN signal type setter: decode ON, bus 1 ON, CAN selected (16:27-16:38). SPI data trigger: the SPI type selected and DLENgth 8 (judged before any write, and type and DLENgth read again just before the data); only the three lists `1,0,1,0,0,1,0,1`, `1,1,1,1,1,1,1,1`, `X,X,X,X,X,X,X,X`.
+- CAN signal type setter: decode ON, that bus ON, CAN selected (bus 1 at 16:27-16:38 on 2026-12-09, bus 2 on 2026-12-10). SPI data trigger: the SPI type selected and DLENgth 8 (judged before any write, and type and DLENgth read again just before the data); any list of eight 0/1/X values (list index 0 = first bit on the wire; sections "SPI data trigger" below).
 - Mask creation: margins 0.50,0.50 only. The command has no read-back (no query shows the mask; the counts moved only after operate ON), so no numeric range can be extended from it.
 
 ### Not reached by any of the five runs
 
 Reference scale, position and label setters; advanced-measurement `source2` and other item types; the search count in modes other than EDGE; decode results for FlexRay, CAN FD and MIL-STD-1553 and for bus 2 (the other protocols were read on 2026-12-09 16:18-16:38, see "The 2026-12-09 serial decode runs"); `FFT:LOAD`
-and `FFT:RESET`; operation-specific math fields (`diff_dx`, `eres_bits`, `average_num`, `integrate_gate`, `integrate_offset`, `interpolate_coef`, `maxhold_sweeps`, `minhold_sweeps`); display `hidemenu`; memory depths above
+(skipped; read only on F1); `FFT:RESET` (reached once on 2026-12-10: accepted, nothing observable); the operation-specific math fields on F2-F4 (they were set on F1 only: `eres_bits`, `average_num`, `integrate_gate`, `integrate_offset`, `interpolate_coef`, `maxhold_sweeps`, `minhold_sweeps`; `diff_dx` was tried on F1 and not applied); display `hidemenu`; memory depths above
 10M; `:TRIGger:PATTern:INPut` and `:TRIGger:DELay:SOURce` (denied, never sent).
 
 
@@ -1331,8 +1333,13 @@ detected from the reply for them, and the tool says so.
 
 `:TRIGger:SPI:DATA` takes a list of one value per bit, DLENgth values, comma separated, wire order (MSB first for 0xA5): `1,0,1,0,0,1,0,1` was accepted and fired on MOSI 0xA5
 (TTYPe MOSI; not with TTYPe MISO); `1,1,1,1,1,1,1,1` did not fire; `X,X,X,X,X,X,X,X` was accepted. With the type SPI selected and DLENgth 8 `1`, `0,1`, `1,1`, `1,X` and
-`X` answered -200 (the lone `X` was sent once, DLENgth not recorded) and `10100101`, `165`, `0xA5`, `A5`, `7,1`, `8,1`, `2,0` answered -224. `DATA?` gets no reply and no error, so the value cannot be read back. Exactly three lists were accepted
-(`1,0,1,0,0,1,0,1`, `1,1,1,1,1,1,1,1`, `X,X,X,X,X,X,X,X`; no other length was accepted); the driver sends those three only, because there is no read-back to extend them from. The driver's earlier single-value enum (`0|1|X`) was wrong. Serial trigger results of the same runs (fires on the matching value or condition and does
+`X` answered -200 (the lone `X` was sent once, DLENgth not recorded) and `10100101`, `165`, `0xA5`, `A5`, `7,1`, `8,1`, `2,0` answered -224. `DATA?` gets no reply and no error, so the value cannot be read back. On 2026-12-09 three lists were accepted
+(`1,0,1,0,0,1,0,1`, `1,1,1,1,1,1,1,1`, `X,X,X,X,X,X,X,X`; no other length was accepted). On 2026-12-10 a live sweep sent 22 pattern sets (twelve fixed patterns, six fully specified and six with X
+among them, and ten random ones from seed 1210, five fully specified and five with X) with the type SPI, TTYPe MOSI, DLENgth 8, NCS, latch RISing, MSB first, thresholds 1.65 V: 91 bytes were sent
+on the bus and each pattern fired on its match byte only (every byte that differed in one specified bit, in every specified bit, or was the bit-reversed match did not fire); the error queue was empty after
+every set and the unit answered `*IDN?` each time. List index 0 is the first bit on the wire (the generator sent MSB first): `1,1,1,1,0,0,0,0` fired on 0xF0 and not on 0x0F, `0,0,0,0,1,1,1,1` on 0x0F and not on 0xF0, `1,X,X,X,X,X,X,X` on 0xA4 and not on 0x7B.
+Lower-case `1,x,0,x,0,x,0,x` was accepted too (its first run read `Arm` rather than `Trig'd` on the match byte about 4 s after the set, a retry without re-sending fired; the cause of the first `Arm` is not established);
+the driver sends upper-case X always. The driver therefore sends any list of eight 0/1/X values; there is still no read-back and no other length was accepted. The driver's earlier single-value enum (`0|1|X`) was wrong. Serial trigger results of the same runs (fires on the matching value or condition and does
 not fire on another): IIC (START; 7-bit address 80 write vs 81), SPI (see above), UART (data 98 vs 99), LIN (break; ID 16 vs 17), CAN (ID 291 vs 292), I2S (a value, see below).
 
 ### Open observations (not explained, not resolved)
@@ -1351,3 +1358,76 @@ not fire on another): IIC (START; 7-bit address 80 write vs 81), SPI (see above)
 - **Not explained elsewhere**: the LIN `parity` column (above), the SENT `sync` field `0000`, the Manchester STARt and IBITs settings (`STARt 0` is not applied and reads 1; `STARt 2` gave `err,err,`; DSIZe 2 changed nothing).
   A bad SENT CRC, a bad LIN checksum or parity, a NACK or a read transaction on IIC, and IIC with other number formats were never decoded.
 - The status after a change that stops a trigger from firing stays `Trig'd` for up to about a second; the verdicts above were read 4 s or more after the change.
+
+## The 2026-12-10 probe sweeps (one unit, four runs, nothing hung)
+
+Four live runs on 2026-12-10 recorded settings that had been verified only by writing back the found value, the second decode bus, the math fields of functions 1 to 4, the search modes and the advanced measurement items.
+Each setting was sent as one command, followed by an error-queue read and a liveness query; every set below answered with an empty error queue and the unit alive unless stated. The SPI data trigger is
+described in "SPI data trigger" above. The driver sends nothing outside the state a row was observed in.
+
+### Trigger setters with a new value (part 1; each type selected, one new value, the found value written back)
+
+- State: the unit answers `-200` to a type's settings and changes nothing unless that type is the selected type (as on 2026-12-09); the tool selects the type first and says so. The sources were set to C3 (found C1) and written back; other channels that are on are allowed by extension (never sent).
+- Verified with a new value: video `lcnt`, `level`, `line`, `source`; window `hldevent`, `hldtime`, `hlevel`, `llevel`, `source`; interval `hldevent`, `hldtime`, `level`, `source`, `tupper`, `tlower`; dropout `hldevent`, `hldtime`, `level`, `source`, `time`;
+  runt `hldevent`, `hldtime`, `hlevel`, `llevel`, `source`, `tupper`; qualified `elevel`, `esource`, `qlevel`, `qsource`, `tupper`, `type`; nedge `source`, `idle`, `edge`, `level`, `hldtime`, `hldevent`; setup/hold `csource`, `cthreshold`, `dthreshold`, `tupper`;
+  IIC `address`, `dat2`, `data`, `dlength`, `sclsource`, `sclthreshold`, `sdathreshold`; SPI `clkthreshold`, `csthreshold`, `cstype` (CS, found NCS), `dlength` (16, found 8), `misothreshold`, `mosithreshold`, `ncsthreshold`; UART `baud` (`9600`, read back `9600bps`; found `19200bps`), `data`, `dlength`,
+  `rxsource`, `rxthreshold`, `stop` (2, found 1), `txthreshold` (5.0 only, see below); LIN all eight; CAN `baud` (`100kbps`, found `50kbps`), `dat2`, `data`, `id`, `source`, `threshold`. The SPI `clksource` was not in the run and keeps its same-value status.
+- Hold-off fields: `hldevent` and `hldtime` were set after the hold-off mode had been set to EVENts (for the count) or TIME (for the time) from the found OFF, and the mode was put back. Nothing was sent in another hold-off mode, so the tool sends them only with the mode read as EVENts or TIME just before (`trigger.holdoff.other_mode`).
+- Time limits: interval `tupper` and `tlower` were applied under limit INNer, runt and setup/hold `tupper` under LESSthan. The lower limit of runt, qualified and setup/hold under LESSthan was accepted without error and read back unchanged (`TLOWer 1.000E-07` sent, `2.00E-09` read back, the upper limit having been set to 2e-3 first); under GREATerthan it applied on 2026-12-09 (runt 1E-6 at 15:24:38 with levels 5.0/1.0, qualified 15:43:49, setup/hold 15:45:14).
+  The tool reads the limit mode right before and refuses a time field under any other limit than the one it was observed applied under (`trigger.time_limit.other_limit`).
+- Qualified sources: the edge source set equal to the qualifier source is accepted without error and ignored (`ESource C1` with `QSource C1` read back C3, as on 2026-12-09), while the qualifier source set equal to the edge source applied (`QSource C3` over `ESource C3` read back C3, and the hand restore `QSource C1` over `ESource C1` read back C1: two observations). The tool refuses the first before sending and allows the second. Setup/hold keeps both directions refused.
+- UART `TXTHreshold`: 5.0 applied (read back 5.00E+00, found 5.60E+00); 5.9 was accepted without error and read back 5.60E+00 (unchanged, the rx threshold stayed 1.65). The cause is not established; a value that reads back unchanged is reported as not applied.
+- Threshold storage: thresholds were stored in steps of about 1/60 V on the decode bus (0.41 V read back 0.417, 0.71 read 0.717, 0.11 read 0.117; found 0.410 could not be written back, every restore read 0.417); the trigger thresholds that were set (1.95, 0.3, 0.5 V) are whole steps. The driver compares a DECODE threshold read-back with a tolerance of one step only while every channel that is on reads 1 V/div, reports both values and does not name a cause; trigger thresholds compare exactly.
+- `QUALified` write order: after `ESource C3` the restore `ESource C1` was ignored (qualifier source C1); restored by writing `QSource C2`, `ESource C1`, `QSource C1`.
+
+### Decode bus 2 (part 2; decode ON, bus 2 ON, bus 1 OFF)
+
+- State: found `:DECode?` OFF, bus 2 `IIC`/`BINary`, bus 1 `CAN`/`HEX` OFF. `:DECode ON` then `:DECode:BUS2 ON` (each read back); bus 1 stayed OFF and its CAN settings read the same before and after. Each protocol was selected on bus 2 and read back
+  equal (IIC, SPI, UART, CAN, LIN, FLEXray, CANFd, IIS, M1553, SENT, MANchester which reads back `MANChester`, A429), and the bus was put back to IIC, off, decode off.
+- Fields set to a new value and read back, with the found value written back (headers as sent, long form): IIC `RWBit`, `SCLSource`, `SCLThreshold`, `SDASource`, `SDAThreshold`; SPI all fourteen; UART `BAUD`, `BITorder`, `DLENgth`, `IDLE`, `PARity`, `RXSource`, `RXTHreshold`, `STOP`, `TXSource`, `TXTHreshold`;
+  CAN `BAUD`, `SIGNal` (CANL, found CANH), `SOURce`, `THReshold`; LIN, FlexRay `BAUD`, `SOURce`, `THReshold`; CAN FD `BAUDData`, `SOURce`, `THReshold` (the nominal baud was not tried); I2S all thirteen; M1553 `LTHReshold`, `SOURce`, `UTHReshold`; SENT all nine; Manchester all fourteen; the number format `HEX` (found `BINary`).
+  Sources were set to C3 (found C1). The sweep chooser sent the found UART baud `9600` first and saw no change; retried by hand, `19200` read back `19200bps` and `9600` read back `9600bps`. LIN baud was sent in the unit's own form (`19200bps`, found `9600bps`), the earlier bus 1 runs sent bare numbers.
+- Stored thresholds: found 0.410 V on CAN, FlexRay, CAN FD and M1553 (both thresholds); after the run all of them read 0.417 V (steps of about 1/60 V: 0.71 read back 0.717, 0.11 read 0.117); the found value could not be written back exactly. The cause is not established.
+- Not applied: nothing of the settings; the one `NOT APPLIED` of the run was the by-hand UART baud above. Not tried: the CAN FD `BAUDNominal` on bus 2 (only the found value was accepted on bus 1), `USB20` on bus 2 and the bus 2 decode RESULT.
+- Gate used by the driver: decode ON and that bus ON (bus 2 does not need bus 1; the 2026-12-09 observations had bus 1 ON, these have it OFF). The multi-valued enums are limited on bus 2 to the values set there: number format BINary and HEX, UART parity NONE and ODD.
+
+### Math (part 3; each function ON with the named operation, one new value, found value written back)
+
+- Start: F1 to F4 off, operation ADD, source1 and source2 C1, scale 1.00E+05, position 0, label off. Headers as sent (long form): `FUNCtion<n>:...`.
+- F1 under ADD: `INVert ON`, `POSition 1.0`, `SOURce2 C2`, `LABel ON` applied; `SCALe 2.000E+05` was accepted without error and read back unchanged (1.00E+05) on F1, F2, F3 and F4, while the variation `SCALe 5.000E+04` applied on F1 (read back 5.00E+04, restored). Not established why 2E5 is ignored.
+- F1 operation-specific, each under its own operation: `INTegrate:GATE ON`, `INTegrate:OFFSet 0.1`, `ERES:BITS 1.0` (found 0.5), `INTErpolate:COEF 5` (found 2), `MAXHold:SWeeps 1`, `MINHold:SWeeps 1` (found 0), `AVERage:NUM 16` (found 4; read back 16).
+  `AVERage:NUM 8` answered `-224` (Illegal parameter value) and read back 4: 4 and 16 are accepted, 8 is not. `DIFF:DX 5` and the variation `2` (found 4) were accepted without error and read back 4: not applied.
+- Label text: `LABel:TEXT FA` (unquoted) answered `-200` and the label stayed `"F1"`. The read-back carries quotes; the sweep's generic restore wrote the found text back WITH its quotes (`FUNCtion1:LABel:TEXT "F1"`) once, by accident: accepted, error queue empty, read back `"F1"`. That is one quoted string
+  that the unit took; it does NOT lift the rule that `quote()` refuses quotes (whether the firmware honours quotes is unknown) and that nothing sends quoted text. Label text stays unverified.
+- `FUNCtion1:FFT:RESET` (no argument, F1 ON, FFT) was accepted with an empty error queue and none of the 13 FFT fields read back changed (they may already have been the defaults): unverified, no read-back. `FFT:LOAD` (the 50 ohm reference load of the dBm unit) and `FFT:SEARch:MON` were not sent.
+- F2, F3 and F4: all 22 `OPERation` values were each sent with the function ON and read back equal, then ADD written back and the function switched off. Under ADD: `SOURce1 C2`, `SOURce2 C2`, `POSition 1.0` applied. Under FFT the 15 FFT fields (span, hcenter, mode, points, rlevel, scale, search, search excursion, porder, table, table delta,
+  table frequency, threshold, unit, window) and under FILTer `TYPe HPASs`, `LFRequency 1E7` and `HFRequency 5E7` (with the type set to BPASs first) applied on each of the three. `FFT:AUToset` was not sent on F2-F4 (nor the operation-specific fields).
+- Invert read under every operation as before (answers only under ADD, SUBTract, MULTiply and DIVision). The driver sends the generic fields (invert, position, scale, source2, label) only with the operation read as ADD just before, and reads the fields of the operation in force (they were read under each operation).
+
+### Search modes and `SEARch:COPY` (part 4; search ON, mode selected, found value written back)
+
+- SLOPe, PULSe, INTerval and RUNT: `SOURce C2` (found C1), `LEVel` or `HLEVel`/`LLEVel` (0.3; RUNT llevel -0.3) and `LIMit GREATerthan` (found LESSthan) applied in each mode. `SLOPe` (SLOPe, INTerval) and `POLarity` (PULSe, RUNT) READ BACK INVERTED in all four modes again (the found value written
+  read back its opposite and the opposite read back the found value).
+- Time fields (found 2.00E-09): under GREATerthan `TLOWer 1E-7` and `TUPPer 3E-3` applied; under INNer and OUTer `TUPPer 3E-3` applied and `TLOWer 1E-7` applied after `TUPPer 2E-3` had been set (the lower limit alone under INNer or OUTer was not tried); the limit was set first as the state of those rows (its own
+  read-back is not listed in the run's table). Under INNer and OUTer the unit read tupper 3.00E-09 where it read 2.00E-09 under LESSthan and GREATerthan (observed; no cause was established).
+- Raising the lower level above the upper level drags the upper level along: SLOPe with both levels 0, `LLEVel 3.0E-01`, then writing `LLEVel 0` back left `HLEVel` at 3.00E-01 until it was written back by hand. With `LLEVel -3.0E-01` in RUNT nothing moved.
+- `SEARch:COPY FROMtrigger` (search ON, mode EDGE, trigger EDGE C1 1.65 V): accepted, error queue empty, the search EDGE level went from 0.00E+00 to 1.65E+00 (the trigger level); search source C1 and slope RISing unchanged (the trigger slope was not read in the run). Restored with `SEARch:EDGE:LEVel 0`. The command has no query form. It was run twice by accident (the same script, same result). `TOTRigger` and `CANCel` were not sent.
+- With search ON and the acquisition running, `SEARch:COUNt?` read 0 in SLOPe, PULSe, INTerval and RUNT, and `SEARch:EVENt?` read 1 in SLOPe (errors empty): not added to the verified reads (the running state stays refused).
+
+### Advanced measurement items 1, 2 and 5 to 12 (part 4; measurement ON, mode ADVanced, statistics OFF)
+
+- Item 1 (found ON, PKPK, C1) and item 2 (found ON, OVSP, C1): `TYPE FREQ`, `SOURce1 C2` and the item OFF were each read back, then PKPK/OVSP, C1 and ON written back. Items 5 to 12 (found OFF, type ALL, source1 `***`): `TYPE FREQ`, `SOURce1 C2` and ON were each read back, then type ALL and OFF written back.
+- The found source `***` cannot be written back: `SOURce1 ***` answered `-101` (Invalid character) twice per item, and the items read source1 C2 afterwards (they are OFF). Header spelling of the run: `MEASure:ADVanced:P<n>:TYPE`, `:SOURce1`, `MEASure:ADVanced:P<n> ON|OFF`.
+- The type values written back as restores (PKPK on item 1, OVSP on item 2, ALL on items 5 to 12) read back equal; the driver does not add OVSP or ALL to the types it sends (it keeps the fifteen of items 3 and 4).
+
+### Per-source trigger levels, the interval `tupper` clamp and the advanced `reach` sequence (live checks 2026-12-10, one unit)
+
+- **Levels belong to the selected source** (interval, runt and dropout triggers; live check and re-run, 11:44 to 11:48): after a source change the new source read its own stored levels (C3: level 0 / hlevel 0 / llevel -0.05 while C1 kept 0.3 / 0.6 / -0.4), and a level written
+  BEFORE the source change in the same call stayed on the old source. Not observed on the other trigger types, the search modes, the counter, math or setup/hold, which keep the order of their spec. The driver writes and reads back the source first for these three types.
+- **Limits are not per source** (interval tlower identical after C3 to C1 in the live check); whether the hold-off mode and count or time are per source was never read, so the driver writes the source before the limit and hold-off writes of a call.
+- **The interval `tupper` is reported clamped under INNer** (11:26:26): `TUPPer 5E-5` with the stored tlower 1E-4 read back 1.01E-4. On 2026-12-09 15:23:27, INNer, tlower 2E-3 stored, `TUPPer 1.1E-3` then `TLOWer 9E-4` read back tupper 1.10E-03: the unit appears to keep the raw
+  value and only REPORT it clamped (inferred, not established). Both write orders applied on record: tlower first for the down move at 15:22:52 (`TLOW 2E-4`, `TUPP 4E-4`, stored 9E-4 and 1.1E-3), tupper first at 15:23:27. The search modes read tupper 3.00E-09 under INNer and OUTer for a stored 2.00E-09 (part 3, 2026-12-10).
+  The driver judges a single limit against the stored partner (refused, nothing sent, when the upper limit would not stay above the lower one), and chooses the write order of a pair from the stored pair; for search a pair that needs tlower first is refused (never observed).
+- **Advanced measurement `reach`** (one unit): `MEASure ON` (09:27:53.895) then `MEASure:MODE ADVanced` (09:27:54.203, read ADVanced), and back `MEASure:MODE SIMPle` (09:28:17.138) then `MEASure OFF` (09:28:17.446, read SIMPle after). Each second step was sent from exactly the state the first
+  step leaves (ON with SIMPle): the same pair at 2026-12-09 13:37:32 and 13:37:41, 13:57:01 and 13:57:03; `MEASure ON` alone from SIMPle and `MEASure OFF` at 15:15:50 and 15:15:51; `MEASure:MODE ADVanced` and `SIMPle` with measurement OFF at 15:15:16. The 2026-12-10 lines use the long forms, the 2026-12-09 lines the short ones (`MEAS ON`, `MEAS:MODE`); the strongest leave evidence is 2026-12-09 12:53:51.869 (`MEAS:MODE SIMPle` with `MEAS?` ON and `MODE?` ADVanced read at 12:53:29) and 12:53:52.185 (`MEAS OFF` after `MODE?` SIMPle at 12:53:51.878); measurement was read OFF at 15:15:05.511 before the 15:15:16.791 `MODE SIMPle`;
+  the reads are `:MEAS?` and `:MEAS:MODE?`. `MEASure ON` with the mode ADVanced and measurement OFF was never sent.

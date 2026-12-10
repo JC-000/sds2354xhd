@@ -260,10 +260,17 @@ self-calibration status query `:SYSTem:SELFCal?` were never exercised on this un
   it, and known-hang setters stay refused even then.
 - **A setter is also sent only in the state it was observed in** (round 39). Every gate that depends on instrument state reads that state itself
   immediately before (after the call's own on/off writes where the call makes them), fails closed and sends nothing when it refuses; a refusal
-  that can only come after some writes says exactly what was already written. The states: decode ON and that bus ON for decode protocol, format and
+  that can only come after some writes says exactly what was already written, in order (every write: the type, the source, the limit, the hold-off mode), and every read that can decide a refusal is made before the first write of the call, the
+  type write included (round 45: the trigger limit, hold-off mode, partner sources and stored partner limit; the search partner limit when the call has no switch-on or mode change before it). The states: decode ON and that bus ON for decode protocol, format and
   settings; search ON for the search mode and its settings; counter ON in mode TOTalizer for the totalizer fields and the bare reset; measurement OFF for
-  the measurement-setup rows; strategy MANual for base and top; filter type LPASs for `LFRequency` and BPASs for `HFRequency`; operation already ADD for
-  the F2-F4 operation write; channel C1 for pattern and delay levels; the SPI type selected and DLENgth 8 for the SPI data trigger (read before any write and again before the data; three lists only); decode ON, bus 1 ON and CAN selected for the CAN signal type. docs/protocol-notes.md, "States the setters were observed in", lists the evidence.
+  the measurement-setup rows; strategy MANual for base and top; filter type LPASs for `LFRequency` and BPASs for `HFRequency`; the function ON for every math setting, the operation read as ADD for `invert`, `position`, `scale`, `source2` and `label` (F1; F2-F4 `position` and `source2`) and for `source1` (ADD or FFT on F1,
+  ADD on F2-F4), the operation read as the field's own for an operation-specific math field; the hold-off mode read as EVENts for `hldevent` and TIME for `hldtime`, and the limit mode read as one the time
+  limit was seen applied under (trigger interval, runt, setup/hold, qualified, pattern, delay; search modes): a `holdoff` or `limit` in the call itself that does not fit the field refuses the call before
+  anything is written, the unit's own state is read right before sending; `SEARch:COPY FROMtrigger` only with search ON, mode EDGE, trigger EDGE, the trigger source equal to the search source and both
+  slopes RISing (read right before it goes out); the stored partner limit for a time limit under INNer or OUTer (a single `tupper` or `tlower`, and `tupper` against the stored `tlower` when both are given for a search mode: the unit clamped an upper limit
+  below the stored lower one, observed on the interval trigger; with both in one interval call the stored pair decides the write order); the advanced item setters (items, statistics, reset, style) only with measurement ON and mode ADVanced (both read first), and `reach` only from the
+  states its steps were observed in (read first, nothing sent otherwise): `enter` from OFF+SIMPle (both steps) and ON+SIMPle (the mode step only), `leave` from ON+ADVanced (both steps), ON+SIMPle (the OFF step only) and OFF+ADVanced (the mode step only), the other combinations
+  already there or refused; for the interval, runt and dropout triggers the source is written and read back before the level, and before a limit or hold-off write of the same call; channel C1 for pattern and delay levels; the SPI type selected and DLENgth 8 for the SPI data trigger (read before any write and again before the data; a list of eight 0/1/X values only); decode ON, that bus ON and CAN selected for the CAN signal type (bus 1 or bus 2; bus 2 does not need bus 1 on). docs/protocol-notes.md, "States the setters were observed in", lists the evidence.
 - **Second event (measured):** setting a 20-value X/L/H list, `:TRIGger:PATTern:INPut`, on a unit with four
   channels and no logic probe was followed by USB bulk-OUT write timeouts on every later command for a long period,
   while the front panel stayed responsive (see docs/protocol-notes.md; not a confirmed total hang). Only `:TRIGger:PATTern:INPut` was sent in that event;
@@ -445,7 +452,7 @@ because of them. Two (`ese`, `wav`) make the next sync or the next waveform read
     included, keeps the entry. The report says "no longer reads stopped", not "running": in the dead-acquisition state this unit read
     `Auto` (and `Arm` after a stop and run) with nothing acquired, and whether it is really acquiring is what `acquiring` says.
     Measured on 2026-12-08 with open inputs (docs/protocol-notes.md, "`:TRIG:STAT?` vocabulary"): `Auto`, `Stop`, `Ready`, `Arm`, `FStop`;
-    `Trig'd` and `Roll` were not seen. `Stop` and `FStop` (after a forced trigger) are stopped statuses and keep the entry, as designed; the
+    `Trig'd` and `Roll` were not seen then (both were seen on 2026-12-09: `Trig'd` with a real signal, `Roll` in ROLL mode). `Stop` and `FStop` (after a forced trigger) are stopped statuses and keep the entry, as designed; the
     panel Normal and Single keys re-arm a stopped unit (`Ready`), which drops the entry at the next status read;
   - on an explicit `run` once it is confirmed (never before), and on an explicit `stop`, `single` or `stop_first` through the driver,
     the raw path's `:TRIG:RUN` / `:TRIG:STOP` included, and on `force_trigger()` and a SINGle or FTRIG mode set through

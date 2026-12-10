@@ -115,6 +115,8 @@ _GENERIC[(("FUNCTION", "1"), ("FFT", ""), ("AUTOSET", ""))] = (["FUNCtion1", "FF
 # observed 2026-12-09 16:27-16:38 (CAN selected, decode ON): `:DECode:BUS1:CAN:SIGNal?` answers CANH (the found value); CANH and CANL are accepted
 # (the options come from the spec table, anything else answers -224)
 _GENERIC[(("DECODE", ""), ("BUS", "1"), ("CAN", ""), ("SIGNAL", ""))] = (["DECode", "BUS1", "CAN", "SIGNal"], "CANH")
+# observed 2026-12-10: `SEARch:COPY FROMtrigger` accepted (write-only: the command has no query form in the fake either); the options come from the spec table
+_GENERIC[(("SEARCH", ""), ("COPY", ""))] = (["SEARch", "COPY"], "FROMtrigger")
 _OPTIONS[("DECODE", "LIST")] = ("OFF", "D1", "D2")  # the list view reads back `D1` (observed 2026-12-09 13:38:34), not just ON/OFF
 
 
@@ -268,6 +270,7 @@ class FakeScope(Transport):
         self.page_cap = page_cap  # quirk: never return more than this per DATA?
         self.byte_order_command = byte_order_command  # :WAV:BYT is EN11G only
         self.errors: list[str] = []
+        self._src_levels: dict = {}  # (names, source) -> level written while that source was selected (interval, runt, dropout)
         self.esr = 0
         self.png = make_png()
         self.log: list[tuple[str, float | None]] = []
@@ -904,7 +907,9 @@ class FakeScope(Transport):
         if hit is None:  # a numbered item the matrix only sampled (P3 when P1, P2 and P12 were asked)
             for key, (mn, default) in _GENERIC.items():
                 if len(key) == len(norm) and all(kn == cn or (len(cn) >= 3 and kn.startswith(cn)) for (kn, _), (cn, _) in zip(key, norm)):
-                    hit = key, default
+                    # TEST FIXTURE, not an observation: an item number nobody sampled borrows the default of a sampled item but keeps its OWN state (R43-13: the digits of
+                    # the command are part of the key, so P5 no longer shares its value with P12)
+                    hit = tuple((kn, cd) for (kn, _), (_, cd) in zip(key, norm)), default
                     break
         if hit is None:
             return NotImplemented
@@ -924,7 +929,23 @@ class FakeScope(Transport):
             src, _, val = args.partition(",")
             self.levels[src.strip().upper()] = parse_float(val)
             return None
+        per_source = len(names) == 3 and names[0] == "TRIGGER" and names[1] in ("INTERVAL", "RUNT", "DROPOUT") and names[2] in ("LEVEL", "HLEVEL", "LLEVEL")
+        if per_source:
+            # observed 2026-12-10 (live check): the level of the interval, runt and dropout triggers belongs to the SELECTED SOURCE (C3 read its own 0 / 0.0 and -0.05 while C1
+            # kept 0.3 or 0.6 and -0.4); a level written while another source was selected stays on that source. Modelled for those three types and these level fields only.
+            src_now = self._gen_value("TRIGGER", names[1], "SOURCE").strip().upper()
+            if is_query:
+                return self._src_levels.get((names, src_now), default).encode() + b"\n"
         if is_query:
+            if names == ("TRIGGER", "INTERVAL", "TUPPER") and self._gen_value("TRIGGER", "INTERVAL", "LIMIT").upper().startswith("INN"):
+                # REPORT-ONLY clamp. Observed 2026-12-10 11:26 (live check): `TUPPer 5E-5` under INNer with the stored tlower 1E-4 read back 1.01E-4. NOT observed: whether the unit
+                # stores the raw value (2026-12-09 15:23:27: tlower 2E-3 stored, `TUPP 1.1E-3` then `TLOW 9E-4` read back tupper 1.10E-03, which is what a raw store with a
+                # report-only clamp gives, and not what a permanent clamp gives). So the raw value is kept and only the answer is clamped: max(raw, 1.01 x tlower) where the raw
+                # value is not above the stored lower limit. The factor 1.01 is a FIXTURE fitted to the one observation.
+                raw = parse_float(self.generic.get(key, default))
+                tl = parse_float(self._gen_value("TRIGGER", "INTERVAL", "TLOWER"))
+                if raw <= tl:
+                    return _f(tl * 1.01).encode() + b"\n"
             return self.generic.get(key, default).encode() + b"\n"
         a = args.strip()
         try:
@@ -932,6 +953,11 @@ class FakeScope(Transport):
                 a = choose(a, _OPTIONS[names], "value")
             elif re.fullmatch(r"[-+]?\d\.\d+E[-+]\d+", default):
                 a = _f(parse_float(a))
+                if names[-1].endswith("THRESHOLD") and names[0] == "DECODE" and not is_query:
+                    # observed 2026-12-10 (decode bus 2, every channel at 1 V/div): thresholds are stored in steps of 1/60 V (0.41 reads 0.417, 0.71 reads 0.717,
+                    # 0.11 reads 0.117); applied here to every DECODE `*THRESHOLD` field on both buses and at any V/div (a test fixture beyond what was observed; the
+                    # cause is not established). Trigger thresholds stay exact: none was ever seen off the step
+                    a = _f(round(parse_float(a) * 60) / 60)
             elif default in ("ON", "OFF"):
                 if a.upper() not in ("ON", "OFF", "1", "0"):
                     raise ValueError
@@ -960,6 +986,35 @@ class FakeScope(Transport):
             if lim.upper().startswith("OUT") and not getattr(self, "_pulse_tupper_first", False):
                 return None  # observed 2026-12-09 13:57:04: under OUTer 1.0E-04 was accepted without error and read back 2.00E-09
                 # (applied at 15:22:06 when the upper limit had been set first)
+        if names == ("SEARCH", "COPY"):
+            # observed 2026-12-10 (search ON, mode EDGE, trigger EDGE C1 1.65 V): `SEARch:COPY FROMtrigger` changed the search EDGE level (0 to 1.65, the trigger
+            # level); source, slope and the trigger fields stayed. The other copy values were never sent (no model).
+            if a.strip().upper().startswith("FROM"):
+                tl = _f(float(self.state["TRIGger:EDGE:LEVel"]))
+                for k in [k for k in _GENERIC if tuple(x for x, _ in k) == ("SEARCH", "EDGE", "LEVEL")]:
+                    self.generic[k] = tl
+            return None
+        if names[0] == "SEARCH" and len(names) == 3 and names[1] in ("SLOPE", "RUNT") and names[2] == "LLEVEL":
+            # observed 2026-12-10 (SLOPe, both levels 0): LLEVel 0.3 left HLEVel at 0.3 (a lower level raised above the upper one drags it); with a lower level
+            # below the upper (RUNT -0.3) nothing moved. Applied to RUNT too as a TEST FIXTURE (the drag was seen in SLOPe).
+            for k in [k for k in _GENERIC if tuple(x for x, _ in k) == ("SEARCH", names[1], "HLEVEL")]:
+                if parse_float(a) > parse_float(self.generic.get(k, _GENERIC[k][1])):
+                    self.generic[k] = a
+        if names[0] == "FUNCTION":
+            # observed 2026-12-10 (F1 to F4, function ON): SCALe 2E5 accepted and read back unchanged (5E4 applied; the 1E5 boundary is a TEST FIXTURE),
+            # AVERage:NUM 8 answered -224 (4 and 16 applied), DIFF:DX 5 and 2 accepted and read back unchanged, LABel:TEXT FA (unquoted) answered -200
+            if names[1:] == ("SCALE",) and parse_float(a) > 1e5 * (1 + 1e-9):
+                return None
+            if names[1:] == ("AVERAGE", "NUM") and a.strip() == "8":
+                self.push_error(-224, "Illegal parameter value")
+                return None
+            if names[1:] == ("DIFF", "DX"):
+                return None
+            if names[1:] == ("LABEL", "TEXT") and not a.strip().startswith('"'):
+                self.push_error(-200, "Execution error")
+                return None
+        if per_source:
+            self._src_levels[(names, self._gen_value("TRIGGER", names[1], "SOURCE").strip().upper())] = a
         if names == ("TRIGGER", "PULSE", "TUPPER"):
             self._pulse_tupper_first = True
         if names == ("TRIGGER", "PULSE", "LIMIT"):
@@ -975,7 +1030,8 @@ class FakeScope(Transport):
 
     # type-specific trigger setters (2026-12-09 15:11-15:47): hstart (and slope nreject) applied whatever the type
     _TRIGGER_ANY_TYPE = {("PULSE", "HSTART"), ("SLOPE", "HSTART"), ("NEDGE", "HSTART"), ("SLOPE", "NREJECT")}
-    _PARTNERS = {("QUALIFIED", "ESOURCE"): "QSOURCE", ("QUALIFIED", "QSOURCE"): "ESOURCE",
+    # qualified: only an ESOURCE equal to QSOURCE is ignored (2026-12-10: QSOURCE C3 over ESOURCE C3 applied); setup/hold: both directions as in 2026-12-09
+    _PARTNERS = {("QUALIFIED", "ESOURCE"): "QSOURCE",
                  ("SHOLD", "DSOURCE"): "CSOURCE", ("SHOLD", "CSOURCE"): "DSOURCE"}
 
     def _trigger_quirk(self, names, a: str) -> bool:
@@ -993,6 +1049,10 @@ class FakeScope(Transport):
             lim = self._gen_value("TRIGGER", grp, "LIMIT").upper()
             if (field == "TLOWER" and lim.startswith("LESS")) or (field == "TUPPER" and lim.startswith("GREAT")):
                 return True  # observed 15:43:38 (qualified tlower, LESSthan) and 15:13:34 (pattern tupper, GREATerthan)
+        if grp in ("RUNT", "SHOLD") and field == "TLOWER" and self._gen_value("TRIGGER", grp, "LIMIT").upper().startswith("LESS"):
+            return True  # observed 2026-12-10: runt and setup/hold tlower under LESSthan accepted without error, read back unchanged
+        if (grp, field) == ("UART", "TXTHRESHOLD") and parse_float(a) > 5.6 + 1e-9:
+            return True  # observed 2026-12-10: 5.9 accepted, read back 5.60 (5.0 applied); the 5.6 boundary is a TEST FIXTURE, only 5.9 was observed
         return False
 
     @staticmethod

@@ -440,7 +440,7 @@ SPECS: dict[str, tuple[str, tuple[tuple[str, str, str, str, str], ...]]] = {
         ('tlower', 'TLOWer', 'f', '', ''),
     )),
     'function': ('FUNCtion{n}', (
-        ('average_num', 'AVERage:NUM', 't', '', ''),
+        ('average_num', 'AVERage:NUM', 'i', '', ''),
         ('diff_dx', 'DIFF:DX', 'i', '', ''),
         ('eres_bits', 'ERES:BITS', 't', '', ''),
         ('fft_autoset', 'FFT:AUToset', 'e', 'SPAN|PEAK|NORMal', 'w'),

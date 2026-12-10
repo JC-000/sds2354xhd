@@ -136,6 +136,13 @@ def test_two_source_triggers_refuse_a_source_equal_to_its_partner_before_sending
     assert fake.writes() == []
     s.trigger_config(type=gtype, settings={a: "C2", b: "C1"})  # distinct: fine
     n = len(fake.writes())
+    if gtype == "QUALified":
+        # 2026-12-10: the qualifier source may be set equal to the edge source (applied, once); only the edge source equal to its partner is ignored
+        out = s.trigger_config(settings={b: "C2"})
+        assert out["settings"][b] == "C2" and out["applied"] is True
+        with pytest.raises(ScopeError, match="equals the partner source"):
+            s.trigger_config(settings={a: "C2"})  # an edge source write ending equal to the qualifier source is refused, as before
+        return
     with pytest.raises(ScopeError, match="equals the partner source"):
         s.trigger_config(settings={b: "C2"})  # one key given, equal to the stored partner: read, refused, nothing sent
     assert len(fake.writes()) == n
@@ -167,11 +174,14 @@ def test_qualified_tlower_is_refused_under_less_than_and_sent_under_greater_than
     assert out["applied"] is True and out["settings"]["tlower"] == pytest.approx(5e-7)
 
 
-def test_qualified_tlower_in_the_same_call_as_a_refused_limit_says_what_was_sent():
+def test_qualified_tlower_in_the_same_call_as_a_refused_limit_is_refused_before_anything_is_sent():
+    # R43-4: the call's own limit already decides the refusal, so the limit is not written first
     fake, s = mk()
     s.trigger_config(type="QUALified")
-    with pytest.raises(NotAllowed, match="limit write WAS sent"):
+    n = len(fake.writes())
+    with pytest.raises(NotAllowed, match="Nothing was sent"):
         s.trigger_config(settings={"limit": "INNer", "tlower": 5e-7})
+    assert len(fake.writes()) == n
 
 
 def test_delay_time_limits_follow_the_limit_mode_actually_read():

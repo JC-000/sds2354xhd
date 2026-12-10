@@ -60,9 +60,10 @@ def test_r42_4_the_spi_data_gate_wording_is_the_same_everywhere_and_says_what_th
         assert "reads DLENgth before any write and again" not in (ROOT / rel).read_text()
 
 
-def test_r42_5_protocol_notes_names_the_three_lists_not_eight_values():
+def test_r42_5_protocol_notes_says_any_list_of_eight_values_since_the_1210_sweep():
     text = (ROOT / "docs/protocol-notes.md").read_text()
-    assert "eight values only" not in text and "only the three lists `1,0,1,0,0,1,0,1`" in text
+    assert "eight values only" not in text and "only the three lists" not in text
+    assert "any list of eight 0/1/X values" in text and "List index 0 is the first bit on the wire" in text
 
 
 def test_r42_6_the_short_form_rule_in_the_fake_is_labelled_a_fixture_not_an_observation():

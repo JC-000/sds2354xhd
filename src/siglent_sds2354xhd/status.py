@@ -68,6 +68,8 @@ CMDS: dict[str, tuple[str, str]] = {
     "advanced.config.other_types": ("unverified", "an item type other than the fifteen set on 2026-12-09 13:37 (for example OVSP, which was only read, or ALL): never set"),
     "advanced.config.source2": ("unverified", ":MEASure:ADVanced:P<n>:SOURce2: never sent"),
     "advanced.other_state": ("unverified", "an advanced-measurement or statistics setter with measurement off or the mode not ADVanced: never sent"),
+    "measure.reach": ("verified", "NARROW (one unit, 2026-12-10, live sweep): from measurement OFF and mode SIMPle (read first) `:MEASure ON` then `:MEASure:MODE ADVanced` (09:27:53-54, read back ON and ADVanced after the pair); and back from ON and ADVanced `:MEASure:MODE SIMPle` then `:MEASure OFF` (09:28:17, read back OFF and SIMPle after the pair); unit alive, error queue empty. The tool reads each step back before the next (the run read once after each pair; `:MEAS?` and `:MEAS:MODE?` were both read before and after). `:MEASure ON` in mode SIMPle alone was also seen 2026-12-09 15:15:50 (gate test). Each SECOND step was also sent from exactly the state the first step leaves: `:MEASure:MODE ADVanced` with measurement ON and mode SIMPle (09:27:54.203, and 2026-12-09 13:37:32, 13:57:01), `:MEASure OFF` with measurement ON and mode SIMPle (09:28:17.446, 13:37:41, 13:57:03, 15:15:51), and `:MEASure:MODE SIMPle` with measurement OFF and mode ADVanced (15:15:16.791). So the tool sends, after reading the state: ENTER from OFF+SIMPle both steps, from ON+SIMPle only the mode step (ON+ADVanced: already there, nothing sent); LEAVE from ON+ADVanced both steps, from ON+SIMPle only the OFF step, from OFF+ADVanced only the mode step (OFF+SIMPle: already there). Statistics were not read or set in the run"),
+    "measure.reach.other_state": ("unverified", "entering the advanced measurement state from measurement OFF with mode ADVanced (`:MEASure ON` was only ever sent with mode SIMPle), either direction with a mode that does not read SIMPle or ADVanced, the other order (mode first when measurement is OFF and the mode SIMPle), or any other step: never sent"),
     "advanced.statistics": ("verified", ":MEASure:ADVanced:STATistics ON, OFF and :STATistics:RESet (one unit, 2026-12-09 12:53, measurement ON, mode ADVanced, statistics ON before the reset): each read back or followed by a count, unit alive, error queue empty"),
     "advanced.statistics.reset_when_off": ("unverified", ":MEASure:ADVanced:STATistics:RESet with statistics off, or in the same call as a statistics switch: never sent (observed only with statistics already ON for a while)"),
     # cursor setters: observed in `MANual,X` only (one unit, 2026-12-09 13:22:40)
@@ -227,7 +229,7 @@ DOC_HEADER = """# Setter status (generated)
 Generated from `src/siglent_sds2354xhd/status.py` (`python -m siglent_sds2354xhd.status > docs/surface-status.md`);
 a test keeps it in step. **verified**: sent live on this unit, read back, health check passed. **verified_same_value**: verified only by
 writing back the value the setting already had; other values are accepted, but the result's read-back / `applied` flag is the safety net and the
-first use of a new value carries a caution. `(index 1 only)`: decode bus 1 / math F1 only. **unverified**:
+first use of a new value carries a caution. `(index 1 only)`, `(index 1,2 only)`, `(index 1,2,3,4 only)`: only the listed decode buses / math functions (the others were never sent). **unverified**:
 implemented from the programming guide, refused by every tool and raw path until verified. **known-hang**:
 hung the instrument, or is the same setter as one that did (see the note); never sent.
 
@@ -518,7 +520,7 @@ _sweep("trigger.flexray", {"baud", "condition", "frame_compare", "frame_cycle", 
        "frame_cycle 5, frame_id 5, threshold 1.0 and 4.10 numerically; source C1 and C2")
 _observed("trigger.flexray", "baud", "5Mbps", "10Mbps")
 _observed("trigger.flexray", "condition", "TSS", "FRAMe")
-_observed("trigger.flexray", "frame_compare", "ANY", "EQUal")
+_observed("trigger.flexray", "frame_compare", "ANY", "EQUAL")  # the text sent was `EQUAL` (the unit reads back `EQUal`)
 _observed("trigger.flexray", "frame_repetition", "1", "2")
 _sweep("trigger.canfd", {"bauddata", "baudnominal", "condition", "dat2", "data", "ftype", "id", "idlength", "source", "threshold"},
        "verified (one unit, 2026-12-09 15:46:01-15:46:14, CANFd selected, each read back); enum-like fields allow only what was set: bauddata `5Mbps` and `10Mbps`, "
@@ -614,9 +616,8 @@ _sweep("search.edge", {"source", "slope", "level"}, _search_note + ". slope: RIS
 _observed("search.edge", "slope", "RISing", "FALLing")
 for _g, _ks in (("search.slope", {"source", "hlevel", "llevel", "limit", "tupper", "tlower"}), ("search.pulse", {"source", "level", "limit", "tupper", "tlower"}),
                 ("search.interval", {"source", "level", "limit", "tupper", "tlower"}), ("search.runt", {"source", "hlevel", "llevel", "limit", "tupper", "tlower"})):
-    _sweep(_g, _ks, _search_note + ". limit: LESSthan and GREATerthan only; the time limits tupper and tlower were set and applied under limit LESSthan "
-           "only, and are refused under any other limit (search.time_limit.other_limit)")
-    _observed(_g, "limit", "LESSthan", "GREATerthan")
+    _sweep(_g, _ks, _search_note + ". The limit and the time limits tupper and tlower have their own notes (2026-12-10 widened them; search.time_limit.other_limit)")
+    _observed(_g, "limit", "LESSthan", "GREATerthan")  # widened below (2026-12-10)
 for _g, _k in (("search.slope", "slope"), ("search.interval", "slope"), ("search.pulse", "polarity"), ("search.runt", "polarity")):
     _sweep(_g, {_k}, "verified (one unit, 2026-12-09 15:32:25-15:33:01) but the unit READS BACK THE OPPOSITE of the value written (RISing reads FALLing, POSitive reads "
                      "NEGative, and the reverse; checked repeatedly, not a toggle or a lag; the EDGE slope is not inverted; cause unknown): the tool maps the read-back "
@@ -804,20 +805,320 @@ NOTES[("decode.can", "signal")] = ("verified, CANH and CANL (one unit, 2026-12-0
                                    "undefined header)")
 
 # SPI data trigger (`:TRIGger:SPI:DATA`, 16:27-16:38, trigger type SPI selected, DLENgth 8, TTYPe MOSI/MISO, 10 kbit/s mode 0 MSB first, MOSI 0xA5):
-# the unit takes one 0, 1 or X per bit, comma separated, in wire order (MSB first for 0xA5). Exactly three lists were accepted (the probe log): `1,0,1,0,0,1,0,1`
+# the unit takes one 0, 1 or X per bit, comma separated, in wire order (MSB first for 0xA5). 2026-12-09 three lists were accepted: `1,0,1,0,0,1,0,1`
 # (fired on MOSI 0xA5, not with TTYPe MISO), `1,1,1,1,1,1,1,1` (did not fire) and `X,X,X,X,X,X,X,X` (accepted, not fire-tested). Refused by the unit: `1`, `X`,
-# `0,1`, `1,1`, `1,X` (-200), `10100101`, `165`, `0xA5`, `A5`, `7,1`, `8,1`, `2,0` (-224). There is no read-back (`DATA?` gets no reply and no error), so a numeric or
-# per-bit range cannot be extended from it (the same rule as the mask margins): ONLY these three lists are sent; the owner widens it from a live run.
+# `0,1`, `1,1`, `1,X` (-200), `10100101`, `165`, `0xA5`, `A5`, `7,1`, `8,1`, `2,0` (-224). There is no read-back (`DATA?` gets no reply and no error).
+# 2026-12-10 a live sweep (22 pattern sets, 91 bytes, see the NOTES row) showed every list of eight 0/1/X values firing on its match byte only, so any such
+# list is sent (list index 0 = first bit on the wire); a list of another length is still refused.
 VERIFIED["trigger.spi"].add("data")
 CMDS["trigger.spi.data.other_state"] = ("unverified", ":TRIGger:SPI:DATA with the trigger type not SPI, or DLENgth not 8, read before any write of the call and again just before the "
-                                        "data is sent (and a dlength of the same call other than 8, or a type selected in the same call without dlength 8): never sent (the three "
-                                        "lists were observed with the SPI type selected and DLENgth 8; with another type every setter of the type answered -200)")
-BIT_LISTS_OBSERVED: dict[tuple[str, str], tuple[str, ...]] = {("trigger.spi", "data"): ("1,0,1,0,0,1,0,1", "1,1,1,1,1,1,1,1", "X,X,X,X,X,X,X,X")}
-NOTES[("trigger.spi", "data")] = ("verified for exactly three lists, each sent as comma separated values in wire order: `1,0,1,0,0,1,0,1`, `1,1,1,1,1,1,1,1` and `X,X,X,X,X,X,X,X`, with the "
-                                  "trigger type SPI selected and DLENgth 8 (one unit, 2026-12-09 16:27-16:38): the first fired on MOSI 0xA5 and not on TTYPe MISO, the second did not "
-                                  "fire, the third was accepted (not fire-tested). Any other list is refused (the unit refused a single value, `0,1`, `1,1`, `1,X`, and the forms "
-                                  "`10100101`, `165`, `0xA5`, `A5`, `7,1`, `8,1`, `2,0`; no other length was accepted). There is NO read-back (`DATA?` gets no reply and no "
+                                        "data is sent (and a dlength of the same call other than 8, or a type selected in the same call without dlength 8): never sent (the lists "
+                                        "were observed with the SPI type selected and DLENgth 8; with another type every setter of the type answered -200)")
+BIT_LIST_LENGTH: dict[tuple[str, str], int] = {("trigger.spi", "data"): 8}  # a list of exactly this many values, each 0, 1 or X
+NOTES[("trigger.spi", "data")] = ("verified for any list of eight values, each 0, 1 or X, comma separated, with the trigger type SPI selected and DLENgth 8. 2026-12-09 16:27-16:38: "
+                                  "`1,0,1,0,0,1,0,1` fired on MOSI 0xA5 and not on TTYPe MISO, `1,1,1,1,1,1,1,1` did not fire, `X,X,X,X,X,X,X,X` was accepted. 2026-12-10 "
+                                  "(live SPI sweep, 22 pattern sets, 91 bytes sent, each pattern fired only on its match byte, error queue empty after every set): twelve fixed patterns, six fully specified "
+                                  "(`0,0,0,0,0,0,0,0`, `0,1,0,1,1,0,1,0`, `1,1,1,1,0,0,0,0`, `0,0,0,0,1,1,1,1`, `1,0,0,0,0,0,0,1`, `0,0,1,1,1,1,0,0`) and six with X (`1,X,X,X,X,X,X,X`, "
+                                  "`X,X,X,X,X,X,X,1`, `1,X,0,X,0,X,0,X`, `X,1,X,0,X,1,X,0`, `1,0,1,0,X,X,X,X`, `X,X,X,X,0,1,0,1`), and ten random ones (seed 1210: five fully specified, five "
+                                  "with X). List index 0 is the FIRST bit on the wire (MSB first on that bus: `1,1,1,1,0,0,0,0` fired on 0xF0, not on 0x0F). The tool "
+                                  "always sends upper-case X (lower-case input is normalised; the unit also took `1,x,0,x,0,x,0,x`, but that is not what is sent). Any other length "
+                                  "is refused (the unit refused a single value, `0,1`, `1,1`, `1,X`, and the forms `10100101`, `165`, `0xA5`, `A5`, `7,1`, `8,1`, `2,0`; no other "
+                                  "length was accepted). There is NO read-back (`DATA?` gets no reply and no "
                                   "error), so `applied` is None. Gate: the tool refuses before any write when the call gives a dlength other than 8, selects the SPI type without dlength 8, or (type already SPI, no dlength in the call) the unit reads DLENgth other than 8; it reads the type and DLENgth again just before the data, and a refusal at that point says what the call already sent")
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# 2026-12-10 live sweep, part 1 (one unit; probes C1..C4 on idle ESP32 pins; each field set to ONE new value, read back, the found value written back;
+# every set followed by an error-queue read and a liveness query: error queue empty, nothing hung). Trigger setters that had been verified by a
+# same-value write only now carry a new value. State of each observation: the trigger type SELECTED (the tool selects it first), the limit mode and
+# the hold-off mode as listed per row. Evidence file: live-probe-results-1210.md, part 1.
+# ----------------------------------------------------------------------------------------------------------------------
+HOLD_MODES = ("OFF", "EVENts", "TIME")
+
+# Hold-off fields seen applied only after the hold-off mode was set to the matching mode (found OFF, EVENts or TIME written first; not tried in
+# another mode): (group, key) -> hold-off modes under which the field was observed applied
+HOLDOFF_OBSERVED: dict[tuple[str, str], tuple[str, ...]] = {}
+for _g in ("trigger.window", "trigger.interval", "trigger.dropout", "trigger.runt", "trigger.nedge"):
+    HOLDOFF_OBSERVED[(_g, "hldevent")] = ("EVENts",)
+    HOLDOFF_OBSERVED[(_g, "hldtime")] = ("TIME",)
+
+# Time limits observed applied (2026-12-10, interval/runt/shold tupper and interval tlower; 2026-12-09 runt and shold tlower under GREATerthan);
+# the lower limit of runt, qualified and setup/hold was ACCEPTED BUT UNCHANGED under LESSthan (2026-12-10: 1.000E-07 sent, 2.00E-09 read back)
+TIME_LIMIT_OBSERVED.update({
+    ("trigger.interval", "tupper"): ("INNer",), ("trigger.interval", "tlower"): ("INNer",),
+    ("trigger.runt", "tupper"): ("LESSthan",), ("trigger.runt", "tlower"): ("GREATerthan",),
+    ("trigger.shold", "tupper"): ("LESSthan",), ("trigger.shold", "tlower"): ("GREATerthan",),
+})
+
+# The qualified trigger: an EDGE source equal to the qualifier source is accepted without error and ignored (2026-12-09 15:43:36, and 2026-12-10: ESource C1
+# restore ignored while QSource read C1), but the QUALIFIER source set equal to the edge source applied (2026-12-10: QSource C3 over ESource C3 read back C3).
+# So only a write of the key named here is refused when it would equal its partner; the other key of the pair may equal it.
+PARTNER_ONE_WAY: dict[str, str] = {"trigger.qualified": "esource"}
+
+_STATE_1210 = "(one unit, 2026-12-10, {t} selected, each new value read back, the found value written back, error queue empty, unit alive)"
+_HOLD_1210 = ("; the hold-off mode was set first (EVENts for the event count, TIME for the time, found OFF) and put back, so the tool sends it only with the "
+              "hold-off mode read as that mode just before (trigger.holdoff.other_mode)")
+_SRC_1210 = "; C3 set (found C1) and C1 written back, other channels that are on by extension (never sent)"
+_THR_1210 = ("; the new threshold was already a multiple of 1/60 V and read back exactly: no TRIGGER threshold was seen stored off that step (only DECODE thresholds were, at 1 V/div), "
+             "so the tool compares a trigger threshold exactly and a read-back that differs is reported as it is")
+# group -> key -> what was set (new value and found value)
+_NEW_1210: dict[str, dict[str, str]] = {
+    "trigger.video": {"lcnt": "301 (found 300)", "level": "-1.2 V (found -1.5)", "line": "2 (found 1)", "source": "C3 (found C1)" + _SRC_1210},
+    "trigger.window": {"hldevent": "2 (found 1)" + _HOLD_1210, "hldtime": "1e-6 (found 8e-8)" + _HOLD_1210, "hlevel": "0.3833 V (found 0.0833)",
+                       "llevel": "-0.2833 V (found 0.0167)", "source": "C3 (found C1)" + _SRC_1210},
+    "trigger.interval": {"hldevent": "2 (found 1)" + _HOLD_1210, "hldtime": "1e-6 (found 8e-8)" + _HOLD_1210, "level": "0.3 V (found 0)",
+                         "source": "C3 (found C1)" + _SRC_1210, "tupper": "2e-3 (found 1.1e-3) under limit INNer", "tlower": "1e-7 (found 9e-4) under limit INNer"},
+    "trigger.dropout": {"hldevent": "2 (found 1)" + _HOLD_1210, "hldtime": "1e-6 (found 8e-8)" + _HOLD_1210, "level": "0.3 V (found 0)",
+                        "source": "C3 (found C1)" + _SRC_1210, "time": "3e-4 (found 2e-9)"},
+    "trigger.runt": {"hldevent": "2 (found 1)" + _HOLD_1210, "hldtime": "1e-6 (found 8e-8)" + _HOLD_1210, "hlevel": "0.3 V (found 0)", "llevel": "-0.35 V (found -0.05)",
+                     "source": "C3 (found C1)" + _SRC_1210, "tupper": "2e-3 (found 2e-9) under limit LESSthan"},
+    "trigger.qualified": {"elevel": "0.3 V (found 0)", "esource": "C3 (found C1, qualifier source C1)" + _SRC_1210, "qlevel": "0.3 V (found 0)",
+                          "qsource": "C3 (found C1)" + _SRC_1210, "tupper": "2e-3 (found 2e-9) under limit LESSthan", "type": "STATE_DLY,HIGH (found STATE_DLY,LOW)"},
+    "trigger.nedge": {"source": "C3 (found C1)" + _SRC_1210, "idle": "1e-6 (found 8e-9)", "edge": "2 (found 1)", "level": "0.3 V (found 0)",
+                      "hldtime": "1e-6 (found 8e-9)" + _HOLD_1210, "hldevent": "2 (found 1)" + _HOLD_1210},
+    "trigger.shold": {"csource": "C3 (found C1)" + _SRC_1210, "cthreshold": "0.3 V (found 0)" + _THR_1210, "dthreshold": "0.3 V (found 0)" + _THR_1210,
+                      "tupper": "2e-3 (found 2e-9) under limit LESSthan"},
+    "trigger.iic": {"address": "82 (found 81)", "dat2": "100 (found 256)", "data": "100 (found 256)", "dlength": "2 (found 12)",
+                    "sclsource": "C3 (found C1)" + _SRC_1210, "sclthreshold": "1.95 V (found 1.65)" + _THR_1210, "sdathreshold": "1.95 V (found 1.65)" + _THR_1210},
+    "trigger.spi": {"clkthreshold": "1.95 V (found 1.65)" + _THR_1210, "csthreshold": "1.95 V (found 1.65)" + _THR_1210, "cstype": "CS (found NCS)",
+                    "dlength": "16 (found 8)", "misothreshold": "1.95 V (found 1.65)" + _THR_1210, "mosithreshold": "1.95 V (found 1.65)" + _THR_1210,
+                    "ncsthreshold": "1.95 V (found 1.65)" + _THR_1210},
+    "trigger.uart": {"baud": "`9600` read back `9600bps` (found `19200bps`)", "data": "99 (found 98)", "dlength": "7 (found 8)",
+                     "rxsource": "C3 (found C1)" + _SRC_1210, "rxthreshold": "1.95 V (found 1.65)" + _THR_1210, "stop": "2 (found 1)"},
+    "trigger.lin": {"baud": "`9600bps` (found `19200bps`)", "dat2": "100 (found 256)", "data": "100 (found 256)", "error_dlength": "3 (found 4)", "error_id": "5 (found 0)",
+                    "id": "32 (found 17)", "source": "C3 (found C1)" + _SRC_1210, "threshold": "1.95 V (found 1.65)" + _THR_1210},
+    "trigger.can": {"baud": "`100kbps` (found `50kbps`)", "dat2": "100 (found 256)", "data": "100 (found 256)", "id": "292 (found 291)",
+                    "source": "C3 (found C1)" + _SRC_1210, "threshold": "1.95 V (found 1.65)" + _THR_1210},
+}
+for _g, _keys in _NEW_1210.items():
+    for _k, _what in _keys.items():
+        VERIFIED.setdefault(_g, set()).add(_k)
+        NOTES[(_g, _k)] = f"verified with a new value {_STATE_1210.format(t=_g.split('.')[1].upper())}: {_what}"
+# enum-like text fields: only the values that were set and read back
+_observed("trigger.spi", "cstype", "CS", "NCS")
+_observed("trigger.uart", "baud", "19200", "9600")  # the tool sends the bare number; the unit answers `9600bps`
+_observed("trigger.uart", "stop", "2", "1")
+_observed("trigger.lin", "baud", "9600bps", "19200bps")
+_observed("trigger.can", "baud", "100kbps", "50kbps")
+_observed("trigger.qualified", "type", "STATE_DLY,LOW", "STATE_DLY,HIGH")
+# the SPI clock source was not in the sweep: it stays a same-value write (NOTES keep the earlier text)
+
+NOTES[("trigger.runt", "tlower")] = ("verified under limit GREATerthan only (one unit, 2026-12-09 15:24:38, results file: 1E-6 read back, levels 5.0/1.0, trigger fired). "
+                                     "Under LESSthan 1.000E-07 was ACCEPTED WITHOUT ERROR AND NOT APPLIED (2026-12-10: read back 2.00E-09, unchanged, upper limit 2e-3 set before); "
+                                     "the tool reads the limit first and refuses the setter under any other limit (trigger.time_limit.other_limit)")
+NOTES[("trigger.shold", "tlower")] = ("verified under limit GREATerthan only (one unit, 2026-12-09 15:45:14: 5e-7 then 2e-9 read back). Under LESSthan 1.000E-07 was ACCEPTED "
+                                      "WITHOUT ERROR AND NOT APPLIED (2026-12-10: read back 2.00E-09, unchanged); the tool reads the limit first and refuses the setter under "
+                                      "any other limit (trigger.time_limit.other_limit)")
+NOTES[("trigger.qualified", "tlower")] = ("verified under limit GREATerthan only (one unit, 2026-12-09 15:43:49: 5e-7 then 2e-9 read back). Under LESSthan it was ACCEPTED "
+                                          "WITHOUT ERROR AND NOT APPLIED (2026-12-09 15:43:38 with 5e-7 and 2026-12-10 with 1e-7: read back 2.00E-09, unchanged); the tool reads "
+                                          "the limit first and refuses the setter under any other limit (trigger.time_limit.other_limit)")
+NOTES[("trigger.qualified", "tupper")] = NOTES[("trigger.qualified", "tupper")] + "; refused under any other limit (trigger.time_limit.other_limit)"
+NOTES[("trigger.qualified", "esource")] = ("verified with a new value (one unit, 2026-12-09 15:43:36 and 2026-12-10, QUALified selected): C2 and C3 set and read back. An edge "
+                                           "source EQUAL to the qualifier source is accepted without error and IGNORED (read back unchanged; 2026-12-10: `ESource C1` with "
+                                           "QSource C1 read back C3): the tool refuses that before sending. Other channels that are on by extension (never sent)")
+NOTES[("trigger.qualified", "qsource")] = ("verified with a new value (one unit, 2026-12-09 15:43:37 and 2026-12-10, QUALified selected): C2, C3 and C1 set and read back. The "
+                                           "qualifier source MAY be set equal to the edge source (2026-12-10: `QSource C3` over `ESource C3` read back C3, applied; and the hand restore `QSource C1` over `ESource C1` read back C1: two observations); "
+                                           "an edge source equal to it is ignored, see esource. Other channels that are on by extension (never sent)")
+NOTES[("trigger.uart", "txthreshold")] = ("verified with a new value (one unit, 2026-12-10, UART selected): 5.0 V applied (read back 5.00E+00, found 5.60E+00, 5.60 written back); "
+                                          "5.9 V was ACCEPTED WITHOUT ERROR AND NOT APPLIED (read back 5.60E+00, unchanged, rx threshold unchanged at 1.65): the unit applied 5.0 and "
+                                          "the found 5.6 and did not apply 5.9; the cause is not established. A value that reads back unchanged is reported as not applied"
+                                          + _THR_1210)
+# (group, key) -> the cause text of a "NOT applied" result, where the generic one ("the feature is off, or another mode is selected") is not what was observed
+NOT_APPLIED_NOTES: dict[tuple[str, str], str] = {
+    ("trigger.uart", "txthreshold"): "the UART trigger was selected; 5.9 V was accepted and left unchanged on 2026-12-10 (5.0 and the found 5.6 applied); the cause is not established",
+}
+CMDS["trigger.holdoff.other_mode"] = ("unverified", "hldevent of the window, interval, dropout, runt and nedge triggers with the hold-off mode not EVENts, and hldtime with "
+                                      "the hold-off mode not TIME (read just before, or read back after this call's own hold-off write): never sent (each was set after the "
+                                      "hold-off mode was set to the matching mode, 2026-12-10)")
+CMDS["trigger.time_limit.other_limit"] = ("unverified", "tlower/tupper of the interval, runt, qualified, setup/hold, pattern and delay triggers under a limit mode other than the "
+                                          "one the field was observed applied under (interval tlower and tupper: INNer; runt, setup/hold and qualified tlower: GREATerthan; "
+                                          "their tupper, and the delay and pattern fields as in their rows: LESSthan; the pattern trigger's tupper was never applied); the lower "
+                                          "limit of runt, qualified and setup/hold under LESSthan was accepted and NOT applied (2026-12-10): never sent")
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# 2026-12-10 live sweep, part 2: decode bus 2 (one unit; decode ON, bus 2 ON, that protocol selected on bus 2, bus 1 OFF; each field set to one new value,
+# read back, the found value written back; error queue empty and unit alive after every set). Evidence file: live-probe-results-1210.md, part 2.
+# ----------------------------------------------------------------------------------------------------------------------
+_DEC_BUS2_FIELDS: dict[str, tuple[str, ...]] = {
+    "decode.iic": ("rwbit", "sclsource", "sclthreshold", "sdasource", "sdathreshold"),
+    "decode.spi": ("bitorder", "clksource", "clkthreshold", "cssource", "csthreshold", "cstype", "dlength", "latchedge", "misosource", "misothreshold",
+                   "mosisource", "mosithreshold", "ncssource", "ncsthreshold"),
+    "decode.uart": ("baud", "bitorder", "dlength", "idle", "parity", "rxsource", "rxthreshold", "stop", "txsource", "txthreshold"),
+    "decode.can": ("baud", "signal", "source", "threshold"),
+    "decode.lin": ("baud", "source", "threshold"),
+    "decode.flexray": ("baud", "source", "threshold"),
+    "decode.canfd": ("bauddata", "source", "threshold"),  # baudnominal was NOT tried on bus 2
+    "decode.iis": ("annotate", "avariant", "bclksource", "bclkthreshold", "bitorder", "dlength", "dsource", "dthreshold", "latchedge", "lch", "sbit",
+                   "wssource", "wsthreshold"),
+    "decode.m1553": ("lthreshold", "source", "uthreshold"),
+    "decode.sent": ("source", "threshold", "format", "clock", "tolerance", "idle", "length", "crc", "ppulse"),
+    "decode.manchester": ("source", "threshold", "baud", "polarity", "idle", "ibits", "start", "ssize", "hsize", "tsize", "wsize", "dsize", "display", "bitorder"),
+}
+_DEC_BUS2 = ("; BUS 2 (one unit, 2026-12-10, decode ON, bus 2 ON, this protocol selected on bus 2, bus 1 OFF, each new value read back and the found value written "
+             "back, error queue empty, unit alive)")
+_DEC_BUS2_SRC = "; the source was set to C3 (found C1) and written back, other channels that are on by extension (never sent)"
+_DEC_BUS2_THR = ("; thresholds were set to 0.5, 0.71, 0.433, 0.3 or 0.11 V with every channel that was on at 1 V/div and read back within one storage step of about 1/60 V (the stored "
+                 "values of the found 0.41 V could not be written back: every restore read 0.417; the cause is not established). The tool compares a decode threshold read-back with "
+                 "that tolerance only while every channel that is on reads 1 V/div (read when a difference needs it), and reports both values")
+for _g, _keys in _DEC_BUS2_FIELDS.items():
+    VERIFIED_INDEX[_g] = {1, 2}
+    for _k in _keys:
+        _old = NOTES.get((_g, _k), "")
+        _old = (_old.replace("BUS 1 ONLY (bus 2 fields were never set)", "bus 1 (2026-12-09) and bus 2 (2026-12-10, below)")
+                    .replace("a threshold is quantised by the unit (0.41 reads 4.17E-01)", "a threshold was stored in steps of about 1/60 V (0.41 read back 0.417; "
+                             "the cause is not established)"))
+        if (_g, _k) == ("decode.can", "signal"):
+            _old = _old.replace("BUS 1 ONLY.", "Bus 1 (2026-12-09) and bus 2 (CANL set, CANH written back, 2026-12-10).")
+        NOTES[(_g, _k)] = _old + _DEC_BUS2 + (_DEC_BUS2_SRC if _k.endswith("source") else "") + (_DEC_BUS2_THR if _k.endswith("threshold") else "")
+VERIFIED_INDEX_KEYS[("decode.canfd", "baudnominal")] = {1}
+NOTES[("decode.canfd", "baudnominal")] = (NOTES[("decode.canfd", "baudnominal")].split("; BUS 2 (")[0]
+                                           .replace("BUS 1 ONLY (bus 2 fields were never set)", "bus 1 only here")
+                                           .replace("a threshold is quantised by the unit (0.41 reads 4.17E-01)", "thresholds were stored in steps of about 1/60 V")
+                                           + "; BUS 1 ONLY: on bus 2 it was NOT tried (the 2026-12-10 run skipped it because only the found value was accepted on 2026-12-09)")
+NOTES[("decode.uart", "rxthreshold")] = ("verified on bus 1 UART with 1.65 V (one unit, 2026-12-09 13:05, decode and bus ON, both sources C1): setting the rx threshold ALSO changed "
+                                         "the tx threshold (both read 1.65). Bus 2 (2026-12-10, UART selected on bus 2, bus 1 OFF, decode ON, bus 2 ON): rx 0.5 V read back 0.5 and the "
+                                         "found 0.2 was written back; whether the tx threshold moved with it on bus 2 was not read")
+NOTES[("decode.uart", "txthreshold")] = ("verified on bus 1 UART with 1.65 V (one unit, 2026-12-09 13:05, decode and bus ON, both sources C1): the read-back showed rx and tx both 1.65. "
+                                         "Bus 2 (2026-12-10, UART selected on bus 2, bus 1 OFF, decode ON, bus 2 ON): tx 0.5 V read back 0.5 and the found 0.2 was written back")
+NOTES[("decode.uart", "baud")] = NOTES[("decode.uart", "baud")] + (". Bus 2: `19200` read back `19200bps` and `9600` read back `9600bps` (retried by hand after a chooser "
+                                                                    "that sent the found value `9600` first, which showed no change)")
+# bus 2 protocol selection and number format (the protocol row keeps its bus 1 note)
+NOTES[("decode.bus", "protocol")] = ("verified (one unit, 2026-12-09 15:37:52-15:40:41 and 2026-12-10): IIC, SPI, UART, CAN, LIN, FLEXray, CANFd, IIS, M1553, SENT, MANchester (the unit reads back "
+                                     "`MANChester`) and A429 each read back equal on bus 1; `USB20` was accepted without error and read back A429 (NOT applied: refused). Bus 2 "
+                                     "(2026-12-10, decode ON, bus 2 ON, bus 1 OFF): the same twelve each read back equal (A429 read back A429), then the found IIC was written back; USB20 was never sent on bus 2")
+VERIFIED_INDEX_KEYS[("decode.bus", "format")] = {1, 2}
+OBSERVED_VALUES_INDEX: dict[tuple[str, str, int], tuple[str, ...]] = {
+    # bus 2 only: the values of the multi-valued enums that were set and read back there
+    ("decode.bus", "format", 2): ("BINary", "HEX"),
+    ("decode.uart", "parity", 2): ("NONE", "ODD"),
+}  # (iis annotate and avariant, sent format, spi cstype and the bauds are already limited on both buses by OBSERVED_VALUES)
+NOTES[("decode.bus", "format")] = ("verified on bus 1 (earlier runs); bus 2 (2026-12-10, decode ON, bus 2 ON, bus 1 OFF): `HEX` set (found `BINary`) and `BINary` written back, each read back. "
+                                   "Only BINary and HEX were set on bus 2: the other formats are refused there")
+_observed("decode.lin", "baud", "19200", "9600", "19200bps", "9600bps")  # the union; per bus below
+# bus 1 took the bare numbers (2026-12-09 15:39), bus 2 only the form with the unit token (2026-12-10): the spelling of the other bus was never sent there
+OBSERVED_VALUES_INDEX[("decode.lin", "baud", 1)] = ("19200", "9600")
+OBSERVED_VALUES_INDEX[("decode.lin", "baud", 2)] = ("19200bps", "9600bps")
+CMDS.pop("decode.protocol.bus2.other_values", None)
+CMDS["decode.protocol.usb20"] = ("unverified", ":DECode:BUS<n>:PROTocol USB20: accepted without error and read back A429 (bus 1, 15:37:56, not applied); never retried and never sent on bus 2")
+CMDS["decode.bus2.other_state"] = ("unverified", ":DECode:BUS2 ON|OFF or its protocol with decode OFF, read by the driver after this call's own switches: never sent (observed with decode ON, "
+                                   "with bus 1 ON on 2026-12-09 15:40:40-15:40:41 and with bus 1 OFF on 2026-12-10)")
+CMDS["decode.settings.other_state"] = ("unverified", "a decode protocol selection, number format or protocol setting with decode off or that bus off, read by the driver after this call's own "
+                                       "on/off writes and just before the setter (all 50 bus-1 protocol sets, the twelve bus-2 protocol sets and all field sets of the sweeps were made with "
+                                       "decode ON and that bus ON; the unit ignores decode settings while decode is off): never sent in any other state")
+CMDS["query.decode_result.other_bus"] = ("unverified", ":DECode:BUS2:RESult?: never sent (the bus 2 decode RESULT was not read in the 2026-12-10 run: only the settings were set)")
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# 2026-12-10 live sweep, part 3: math (one unit, F1 and F2 to F4 ON with the named operation selected, each field set to one new value, read back, the
+# found value written back; error queue checked after every set, unit alive). Evidence file: live-probe-results-1210-math.md.
+# ----------------------------------------------------------------------------------------------------------------------
+OBSERVED_RANGES: dict[tuple[str, str], tuple[float, float]] = {}  # numeric setters limited to the range between the values that were set
+RANGE_WHY: dict[tuple[str, str], str] = {}
+VERIFIED["function"].update({"invert", "position", "scale", "source2", "label", "average_num", "integrate_gate", "integrate_offset", "eres_bits",
+                             "interpolate_coef", "maxhold_sweeps", "minhold_sweeps"})
+_ST = "(one unit, 2026-12-10, F1 ON, operation {op}, new value read back and the found value written back, error queue empty, unit alive)"
+NOTES[("function", "invert")] = ("verified ON (found OFF) under operation ADD on F1 only " + _ST.format(op="ADD") + "; the setter was never tried under SUBTract, MULTiply "
+                                 "or DIVision (the other operations under which the query answers) and is refused there (math.generic.other_operation)")
+NOTES[("function", "label")] = "verified ON (found OFF) under operation ADD on F1 only " + _ST.format(op="ADD") + "; refused under any other operation (math.generic.other_operation)"
+NOTES[("function", "position")] = ("verified 1.0 (found 0) under operation ADD on F1, F2, F3 and F4 (2026-12-10, each function ON, read back, found value written back); refused under any "
+                                   "other operation (math.generic.other_operation)")
+NOTES[("function", "source2")] = ("verified C2 (found C1) under operation ADD on F1, F2, F3 and F4 (2026-12-10, each function ON, read back, found value written back); other "
+                                  "channels that are on by extension (never sent); refused under any other operation (math.generic.other_operation)")
+NOTES[("function", "scale")] = ("verified on F1 under operation ADD only: 5E4 applied (found 1E5, read back 5.00E+04, written back 1.00E+05, 2026-12-10). 2E5 was ACCEPTED WITHOUT ERROR AND "
+                                "NOT APPLIED (read back unchanged, error queue empty) on F1, F2, F3 and F4. The tool sends only values from 5E4 to 1E5 (the range between the two values "
+                                "that were set and read back); F2-F4 scale was never applied (only 2E5 was tried there) and is refused (index rule); refused under any other operation "
+                                "(math.generic.other_operation)")
+OBSERVED_RANGES[("function", "scale")] = (5e4, 1e5)
+RANGE_WHY[("function", "scale")] = "2E5 was accepted without error and read back unchanged on F1 to F4"
+NOTES[("function", "average_num")] = ("verified on F1 under operation AVERage, only 4 and 16 (found 4: 16 applied, 4 written back; 2026-12-10). 8 was REFUSED by the unit with -224 (Illegal "
+                                      "parameter value, read back 4): the tool allows 4 and 16 only")
+_observed("function", "average_num", "4", "16")
+NOTES[("function", "integrate_gate")] = "verified ON (found OFF) on F1 under operation INTegrate " + _ST.format(op="INTegrate")
+NOTES[("function", "integrate_offset")] = "verified 0.1 (found 0) on F1 under operation INTegrate " + _ST.format(op="INTegrate")
+NOTES[("function", "eres_bits")] = ("verified 1.0 (found 0.5) on F1 under operation ERES " + _ST.format(op="ERES") + "; only 1.0 and 0.5 were sent (0.5 as the restore). "
+                                     "The tool accepts a number equal to one of them, sends it as `1.0` or `0.5`, and refuses any other value")
+_observed("function", "eres_bits", "0.5", "1.0")
+NOTES[("function", "interpolate_coef")] = "verified 5 (found 2) on F1 under operation INTErpolate, only 2 and 5 " + _ST.format(op="INTErpolate") + "; 10 and 20 were never set"
+_observed("function", "interpolate_coef", "2", "5")
+NOTES[("function", "maxhold_sweeps")] = "verified 1 (found 0) on F1 under operation MAXHold " + _ST.format(op="MAXHold")
+NOTES[("function", "minhold_sweeps")] = "verified 1 (found 0) on F1 under operation MINHold " + _ST.format(op="MINHold")
+NOTES[("function", "diff_dx")] = ("NOT verified: `:FUNCtion1:DIFF:DX 5` and `2` (found 4) were accepted without error and read back 4, unchanged, under operation DIFF (2026-12-10, F1 ON)")
+NOTES[("function", "label_text")] = ("NOT verified: `:FUNCtion1:LABel:TEXT FA` (unquoted) answered -200 (Execution error) and the label stayed `\"F1\"` (2026-12-10). One QUOTED string was sent by "
+                                     "accident (the sweep's generic restore wrote the found text `\"F1\"` back with its quotes): it was accepted, the error queue stayed empty and it read "
+                                     "back `\"F1\"`. That does NOT lift the rule that `quote()` refuses quotes and that nothing sends quoted text; no new label text was ever applied")
+NOTES[("function", "fft_reset")] = ("NOT verified: the bare `:FUNCtion1:FFT:RESET` was sent once under FFT (F1 ON, 2026-12-10): accepted, error queue empty, none of the 13 FFT fields read "
+                                   "changed (they may already have been the defaults); no read-back exists")
+# functions 2 to 4: the operations, source1 (as before), source2 and position under ADD, the FFT fields under FFT and the filter fields under FILTer
+_MATH_F2_4 = ("source2", "position", "fft_span", "fft_hcenter", "fft_mode", "fft_points", "fft_rlevel", "fft_scale", "fft_search", "fft_search_excursion", "fft_search_porder",
+              "fft_search_table", "fft_search_table_delta", "fft_search_table_frequency", "fft_search_threshold", "fft_unit", "fft_window", "filter_type", "filter_lfrequency",
+              "filter_hfrequency")
+for _k in _MATH_F2_4:
+    VERIFIED_INDEX_KEYS[("function", _k)] = {1, 2, 3, 4}
+    if _k not in ("source2", "position"):
+        NOTES[("function", _k)] = (NOTES.get(("function", _k), "verified").replace("F1 only", "F1 on 2026-12-09")
+                                   + "; F2, F3 and F4 (one unit, 2026-12-10, that function ON with " + ("FILTer" if _k.startswith("filter_") else "FFT")
+                                   + " selected on it, each new value read back and the found value written back): the same setting on each of the three")
+VERIFIED_INDEX_KEYS[("function", "operation")] = {1, 2, 3, 4}
+NOTES[("function", "operation")] = ("verified for all 22 values on F1 (one unit, 2026-12-09: ADD, FFT and FILTer earlier; SUBTract 15:25:54; the 18 others 15:29:02-15:29:58) and on F2, F3 "
+                                    "and F4 (2026-12-10: each of the 22 sent with that function ON and read back equal, then ADD written back and the function switched off), only while the "
+                                    "function is ON (ignored while it is off). Each operation keeps its own source1")
+for _k, _vals in (("fft_search", ("OFF", "PEAK")), ("fft_window", ("HAMMing", "HANNing")), ("filter_type", ("LPASs", "HPASs", "BPASs"))):
+    for _n in (2, 3, 4):
+        OBSERVED_VALUES_INDEX[("function", _k, _n)] = _vals  # the values set on F2-F4 (BPASs as the prerequisite of the high-pass frequency)
+CMDS.pop("math.function2to4.other_settings", None)
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# 2026-12-10 live sweep, part 4: search modes, `SEARch:COPY`, advanced measurement items (one unit, search ON, mode named, each field set to a new value,
+# read back, found value written back; error queue and liveness checked). Evidence file: live-probe-results-1210-math.md.
+# ----------------------------------------------------------------------------------------------------------------------
+for _g in ("search.slope", "search.pulse", "search.interval", "search.runt"):
+    _observed(_g, "limit", "LESSthan", "GREATerthan", "INNer", "OUTer")  # INNer and OUTer were set as the state of the time-field rows (their own read-back is not listed)
+    NOTES[(_g, "limit")] = (f"verified, LESSthan and GREATerthan (one unit, search ON, mode {_g.split('.')[1].upper()} selected, 2026-12-09 15:32:25-15:32:46, each read back and the found "
+                            "value restored; channel sources C1-C4 that are on by extension). INNer and OUTer (2026-12-10): written as the state of the time-field rows and NEVER READ BACK "
+                            "as a value in that run (the next query after each write was TUPPer?, which read 3.00E-09, changed from 2.00E-09; the time fields then applied under them). "
+                            "The tool reads the limit back in its own result, so a limit that did not take shows there. The time fields follow search.time_limit.other_limit")
+    for _k in ("tlower", "tupper"):
+        NOTES[(_g, _k)] = (f"verified with new values (one unit, search ON, mode {_g.split('.')[1].upper()} selected, each value read back and the found value written back): under limit LESSthan "
+                           "(2026-12-09, 1E-6 and 5E-7), GREATerthan (tlower 1E-7, tupper 3E-3, 2026-12-10), INNer and OUTer (tupper 3E-3; tlower 1E-7 only after tupper had been set to 2E-3). "
+                           "The tool sends the upper limit first and refuses the lower limit under INNer and OUTer unless `tupper` is in the same call (written alone, read back, and the lower limit "
+                           "only if the upper one applied and is above it). Under INNer and OUTer the unit read tupper 3.00E-09 where it read 2.00E-09 under LESSthan and GREATerthan "
+                           "(observed; no cause was established)")
+CMDS["search.time_limit.other_limit"] = ("unverified", "search tlower alone (no `tupper` in the call) under limit INNer or OUTer, and any time field under a limit mode that does not read as one of "
+                                         "LESSthan, GREATerthan, INNer, OUTer: never sent (the lower limit under INNer and OUTer was set after tupper 2E-3 only)")
+for _g, _k in (("search.slope", "hlevel"), ("search.slope", "llevel"), ("search.runt", "hlevel"), ("search.runt", "llevel")):
+    NOTES[(_g, _k)] = (NOTES.get((_g, _k), "") + "; 2026-12-10: new values 0.3 V (SLOPe hlevel and llevel; RUNT hlevel 0.3, llevel -0.3) were read back. Raising the LOWER level above the UPPER one "
+                       "drags the upper level along (SLOPe: `LLEVel 0.3` with both levels 0 left HLEVel at 0.3, and writing LLEVel 0 back did not undo it; with llevel -0.3 in RUNT nothing moved): the result "
+                       "says so when the upper level moved without being written").lstrip("; ")
+# advanced measurement items 1, 2 and 5 to 12 (measurement ON, mode ADVanced, statistics OFF; one unit, 2026-12-10, each set read back and the found value written back)
+_ADV_OLD = ("By extension, never sent: items 1, 2 and 5-12 as setters (the item number is numeric, the driver allows 1-12), source1 C3 and C4 (any of C1-C4 that is on), "
+            "types only the fifteen above (see the advanced.config.* rows)")
+_ADV_NEW = ("2026-12-10 (measurement ON, mode ADVanced, one unit, each read back, error queue empty except as stated, the found value written back): items 1 and 2 type FREQ (found PKPK and OVSP; PKPK and "
+            "OVSP were written back and read back), source1 C2 (found C1) and the item switched OFF and back ON; items 5 to 12 type FREQ (found ALL; ALL was written back and read back), "
+            "source1 C2 (found `***`) and the item switched ON and back OFF. The found source `***` (no source) CANNOT be written back: `SOURce1 ***` answers -101 (Invalid character) twice, so "
+            "items 5 to 12 read source1 C2 afterwards (they are OFF). The tool sends the types of ADV_SET_TYPES only (OVSP and ALL were written back as restores and are not added). By extension, never sent: source1 C3 and C4 "
+            "(C1 and C2 were set; any of C1 to C4 that is on is allowed), see the advanced.config.* rows")
+_old = CMDS["advanced.config"]
+CMDS["advanced.config"] = (_old[0], _old[1].replace(_ADV_OLD, _ADV_NEW))
+assert _ADV_NEW in CMDS["advanced.config"][1]
+VERIFIED["search"].add("copy")
+_observed("search", "copy", "FROMtrigger")
+NOTES[("search", "copy")] = ("verified ONLY as observed (one unit, 2026-12-10, the same result twice: the script ran twice by accident): `SEARch:COPY FROMtrigger` with search ON, search mode EDGE and "
+                             "trigger type EDGE was accepted, the error queue stayed empty and the search EDGE LEVEL changed from 0 to 1.65 V (the trigger level). The state read before was: search EDGE "
+                             "source C1, slope RISing, level 0; trigger EDGE source C1, level 1.65 V (the trigger slope was NOT read in the run; the bench's trigger slope was RISing before). Search "
+                             "source and slope read unchanged after it. There is no read-back for the command; the tool reads the search EDGE source, slope and level and the trigger EDGE source and "
+                             "slope right before and the search ones after, and reports all of them. It sends the command only when the trigger source equals the search source and both slopes read "
+                             "RISing (the observed state was source C1; another channel equal on both is allowed by extension, never sent); with any other source or slope the effect was never observed. `TOTRigger` and `CANCel` were never sent; `copy` is sent alone in its "
+                             "call and only in that state (search.copy.other_state)")
+CMDS["search.copy.other_state"] = ("unverified", ":SEARch:COPY with search off, the search mode not EDGE, the trigger type not EDGE, the trigger EDGE source not equal to the search EDGE source, "
+                                   "either slope not RISing, or together with another search setting or switch: never sent (observed twice with search ON, mode EDGE, trigger EDGE, source C1 on both, "
+                                   "search slope RISing, alone)")
+CMDS["math.operation.other_values"] = ("unverified", ":FUNCtion<x>:OPERation with a value that is not one of the 22 of the guide: never sent (all 22 were set on F1 and on F2-F4, each read back equal)")
+CMDS["math.generic.other_operation"] = ("unverified", ":FUNCtion<n>:INVert, POSition, SCALe, SOURce2 and LABel with an operation IN FORCE (read just before) other than ADD: never set "
+                                        "(set under ADD on F1, and position and source2 on F2-F4; 2026-12-10)")
+CMDS["math.source1.other_operation"] = ("unverified", ":FUNCtion<x>:SOURce1 with an operation IN FORCE (read by the driver just before) other than ADD or FFT on F1, or other than ADD on F2-F4: never "
+                                        "set (observed on F1 under ADD 2026-12-09 13:38:33 and under FFT 13:57:06-13:57:07, on F2-F4 under ADD 15:31:44-15:31:49)")
 
 
 if __name__ == "__main__":

@@ -58,9 +58,9 @@ def test_setter_rows_marked_and_their_neighbours_left():
     assert setter_status("history", "play") == "verified"  # 15:37:23-15:37:35, history ON
     assert setter_status("decode.uart", "rxthreshold", 1) == "verified"
     assert setter_status("decode.uart", "txthreshold", 1) == "verified"
-    assert setter_status("decode.uart", "rxthreshold", 2) == "unverified"
-    assert setter_status("decode.uart", "txthreshold", 2) == "unverified"
-    assert setter_status("decode.spi", "clkthreshold", 1) == "verified" and setter_status("decode.spi", "clkthreshold", 2) == "unverified"
+    assert setter_status("decode.uart", "rxthreshold", 2) == "verified"  # bus 2: 2026-12-10
+    assert setter_status("decode.uart", "txthreshold", 2) == "verified"  # bus 2: 2026-12-10
+    assert setter_status("decode.spi", "clkthreshold", 1) == "verified" and setter_status("decode.spi", "clkthreshold", 2) == "verified"
     assert setter_status("trigger.edge", "holdoff") == "verified"  # all three values seen on 2026-12-09 15:10:41
     assert setter_status("trigger.edge", "impedance") == "unverified"  # 50 ohm: never
 
@@ -123,7 +123,7 @@ def test_advanced_config_p3_freq_c2_and_enable_are_sent_in_the_observed_state():
     fake.state["CHANnel2:SWITch"] = True
     s.advanced_config([{"item": 3, "type": "FREQ", "source1": "C2", "enabled": True}])
     s.advanced_config([{"item": 3, "enabled": False}])
-    assert fake.writes() == [":MEAS:ADV:P3:TYPE FREQ", ":MEAS:ADV:P3:SOUR1 C2", ":MEAS:ADV:P3 ON", ":MEAS:ADV:P3 OFF"]
+    assert fake.writes() == [":MEASure:ADVanced:P3:TYPE FREQ", ":MEASure:ADVanced:P3:SOURce1 C2", ":MEASure:ADVanced:P3 ON", ":MEASure:ADVanced:P3 OFF"]
 
 
 FIFTEEN = ["PKPK", "MAX", "MIN", "AMPL", "TOP", "BASE", "MEAN", "RMS", "FREQ", "PER", "RISE", "FALL", "PWID", "NWID", "DUTY"]
@@ -134,7 +134,7 @@ def test_advanced_config_sets_each_of_the_fifteen_observed_types(ty):
     fake, s = mk()
     adv_on(fake)
     s.advanced_config([{"item": 3, "type": ty}])
-    assert fake.writes() == [f":MEAS:ADV:P3:TYPE {ty}"]
+    assert fake.writes() == [f":MEASure:ADVanced:P3:TYPE {ty}"]
 
 
 def test_advanced_config_item_number_is_numeric_and_sources_c1_to_c4_that_are_on():
@@ -144,8 +144,8 @@ def test_advanced_config_item_number_is_numeric_and_sources_c1_to_c4_that_are_on
         fake.state[f"CHANnel{ch}:SWITch"] = True
     s.advanced_config([{"item": 4, "type": "FREQ", "source1": "C2", "enabled": True}])
     s.advanced_config([{"item": 12, "source1": "C4"}, {"item": 1, "source1": "C1"}, {"item": 3, "source1": "C3"}])
-    assert fake.writes() == [":MEAS:ADV:P4:TYPE FREQ", ":MEAS:ADV:P4:SOUR1 C2", ":MEAS:ADV:P4 ON", ":MEAS:ADV:P12:SOUR1 C4",
-                             ":MEAS:ADV:P1:SOUR1 C1", ":MEAS:ADV:P3:SOUR1 C3"]
+    assert fake.writes() == [":MEASure:ADVanced:P4:TYPE FREQ", ":MEASure:ADVanced:P4:SOURce1 C2", ":MEASure:ADVanced:P4 ON", ":MEASure:ADVanced:P12:SOURce1 C4",
+                             ":MEASure:ADVanced:P1:SOURce1 C1", ":MEASure:ADVanced:P3:SOURce1 C3"]
     for bad in (0, 13, True, "3"):
         with pytest.raises(ValueError):
             s.advanced_config([{"item": bad, "enabled": True}])
@@ -465,11 +465,10 @@ def test_uart_thresholds_verified_for_bus_1_only_with_the_coupling_note():
     fake2.state["DECode"] = True
     fake2.generic[(("DECODE", ""), ("BUS", "2"))] = "ON"
     fake2.generic[(("DECODE", ""), ("BUS", "2"), ("PROTOCOL", ""))] = "UART"
-    for key in ("rxthreshold", "txthreshold"):
-        with pytest.raises(NotAllowed, match="index"):
-            s2.decode_config(2, settings={key: 1.65})
-    assert setter_status("decode.spi", "clkthreshold", 1) == "verified" and setter_status("decode.spi", "clkthreshold", 2) == "unverified"
-    assert fake2.writes() == []
+    for key, val in (("rxthreshold", 0.5), ("txthreshold", 0.5)):
+        s2.decode_config(2, settings={key: val})  # bus 2 (2026-12-10): UART selected on bus 2, bus 2 ON
+    assert setter_status("decode.spi", "clkthreshold", 1) == "verified" and setter_status("decode.spi", "clkthreshold", 2) == "verified"
+    assert [c.split(" ")[0] for c in fake2.writes() if "THR" in c.upper()] == [":DECode:BUS2:UART:RXTHreshold", ":DECode:BUS2:UART:TXTHreshold"]
 
 
 # ------------------------------------------------------------------------------------- cursors
@@ -527,10 +526,12 @@ def test_setter_rows_of_the_13_38_run():
         assert setter_status(g, k) == "verified", (g, k)
     assert setter_status("function", "source1", 1) == "verified"
     assert setter_status("function", "source1", 2) == "verified" and setter_status("function", "source1", 4) == "verified"  # 15:31:44-49
-    assert setter_status("function", "fft_span", 2) == "unverified"  # the index rule still holds for everything but operation and source1
-    for g, k, n in (("function", "source2", 1), ("function", "invert", 1),
-                    ("function", "position", 1), ("function", "scale", 1), ("trigger.video", "fcnt", None)):
+    assert setter_status("function", "fft_span", 2) == "verified"  # 2026-12-10: the FFT fields were set on F2-F4
+    assert setter_status("function", "fft_autoset", 2) == "unverified" and setter_status("function", "label", 2) == "unverified"  # index rule: F1 only
+    for g, k, n in (("function", "label_text", 1), ("function", "diff_dx", 1), ("function", "fft_reset", 1), ("trigger.video", "fcnt", None)):
         assert setter_status(g, k, n) != "verified", (g, k, n)
+    for g, k, n in (("function", "source2", 1), ("function", "invert", 1), ("function", "position", 1), ("function", "scale", 1)):
+        assert setter_status(g, k, n) == "verified", (g, k, n)  # 2026-12-10, under ADD
 
 
 @pytest.mark.parametrize("ttype", ["RX", "TX"])
@@ -671,10 +672,8 @@ def test_math_source1_on_function_1_operation_add_function_on():
 def test_math_source1_refused_for_other_functions_operations_and_off_channels_with_nothing_sent():
     fake, s = mk()
     math_on(fake)
-    with pytest.raises(NotAllowed, match="other_settings"):
-        s.math_config(2, settings={"source1": "C1", "label": True})
-    with pytest.raises(NotAllowed, match="unverified"):
-        s.math_config(1, settings={"source2": "C1"})
+    with pytest.raises(NotAllowed, match="index"):
+        s.math_config(2, settings={"source1": "C1", "label": True})  # label was set on F1 only
     for op in ("SUBTract", "FILTer", "INTegrate"):
         fake.state["FUNCtion1:OPERation"] = op
         with pytest.raises(NotAllowed, match="other_operation"):
@@ -815,12 +814,13 @@ def test_math_f2_to_f4_on_off_operation_add_and_source1_work(n):
 
 
 @pytest.mark.parametrize("n", [2, 3, 4])
-@pytest.mark.parametrize("kw", [{"settings": {"operation": "FFT"}}, {"settings": {"operation": "SUBTract"}}, {"settings": {"operation": "FFT", "fft_span": 1e6}},
-                                {"settings": {"label": True}}, {"settings": {"position": 0.5}}])
-def test_math_f2_to_f4_anything_but_add_and_source1_stays_refused_with_nothing_sent(n, kw):
+@pytest.mark.parametrize("kw", [{"settings": {"label": True}}, {"settings": {"invert": True}}, {"settings": {"scale": 5e4}},
+                                {"settings": {"label_text": "FA"}}, {"settings": {"operation": "FFT", "fft_autoset": "NORMal"}}])
+def test_math_f2_to_f4_fields_set_on_f1_only_stay_refused_with_nothing_sent(n, kw):
+    # 2026-12-10: F2-F4 were set for the operations, source1, source2, position, FFT and filter fields; the rest was F1 only or never applied
     fake, s = mk()
     f_on(fake, n)
-    with pytest.raises(NotAllowed, match="unverified"):
+    with pytest.raises(NotAllowed, match="index|unverified"):
         s.math_config(n, **kw)
     assert fake.writes() == []
 
@@ -835,9 +835,10 @@ def test_math_f2_source1_under_another_operation_is_refused():
 
 @pytest.mark.parametrize("fn", ["invert", "position", "scale", "source2", "label"])
 def test_math_generic_setters_are_unverified_so_nothing_reads_them_under_fft(fn):
+    # since 2026-12-10 these were set under ADD only: under FFT they are refused (math.generic.other_operation), nothing sent
     fake, s = mk()
     math_on(fake, "FFT")
-    val = {"invert": True, "position": 0.5, "scale": 1.0, "source2": "C2", "label": True}[fn]
+    val = {"invert": True, "position": 0.5, "scale": 5e4, "source2": "C2", "label": True}[fn]
     with pytest.raises(NotAllowed, match="unverified"):
         s.math_config(1, settings={fn: val})
     assert fake.writes() == [] and not any(c.upper().startswith(":FUNCTION1:INV") for c in fcmds(fake))
@@ -933,10 +934,13 @@ def test_math_read_invert_only_under_add_subtract_multiply_and_division_and_the_
         assert ("invert" in out["settings"]) == ("INVE" in heads)
         assert not s.dead and fake.errors == [], op
         extra = {h for h in heads if h not in generic | {"INVE"}}
-        assert all(h.startswith(("FFT:", "FILT:")) for h in extra), (op, extra)
-        if op not in ("FFT", "FILTer"):
+        assert all(h.startswith(("FFT:", "FILT:", "INTE:", "DIFF:", "ERES:", "AVER:", "MAXH:", "MINH:")) for h in extra), (op, extra)  # op-specific reads (2026-12-10)
+        has_fields = op in ("FFT", "FILTer", "INTegrate", "DIFF", "ERES", "AVERage", "INTErpolate", "MAXHold", "MINHold")
+        if not has_fields:
             assert not extra, (op, extra)
-        if op not in ("ADD", "FFT", "FILTer", "SUBTract", "MULTiply", "DIVision"):
+        else:
+            assert extra, (op, extra)  # 2026-12-10: the fields of the operation in force are read (each was read under its operation)
+        if op not in ("ADD", "SUBTract", "MULTiply", "DIVision") and not has_fields:
             assert any("TODO-VERIFY" in n for n in out["notes"])
 
 
@@ -1024,7 +1028,7 @@ def test_advanced_item_setters_with_statistics_off_were_observed_at_13_57_and_st
     fake.state["CHANnel2:SWITch"] = True
     s.advanced_config([{"item": 3, "type": "PKPK", "source1": "C2", "enabled": True}])
     s.advanced_config([{"item": 3, "enabled": False}])
-    assert fake.writes() == [":MEAS:ADV:P3:TYPE PKPK", ":MEAS:ADV:P3:SOUR1 C2", ":MEAS:ADV:P3 ON", ":MEAS:ADV:P3 OFF"]
+    assert fake.writes() == [":MEASure:ADVanced:P3:TYPE PKPK", ":MEASure:ADVanced:P3:SOURce1 C2", ":MEASure:ADVanced:P3 ON", ":MEASure:ADVanced:P3 OFF"]
     from siglent_sds2354xhd.status import CMDS
 
     assert "with statistics OFF (13:57:01-13:57:03)" in CMDS["advanced.config"][1] and "By extension" in CMDS["advanced.config"][1]

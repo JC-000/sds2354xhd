@@ -84,12 +84,13 @@ def test_decode_values_that_were_not_observed_are_refused_with_nothing_sent(prot
     assert len(fake.writes()) == n
 
 
-def test_bus_2_fields_stay_unverified_and_bus_1_only_rows_say_so():
+def test_bus_2_fields_are_verified_since_the_1210_sweep_except_can_fd_nominal_baud():
     fake, s = mk()
     decode_on(s)
     for g, k in (("decode.spi", "clkthreshold"), ("decode.iis", "dsource"), ("decode.sent", "clock"), ("decode.manchester", "baud")):
-        assert setter_status(g, k, 1) == "verified" and setter_status(g, k, 2) == "unverified"
-    assert setter_status("decode.bus", "format", 2) == "unverified"
+        assert setter_status(g, k, 1) == "verified" and setter_status(g, k, 2) == "verified"
+    assert setter_status("decode.canfd", "baudnominal", 1) == "verified" and setter_status("decode.canfd", "baudnominal", 2) == "unverified"
+    assert setter_status("decode.bus", "format", 2) == "verified"
 
 
 def test_list_view_d2_and_bus_2_on_protocol_off_work_with_decode_and_bus_1_on():
@@ -106,21 +107,18 @@ def test_list_view_d2_and_bus_2_on_protocol_off_work_with_decode_and_bus_1_on():
     assert st["buses"][1]["enabled"] is False and fake.errors == []
 
 
-def test_bus_2_other_protocols_and_other_states_are_refused_with_nothing_sent():
+def test_bus_2_with_decode_off_is_refused_with_nothing_sent_and_bus_1_is_not_gated():
     fake, s = mk()
     with pytest.raises(NotAllowed, match="other_state"):  # decode off
         s.decode_config(2, enabled=True)
     decode_on(s)
+    s.decode_config(1, enabled=False)  # bus 1 off: bus 2 settings were also set with bus 1 OFF (2026-12-10)
+    s.decode_config(2, enabled=True)
+    out = s.decode_config(2, protocol="UART", settings={"baud": "19200"})
+    assert out["buses"][1]["protocol"] == "UART" and out["applied"] is True
     n = len(fake.writes())
     with pytest.raises(NotAllowed, match="unverified"):
-        s.decode_config(2, protocol="UART")
-    with pytest.raises(NotAllowed, match="unverified"):
-        s.decode_config(2, protocol="SPI", settings={"clkthreshold": 1.0})
-    assert len(fake.writes()) == n
-    s.decode_config(1, enabled=False)  # bus 1 off: bus 2 was only seen with bus 1 on
-    n = len(fake.writes())
-    with pytest.raises(NotAllowed, match="other_state"):
-        s.decode_config(2, enabled=True)
+        s.decode_config(2, protocol="USB20")  # accepted and read back A429 on bus 1: never retried
     assert len(fake.writes()) == n
 
 

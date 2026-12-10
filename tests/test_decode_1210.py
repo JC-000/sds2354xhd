@@ -242,9 +242,9 @@ def test_can_result_reads_the_signal_type_and_parses_with_the_matching_one():
     assert right["can_signal"] == "CANL" and right["can"]["records"][0]["id"] == "0x123"
 
 
-def test_can_signal_setter_is_verified_for_canh_and_canl_on_bus_1_only():
+def test_can_signal_setter_is_verified_for_canh_and_canl_on_bus_1_and_2():
     assert setter_status("decode.can", "signal", 1) == "verified"
-    assert setter_status("decode.can", "signal", 2) == "unverified"
+    assert setter_status("decode.can", "signal", 2) == "verified"  # 2026-12-10: bus 2 CANL set and CANH written back
     fake, s = mk()
     s.decode_config(1, decode_enabled=True, enabled=True)
     s.decode_config(1, protocol="CAN")
@@ -275,10 +275,8 @@ def test_can_signal_setter_state_gate_decode_off_or_bus_off_or_bus_2():
     assert fake.writes() == [":DECode:BUS1 ON"] or all("SIGN" not in c.upper() for c in fake.writes())
     s.decode_config(1, decode_enabled=True, enabled=True)
     s.decode_config(1, protocol="CAN")
-    n = len(fake.writes())
-    with pytest.raises(NotAllowed):  # bus 2: never set
-        s.decode_config(2, enabled=True, protocol="CAN", settings={"signal": "CANL"})
-    assert len(fake.writes()) == n
+    out = s.decode_config(2, enabled=True, protocol="CAN", settings={"signal": "CANL"})  # bus 2 (2026-12-10): decode ON, bus 2 ON, CAN selected
+    assert out["applied"] is True and out["buses"][1]["settings"]["signal"] == "CANL"
 
 
 def test_the_can_trigger_has_no_signal_setting():
@@ -302,7 +300,7 @@ def test_spi_data_is_sent_as_the_per_bit_comma_list(value):
     sent = [c for c in fake.writes() if "DATA" in c.upper()]
     assert len(sent) == 1 and sent[0].startswith(":TRIGger:SPI:DATA ")
     arg = sent[0].split(" ", 1)[1]
-    assert arg in ("1,0,1,0,0,1,0,1", "1,1,1,1,1,1,1,1", "X,X,X,X,X,X,X,X")
+    assert arg in ("1,0,1,0,0,1,0,1", "1,1,1,1,1,1,1,1", "X,X,X,X,X,X,X,X")  # upper-case X even for "x,x,..."
     assert fake.spi_data == arg.split(",") and fake.errors == []
     assert out["applied_detail"]["data"] is None and any("no read-back" in n for n in out["notes"])
 

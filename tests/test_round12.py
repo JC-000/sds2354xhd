@@ -93,14 +93,16 @@ def test_history_time_reply_shape_is_validated_strictly():
 def test_decode_and_math_verification_is_for_bus_1_and_f1_only():
     fake, s = mk()
     assert setter_status("decode.bus", "protocol", 1) == "verified" and setter_status("decode.bus", "protocol", 2) == "verified"  # SPI/IIC on bus 2
-    assert setter_status("decode.bus", "format", 2) == "unverified"
-    assert setter_status("function", "fft_window", 1) == "verified" and setter_status("function", "fft_window", 3) == "unverified"
-    with pytest.raises(NotAllowed, match="other_settings"):
-        s.math_config(3, settings={"operation": "FFT"})  # F2-F4: operation ADD and source1 under ADD only
+    assert setter_status("decode.bus", "format", 2) == "verified"  # 2026-12-10: HEX and BINary on bus 2
+    assert setter_status("function", "fft_window", 1) == "verified" and setter_status("function", "fft_window", 3) == "verified"  # 2026-12-10
+    assert setter_status("function", "fft_autoset", 1) == "verified" and setter_status("function", "fft_autoset", 3) == "unverified"
+    f_off = pytest.raises(ScopeError, match="is off")
+    with f_off:
+        s.math_config(3, settings={"operation": "FFT"})  # F2-F4 operation: all 22 observed, but only with the function ON
     with pytest.raises(NotAllowed, match="other_state"):
-        s.decode_config(2, enabled=True)
-    with pytest.raises(NotAllowed, match="other_values"):
-        s.decode_config(2, protocol="UART")  # bus 2 was set to SPI and IIC only
+        s.decode_config(2, enabled=True)  # decode off
+    with pytest.raises(NotAllowed, match="other_state"):
+        s.decode_config(2, protocol="UART")  # decode off (bus 2 protocols were set with decode ON and bus 2 ON)
     assert fake.writes() == []
     assert "(index 1 only)" in table()
 

@@ -511,17 +511,27 @@ async def sds_trigger_config(
     applied once, at 13:57:04, when it had not been: in one call `tupper` is sent first, `tlower` is read back and the result says
     if it was not applied. This unit answers -200 and changes nothing for a type's settings unless that type is the SELECTED type (2026-12-09), so a
     `type` different from the current one is selected first, the result says so, and the previous type is not restored. The time limits of the
-    qualified, pattern and delay triggers apply only under some limit modes: `tlower` was seen applied under GREATerthan and `tupper` under LESSthan
-    only (the pattern trigger's `tupper` was never applied), so the tool reads the limit in force (or takes the `limit` of the same call, written and
-    read back first) and refuses the rest. Two-source triggers (qualified `esource`/`qsource`, setup/hold `dsource`/`csource`) silently ignore a source equal to
-    the partner source: that is refused before sending, with a message, and a move that would pass through an equal pair writes the partner first.
+    qualified, pattern, delay, runt and setup/hold triggers apply only under some limit modes: `tlower` was seen applied under GREATerthan and `tupper` under LESSthan
+    only (the pattern trigger's `tupper` was never applied; the interval trigger's two limits were applied under INNer), so the tool reads the limit in force (or takes the `limit` of the same call, written and
+    read back first) and refuses the rest; the lower limit of runt, qualified and setup/hold under LESSthan was accepted by the unit and left unchanged (2026-12-10). The hold-off count (`hldevent`) and time (`hldtime`)
+    of the window, interval, dropout, runt and nedge triggers were set only after the hold-off mode was set to EVENts or TIME: they are sent only with that mode read just before (or the `holdoff` of the same call, written and read back first).
+    Two-source triggers (qualified `esource`/`qsource`, setup/hold `dsource`/`csource`) silently ignore a source equal to
+    the partner source: that is refused before sending, with a message, and a move that would pass through an equal pair writes the partner first; on the qualified trigger only the edge source equal to the qualifier source is ignored, the qualifier source may be set equal to the edge source (two observations).
+    The level of the INTerval, RUNT and DROPout triggers belongs to the SELECTED source (2026-12-10: a source change read its own stored levels, and a level written before the source change stayed on the old source): when a call changes the source and a level the source is
+    written and read back first, and the level goes out only if the source reads as asked (otherwise it is reported not sent); no other trigger type was seen to do this, and their fields go out in the order of the spec. When the call also writes a hold-off count or time or a time limit (the fields gated on the limit or hold-off mode), the source is written and read back before the limit and hold-off writes.
+    The interval trigger's `tupper` under INNer was clamped when it was below the stored `tlower` (`TUPPer 5E-5` over a stored 1E-4 read back 1.01E-4): a single `tupper` or `tlower` is judged against the stored partner and refused, with nothing sent, when it would not keep the upper limit above the lower one (give both in one
+    call, or set the other first). With both limits in the call the stored values are read and the order is chosen from them: `tupper` first when it is above the stored `tlower`, otherwise `tlower` first (both orders were observed applied, 2026-12-09 15:22:52 and 15:23:27).
+    Everything that can refuse a call (the limit and hold-off mode the gated fields need, the partner sources, the stored partner limit) is read BEFORE the first write of the call, the type write included, so a refusal sends nothing; a refusal that can only come after a write names every write that went out, in order.
+    `applied` is true only when the read-back is what was asked, compared in the unit's spelling (text too: `9600` reads `9600bps`, `EQUAL` reads `EQUal`); false when the unit ignored the write, clipped it or put it elsewhere; null when no read-back can tell (decode thresholds within half a 1/60 V step of the old value, a read-back that does not parse): a null is never reported as a top-level true.
+    UART `txthreshold` 5.0 applied and 5.9 was accepted and not applied (reported as not applied); trigger thresholds are compared exactly (every one set was already a multiple of 1/60 V and read back exactly; no trigger threshold was seen off that step).
+    Settings that had only a same-value write now carry a new value (docs/protocol-notes.md, "The 2026-12-10 probe sweeps"); text-like ones (SPI `cstype`, UART `baud` and `stop`, LIN and CAN `baud`, qualified `type`) take only the values that were set.
     The enum-like settings of the slope coupling, FlexRay, CAN FD and I2S triggers take only the values that were set and read back (baud values
     need their unit token: `5Mbps`, `10Mbps`, CAN FD nominal `100kbps` only). Only settings verified on this unit can be changed; the
     list-valued pattern input setter hung the instrument; the delay source setter takes the same list, was
-    never sent, and is denied by analogy. Neither is ever sent. SPI trigger `data` (2026-12-09, one unit): exactly THREE lists were sent and accepted, one value per bit in wire
-    order, comma separated: `1,0,1,0,0,1,0,1` (fired on MOSI 0xA5, not with `ttype` MISO), `1,1,1,1,1,1,1,1` (did not fire) and `X,X,X,X,X,X,X,X`
-    (accepted, not fire-tested). Any other list is refused with a message naming these three (there is no read-back, so nothing is generalised);
-    a list or a string such as `10100101` is converted to the comma list and then judged. Only with the SPI type selected and DLENgth 8: the tool refuses before any write when the call gives a dlength other than 8, selects the SPI type without dlength 8, or (type already SPI, no dlength in the call) the unit reads DLENgth other than 8; it reads the type and DLENgth again just before the data, and a refusal at that point says what the call already sent. There is no read-back (`DATA?` gets no reply and no
+    never sent, and is denied by analogy. Neither is ever sent. SPI trigger `data` (2026-12-09 and 2026-12-10, one unit): any list of EIGHT values, each 0, 1 or X, one value per bit, comma
+    separated (22 patterns incl. mixed X and ten random ones each fired only on their match byte); list index 0 is the FIRST bit on the wire (MSB first
+    on that bus). X is always sent in upper case (lower case is normalised). A list of any other length is refused; a list or a string such as `10100101` is
+    converted to the comma list and then judged. Only with the SPI type selected and DLENgth 8: the tool refuses before any write when the call gives a dlength other than 8, selects the SPI type without dlength 8, or (type already SPI, no dlength in the call) the unit reads DLENgth other than 8; it reads the type and DLENgth again just before the data, and a refusal at that point says what the call already sent. There is no read-back (`DATA?` gets no reply and no
     error): `applied` for `data` is null, and the value is not confirmed. A single value answered -200 and a number or hex string -224. The I2S trigger value was offset by one bit
     from the decode's word and the SENT trigger did not fire on a signal that decodes: both open (docs/protocol-notes.md)."""
     return await _run(lambda s: s.trigger_config(type=type, settings=settings, frequency=frequency))
@@ -560,12 +570,15 @@ async def sds_decode(
     tx threshold there (both sources were C1), so check both. The event list view D1 and OFF were set live (2026-12-09 13:38:34) with decode
     and bus 1 on and are allowed only in that state; D2 was set too (15:40:40, same state). Protocol selection: the eleven protocols of the
     tool each read back equal on bus 1 (`MANchester` reads back `MANChester`; `A429` is not offered; `USB20` was accepted and not applied: refused).
-    The per-protocol settings of bus 1 were each set to a new value and read back (2026-12-09 15:38-15:40): bus 2 settings stay unverified. Bus 2
-    itself: on, protocol SPI or IIC, off, only with decode and bus 1 on, read after this call's own switches (the bus-2 protocol also needs bus 2 on). UART baud
+    The per-protocol settings of bus 1 were each set to a new value and read back (2026-12-09 15:38-15:40), and so were those of bus 2 (2026-12-10, decode ON,
+    bus 2 ON, that protocol selected on bus 2, bus 1 OFF; every protocol of the tool, all its fields except the CAN FD nominal baud, which stays bus 1 only; the number format only
+    `BINary` and `HEX` on bus 2, UART parity only `NONE` and `ODD` on bus 2). Bus 2 itself: on, off and its protocol need decode ON (read after this call's own
+    switches), not bus 1; the bus-2 protocol, format and settings also need bus 2 on. The bus 2 decode RESULT stays unverified (`sds_decode_result` refuses it). Decode thresholds were seen stored
+    in steps of about 1/60 V (with every channel that was on at 1 V/div): a read-back up to one step from the value asked is reported with both values only while every channel that is on reads 1 V/div (cause not established); anything else compares exactly. UART baud
     takes `19200` or `9600` and stop `2` or `1` (the values set). Baud values need their unit token for CAN (`100kbps`, `50kbps`), FlexRay
-    (`10Mbps`, `5Mbps`) and CAN FD (`5Mbps`, `10Mbps`; nominal `100kbps` only): a bare number answered -224; LIN takes `19200` or `9600`.
-    Enum-like values that were not set (SPI cstype other than CS/NCS, I2S annotate RIGHt and avariant RJ, SENT format SSERial/ESERial) are refused. The unit
-    quantises thresholds (0.41 reads back 4.17E-01). The decode RESULT is read by `sds_decode_result` (bus 1, the protocols and formats listed there). The CAN
+    (`10Mbps`, `5Mbps`) and CAN FD (`5Mbps`, `10Mbps`; nominal `100kbps` only): a bare number answered -224; LIN takes `19200` or `9600` (bus 1) and `19200bps` or `9600bps` (bus 2).
+    Enum-like values that were not set (SPI cstype other than CS/NCS, I2S annotate RIGHt and avariant RJ, SENT format SSERial/ESERial) are refused. The decode thresholds read back
+    in steps of about 1/60 V (0.41 reads back 4.17E-01). The decode RESULT is read by `sds_decode_result` (bus 1, the protocols and formats listed there). The CAN
     `signal` setting (`CANH` = dominant level HIGH on the wire, the found value; `CANL` = dominant LOW) was set and read back on bus 1 (2026-12-09), with
     decode and the bus on and CAN selected: with the wrong one the unit decodes a CAN frame as garbage of the same shape; RX, TX and differential
     values answered -224 and are refused. The CAN trigger has no such setting."""
@@ -633,8 +646,13 @@ _area_tool("sds_search", "search", ["search", "search.edge", "search.slope", "se
            "`settings.mode_settings` (e.g. {\"mode\": \"SLOPe\", \"mode_settings\": {\"limit\": \"GREATerthan\"}}). The search MODE and the mode settings are sent only with search ON, read after this call's own switch "
            "(`enabled=true` together with settings is allowed: search is read ON after the switch, then the mode is written and read back, and the mode's settings "
            "are sent only against the mode the unit then reports); a call that switches search OFF and gives a mode or mode settings is refused with nothing sent. "
-           "The mode's time limits (tupper, tlower) are accepted under limit LESSthan only (judged before anything is written when the call or the unit's current "
-           "limit says so; with a mode change and no limit in the call after the mode write, and the refusal then lists what was written); limit takes LESSthan and GREATerthan; edge slope RISing and FALLing. In the SLOPe and INTerval "
+           "The mode's time limits (tupper, tlower) were set under limit LESSthan (2026-12-09) and GREATerthan, INNer and OUTer (2026-12-10; the lower limit under INNer and OUTer only after the upper "
+           "limit): the upper limit goes first, and the lower limit under INNer or OUTer is refused unless `tupper` is in the same call and above it (the upper limit is then written alone, read back, and the lower limit sent only if it applied; judged before anything is written when the call or the unit's current "
+           "limit says so; a `mode` equal to the mode in force counts as no change; a call that really changes the mode or switches search on and has a time field that needs the limit or the stored partner limit under INNer/OUTer is refused with nothing sent: change the mode in one call, the time limits in the next). The stored partner limit is read before the first write too: a `tupper` that is not above the stored `tlower` (the unit clamped an upper limit below the stored lower one, observed on the "
+           "interval trigger) is refused with nothing written, alone or together with `tlower`: writing the lower limit first was never observed for search, so lower the limits in steps that were (limit GREATerthan with `tlower`, then INNer or OUTer with `tupper`); limit takes all four values (INNer and OUTer were never read back as values in the run: only the changed upper limit and the time fields applying show they took effect; the result reads the limit back); edge slope RISing and FALLing. "
+           "Raising the lower level (`llevel`) above the upper one (SLOPe, RUNT) drags the upper level along (observed in SLOPe, 2026-12-10): the result says when the upper level moved without being written. "
+           "`copy` = `FROMtrigger` sends `:SEARch:COPY FROMtrigger`, observed twice in one state: search ON, mode EDGE, trigger type EDGE, the trigger source equal to the search source and the search slope RISing (the trigger slope was not read in the run; the tool requires RISing). It is sent only in that state, read just before (`copy` goes alone in its call): it CHANGES the search level "
+           "(0 to 1.65 V, the trigger level), has no read-back, and the result reports the EDGE search source, slope and level before and after and the trigger source and slope; TOTRigger and CANCel are refused. In the SLOPe and INTerval "
            "modes the slope and in the PULSe and RUNT modes the polarity READ BACK INVERTED on this unit (observed, cause unknown): the result shows the value as "
            "written in `mode_settings`, the raw read-back in `raw_readback`, and says so in `notes`. For those four fields the read-back is interpreted through the inversion: "
            "the requested value in force is applied (a same-value write too, with a note), an unchanged read-back showing the other value is NOT applied.", True)
@@ -655,12 +673,17 @@ async def sds_math(
     on and has that operation; set `operation` first. The filter frequency queries are never sent otherwise
     (they answered -200). Settings are refused (nothing sent) while the function is off, because the unit ignores them then: switch it
     on (`enabled=true`, alone or in the same call). `operation` accepts all 22 values of the guide on function 1 (each was set and read back, 2026-12-09);
-    functions 2-4 take on/off, `operation` ADD only while the operation already reads ADD (the observed same-value write) and `source1` under ADD only
-    (anything else is refused with nothing sent). `filter_lfrequency` is sent only under filter type LPASs and `filter_hfrequency` only under BPASs (the types
+    functions 2-4 take on/off and (2026-12-10, each with the function ON) all 22 `operation` values, `source1`, `source2` and `position` under ADD (`source1` under ADD only),
+    the fft_* fields under FFT (not `fft_autoset`) and `filter_type`, `filter_lfrequency` and `filter_hfrequency` under FILTer; on F2-F4 `fft_search` takes OFF and PEAK, `fft_window` HAMMing
+    and HANNing, `filter_type` LPASs, HPASs and BPASs only (the values set there). On function 1 (2026-12-10) `invert`, `position`, `scale`, `source2` and `label` are sent under operation ADD only
+    (the operation is read just before; anything else is refused with nothing sent), `scale` only from 5E4 to 1E5 (2E5 was accepted by the unit and left unchanged on F1 to F4), and the
+    operation-specific fields `average_num` (4 or 16; 8 answered -224), `integrate_gate`, `integrate_offset`, `eres_bits` (1.0 or 0.5 only, sent as `1.0` or `0.5`), `interpolate_coef` (2 or 5), `maxhold_sweeps` and `minhold_sweeps` under their operation, which are
+    read back in the result; `diff_dx` (5 and 2 were accepted and left unchanged), `label_text` (an unquoted text answered -200; one quoted string was sent by accident and accepted, which does NOT lift the rule that
+    `quote()` refuses quotes and that nothing sends quoted text), `fft_reset` and `fft_load` stay unverified and are refused. Anything else is refused with nothing sent. `filter_lfrequency` is sent only under filter type LPASs and `filter_hfrequency` only under BPASs (the types
     they were set under), the type read just before, never in a call that also changes the filter type, the operation or the function switch. The read-back depends on the
     operation in force (function on): operation, source1, source2, position, scale, label and label text under every operation, `invert` only under ADD,
     SUBTract, MULTiply and DIVision (it got no reply and -200 under the other 18, the unit alive: listed in `not_read`), the fft_* fields under FFT and, under
-    FILTer, filter_type, filter_lfrequency and filter_hfrequency (the last only under BPASs and BREJect); with the function off only ADD reads the generic fields.
+    FILTer, filter_type, filter_lfrequency and filter_hfrequency (the last only under BPASs and BREJect); with the function off only ADD reads the generic fields. On F2-F4 the generic fields are read under every operation by extension from F1 (only source1, source2, scale and position were read there, under ADD; label, label text and invert never). On F2-F4 only the FFT fields (without `fft_hscale` and `fft_load`) and the filter fields are read, as read on 2026-12-10: the other operations' fields (average, integrate, differentiate, ERES, interpolate, max/min hold) were read on F1 only and are listed in `not_read` with a note.
     `not_read` lists what was left out. Each operation keeps its own source1 (C1 under ADD, C2 under FFT, C1 under FILTer). `fft_autoset` NORMal (the only value
     sent) changes span, centre frequency and reference level; the result says so. `source1` is verified on functions 1-4 under ADD and on function 1 under FFT
     (2026-12-09); C3 and C4 are allowed by extension, never sent. The tool reads the operation in force just before and refuses `source1`
@@ -693,15 +716,28 @@ async def sds_measure_advanced(
     statistics: bool | None = None,
     reset_statistics: bool = False,
     settings: dict[str, Any] | None = Field(default=None, description="Advanced-measurement style / statistics settings"),
+    reach: Literal["enter", "leave"] | None = Field(default=None, description="`enter`: reads measurement and mode first; from OFF+SIMPle sends measurement ON then mode ADVanced, from ON+SIMPle only the mode step, each read back (ON+ADVanced: already there, nothing sent); `leave`: from ON+ADVanced sends mode SIMPle then measurement OFF, from ON+SIMPle only OFF, from OFF+ADVanced only mode SIMPle, each read back (OFF+SIMPle: already there). Alone in the call; any other starting state (enter from OFF+ADVanced, an unreadable mode) is refused with nothing sent"),
 ) -> dict[str, Any]:
     """Advanced measurement setup (mode ADVanced): read the items and statistics state, or configure item type,
     sources and on/off, statistics on/off and reset. Values are read with sds_measure_advanced_values. Verified on one unit
     (2026-12-09): items 3 and 4 were set, so any item 1-12 is allowed; the fifteen types PKPK, MAX, MIN, AMPL, TOP, BASE, MEAN, RMS,
     FREQ, PER, RISE, FALL, PWID, NWID, DUTY; source1 C1 and C2 were set, any of C1-C4 that is on is allowed (C3 and C4 by extension);
     item on/off, statistics on/off and reset, with measurement ON and mode ADVanced; the item setters were observed with statistics ON
-    and also OFF (2026-12-09 13:57: TYPE, SOUR1 and ON each read back). By extension, never sent: items 1, 2 and 5-12, source1 C3 and C4.
+    and also OFF (2026-12-09 13:57: TYPE, SOUR1 and ON each read back). Items 1, 2 and 5-12 (2026-12-10): type FREQ, source1 C2 and on/off were set and read back. By extension, never sent: source1 C3 and C4. The result reads the touched
+    items' enable, type and source1 back; `source2` is read for items 1, 2 and 12 only (the only items it was ever queried on) and is null with a note for the others.
     A reset only with statistics already on and not in the same call as a statistics switch. Other types (OVSP and ALL were only read),
-    source2, the style and any other state are refused as unverified with nothing sent."""
+    source2, the style and any other state are refused as unverified with nothing sent.
+    `reach` gets to and from the state the item setters need (measurement ON, mode ADVanced), each step sent only in a state it was observed in
+    (one unit, 2026-12-09 and 2026-12-10). It reads `:MEAS?` and `:MEAS:MODE?` first. `enter`: from OFF+SIMPle it sends `:MEASure ON`, reads `:MEAS?`
+    (must be ON), sends `:MEASure:MODE ADVanced`, reads `:MEAS:MODE?` (must be ADVanced); from ON+SIMPle (a unit that ignored the mode step, or a
+    measurement left on) only the mode step; ON+ADVanced is already there and nothing is sent. `leave`: from ON+ADVanced it sends `:MEASure:MODE SIMPle`,
+    reads it, sends `:MEASure OFF`, reads it; from ON+SIMPle only `:MEASure OFF`; from OFF+ADVanced only `:MEASure:MODE SIMPle`; OFF+SIMPle is already there.
+    Every other start (`enter` from OFF+ADVanced, an unreadable mode) is refused with nothing sent. A step that does not read back as sent stops the sequence,
+    and the error says exactly what was written, in order, and what measurement state and mode the unit reads then. `reach` goes alone in its call
+    (with items, statistics, reset or settings it is refused, nothing sent). Statistics were not read or set in the 2026-12-10 run."""
+    if reach is not None:
+        alone = not (items or statistics is not None or reset_statistics or settings)
+        return await _run(lambda s: s.advanced_reach(reach, alone=alone))
     return await _run(lambda s: s.advanced_config(items, statistics, reset_statistics, settings)
                       if (items or statistics is not None or reset_statistics or settings) else s.advanced_state())  # reads items 1, 2, 12
 
@@ -716,7 +752,7 @@ async def sds_measure_advanced_values(
     analog source that is on, no second source and an item type that was observed answering (PKPK, OVSP, MAX, MIN, AMPL, TOP, BASE,
     MEAN, RMS, FREQ, PER, RISE, FALL, PWID, NWID, DUTY; one unit, 2026-12-09). Other types and items with a second source are refused
     as unverified. A value or statistic the unit answers with `****` (not measurable on the signal, e.g. a duty cycle on a flat
-    input) is null with a note. Values were read on items 1-4 only: items 5-12 are allowed by extension, never queried. With
+    input) is null with a note. Values were read on items 1-5 (item 5: value and all six statistics, 2026-12-10 11:47): items 6-12 are allowed by extension, never queried. With
     statistics switched off the unit answered the text OFF to P1 MEAN with P1 of type PKPK (observed once, no hang): that is
     reported as `statistics_off` with null values, and nothing else is asked with statistics off (P1 must be on and of type PKPK).
     Statistics are asked for after a 2 s settle wait."""

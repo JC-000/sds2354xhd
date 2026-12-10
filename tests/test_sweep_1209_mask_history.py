@@ -99,4 +99,4 @@ def test_history_play_with_history_off_is_refused_with_nothing_sent_and_a_read_b
 
     fake.write = write
     out = s.area_config("history", settings={"play": "FORWards"})
-    assert out["applied_detail"]["play"] is None and out["applied"] is True
+    assert out["applied_detail"]["play"] is None and out["applied"] is None  # R46-1: a finished playback and an ignored write read the same

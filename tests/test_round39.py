@@ -40,7 +40,7 @@ def decode_state(fake, decode=True, bus1=True, bus2=False):
     ("V5 decode and bus 1 off, protocol", dict(decode=False, bus1=False), 1, dict(protocol="SPI")),
     ("E bus 1 off, protocol", dict(decode=True, bus1=False), 1, dict(protocol="SPI")),
     ("F bus 1 off, format", dict(decode=True, bus1=False), 1, dict(format="HEX")),
-    ("G bus 2 on but bus 1 off, protocol", dict(decode=True, bus1=False, bus2=True), 2, dict(protocol="SPI")),
+    ("G bus 2 protocol with decode off", dict(decode=False, bus1=False, bus2=True), 2, dict(protocol="SPI")),  # (2026-12-10: bus 1 is not gated)
     ("H bus switched off in the call, with settings", dict(decode=True, bus1=True), 1, dict(enabled=False, settings={"sclthreshold": 0.2})),
 ])
 def test_decode_protocol_format_and_settings_are_refused_unless_decode_and_that_bus_are_on_with_nothing_sent(name, state, bus, kw):
@@ -233,13 +233,12 @@ def f_on(fake, n, op="ADD"):
 
 @pytest.mark.parametrize("n", [2, 3, 4])
 @pytest.mark.parametrize("cur", ["FFT", "SUBTract", "FILTer"])
-def test_f2_to_f4_operation_add_is_refused_unless_the_operation_already_reads_add(n, cur):
+def test_f2_to_f4_operation_add_over_another_operation_is_sent_since_the_1210_sweep(n, cur):
+    # 2026-12-10: all 22 operations were set on F2, F3 and F4 with the function ON and read back equal, so ADD over any operation is no longer refused
     fake, s = mk()
     f_on(fake, n, cur)
-    with pytest.raises(NotAllowed, match="unverified"):
-        s.math_config(n, settings={"operation": "ADD"})
-    assert fake.writes() == []
-    assert "ADD" in cmd_refusal("math.function2to4.other_settings") and "read ADD" in cmd_refusal("math.function2to4.other_settings")
+    out = s.math_config(n, settings={"operation": "ADD"})
+    assert fake.writes() == [f":FUNCtion{n}:OPERation ADD"] and out["applied"] is True and out["operation"] == "ADD"
 
 
 @pytest.mark.parametrize("n", [2, 3, 4])

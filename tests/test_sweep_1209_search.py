@@ -29,7 +29,11 @@ def search_on(s, mode="EDGE"):
 ])
 def test_search_mode_settings_are_set_and_read_back(mode, vals):
     fake, s = mk()
-    out = s.area_config("search", settings={"mode": mode, "mode_settings": vals}, enabled=True)
+    if "tupper" in vals:  # R46-2: time fields need the stored partner limit, so the mode is changed in one call and the time limits go in the next
+        s.area_config("search", settings={"mode": mode}, enabled=True)
+        out = s.area_config("search", settings={"mode_settings": vals})
+    else:
+        out = s.area_config("search", settings={"mode": mode, "mode_settings": vals}, enabled=True)
     ms = out["mode_settings"]
     for k, v in vals.items():
         if isinstance(v, float):
@@ -90,14 +94,12 @@ def test_the_edge_slope_is_not_inverted():
     assert out["mode_settings"]["slope"] == "FALLing" and "raw_readback" not in out and out["applied"] is True
 
 
-@pytest.mark.parametrize("limit", ["INNer", "OUTer"])
-def test_search_limits_other_than_the_two_observed_are_refused_with_nothing_sent(limit):
+@pytest.mark.parametrize("limit", ["INNer", "OUTer", "GREATerthan", "LESSthan"])
+def test_search_limits_are_all_four_since_the_1210_sweep(limit):
     fake, s = mk()
     search_on(s, "PULSe")
-    n = len(fake.writes())
-    with pytest.raises(NotAllowed, match="unverified"):
-        s.area_config("search", settings={"mode_settings": {"limit": limit}})
-    assert len(fake.writes()) == n
+    out = s.area_config("search", settings={"mode_settings": {"limit": limit}})
+    assert f":SEARch:PULSe:LIMit {limit}" in fake.writes() and out["applied"] is True
 
 
 def test_search_edge_slope_alternate_and_polarity_values_outside_the_observed_are_refused():
@@ -109,33 +111,37 @@ def test_search_edge_slope_alternate_and_polarity_values_outside_the_observed_ar
     assert len(fake.writes()) == n
 
 
-def test_search_time_fields_are_refused_under_a_limit_other_than_less_than_and_the_limit_write_is_reported():
+def test_search_time_fields_under_inner_and_outer_need_the_upper_limit_in_the_same_call_for_the_lower_one():
+    # 2026-12-10: tupper under GREATerthan, INNer and OUTer applied; tlower under INNer and OUTer only after tupper 2E-3 had been set (refused alone, before any write)
     fake, s = mk()
     search_on(s, "PULSe")
     n = len(fake.writes())
-    with pytest.raises(NotAllowed, match="unverified under limit GREATerthan"):  # judged BEFORE any write of the call (R39-10)
-        s.area_config("search", settings={"mode_settings": {"limit": "GREATerthan", "tupper": 1e-6}})
+    with pytest.raises(NotAllowed, match="unverified under limit INNer"):  # judged BEFORE any write of the call (R39-10)
+        s.area_config("search", settings={"mode_settings": {"limit": "INNer", "tlower": 1e-7}})
     assert len(fake.writes()) == n
-    s.area_config("search", settings={"mode_settings": {"limit": "GREATerthan"}})
+    s.area_config("search", settings={"mode_settings": {"limit": "OUTer"}})
     n = len(fake.writes())
-    with pytest.raises(NotAllowed, match="unverified under limit GREATerthan"):  # the limit read now
-        s.area_config("search", settings={"mode_settings": {"tlower": 5e-7}})
+    with pytest.raises(NotAllowed, match="unverified under limit OUTer"):  # the limit read now
+        s.area_config("search", settings={"mode_settings": {"tlower": 1e-7}})
     assert len(fake.writes()) == n
+    out = s.area_config("search", settings={"mode_settings": {"tlower": 1e-7, "tupper": 2e-3}})
+    w = [c.split(" ")[0] for c in fake.writes()]
+    assert w.index(":SEARch:PULSe:TUPPer") < w.index(":SEARch:PULSe:TLOWer") and out["applied"] is True
     s.area_config("search", settings={"mode_settings": {"limit": "LESSthan", "tupper": 1e-6, "tlower": 5e-7}})
     assert any(c.startswith(":SEARch:PULSe:TUPPer") for c in fake.writes())
 
 
-def test_a_search_time_refusal_that_can_only_come_after_writes_lists_exactly_what_was_written():
+def test_a_search_time_field_with_a_mode_change_and_no_limit_is_refused_with_nothing_sent():
     fake, s = mk()
     search_on(s, "INTerval")
-    s.area_config("search", settings={"mode_settings": {"limit": "GREATerthan"}})  # INTerval keeps GREATerthan
+    s.area_config("search", settings={"mode_settings": {"limit": "INNer"}})  # INTerval keeps INNer
     s.area_config("search", settings={"mode": "PULSe"})
     n = len(fake.writes())
-    # the mode change and no limit in the call: the limit that will be in force is only known after the mode write
-    with pytest.raises(NotAllowed, match="Already written by this call: mode") as e:
-        s.area_config("search", settings={"mode": "INTerval", "mode_settings": {"tupper": 1e-6}})
-    assert "Nothing of the time fields was sent" in str(e.value)
-    assert fake.writes()[n:] == [":SEARch:MODE INTerval"]
+    # the mode change and no limit in the call: the limit that will be in force cannot be read before the mode is written (R46-2): refused up front
+    with pytest.raises(NotAllowed, match="Nothing was sent") as e:
+        s.area_config("search", settings={"mode": "INTerval", "mode_settings": {"tlower": 1e-7}})
+    assert "one call, then the time limits in the next" in str(e.value)
+    assert fake.writes()[n:] == []
 
 
 def test_search_mode_and_settings_are_refused_with_search_switched_off_in_the_same_call_with_nothing_sent():

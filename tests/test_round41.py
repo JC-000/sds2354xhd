@@ -27,13 +27,13 @@ def ready(fake, proto, fmt):
 DLEN = (("TRIGGER", ""), ("SPI", ""), ("DLENGTH", ""))
 
 
-# R41-1: only the three lists that were sent
-@pytest.mark.parametrize("value", [[1, 0, "X", 0, 0, 1, 0, 1], "1X0X0X0X", "00000000", "0,0,0,0,0,0,0,1", "X,1,1,1,1,1,1,1"])
-def test_r41_1_a_list_that_was_not_sent_is_refused_and_the_message_names_the_three(value):
+# R41-1 (superseded 2026-12-10 by the SPI sweep: any list of eight 0/1/X values is sent; any other length is refused, see test_sweep_1210_spi.py)
+@pytest.mark.parametrize("value", ["0,1,0,1,1", "1,0,1,0,0,1,0,1,0", "X"])
+def test_r41_1_a_list_of_another_length_is_refused_and_the_message_says_eight(value):
     fake, s = mk()
     s.trigger_config(type="SPI")
     n = len(fake.writes())
-    with pytest.raises(NotAllowed, match="1,0,1,0,0,1,0,1; 1,1,1,1,1,1,1,1; X,X,X,X,X,X,X,X"):
+    with pytest.raises(NotAllowed, match="exactly 8 values"):
         s.trigger_config(settings={"data": value})
     assert len(fake.writes()) == n and fake.spi_data_sent == []
 
