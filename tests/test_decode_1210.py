@@ -10,7 +10,7 @@ from siglent_sds2354xhd.errors import NotAllowed, ScopeError
 from siglent_sds2354xhd.groups import group
 from siglent_sds2354xhd.scpi import header_parts
 from siglent_sds2354xhd.scope import Scope
-from siglent_sds2354xhd.status import DECODE_RESULT_FORMATS, cmd_refusal, setter_status
+from siglent_sds2354xhd.status import DECODE_RESULT_FORMATS, DECODE_RESULT_FORMATS_BUS2, cmd_refusal, setter_status
 
 
 def mk():
@@ -171,7 +171,9 @@ def test_decode_off_bus_off_and_bus_2_are_refused_for_every_protocol(proto):
     with pytest.raises(NotAllowed, match="bus 1 is off"):
         s.decode_result(1)
     ready(fake, proto, KEYS[proto][1], bus=2)
-    with pytest.raises(NotAllowed, match="other_bus"):
+    if DECODE_RESULT_FORMATS_BUS2.get(proto) == KEYS[proto][1] and proto != "UART":
+        return  # IIC, SPI and CAN in HEX are read on bus 2 since 2026-12-10 (tests/test_bus2_results_1210.py)
+    with pytest.raises(NotAllowed, match="other_bus"):  # UART in ASCii, LIN, I2S, Manchester and SENT were never read on bus 2
         s.decode_result(2)
     assert res_queries(fake) == []
 

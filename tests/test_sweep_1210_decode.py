@@ -165,7 +165,7 @@ def test_bus_2_iis_annotate_right_is_refused():
         s.decode_config(2, settings={"annotate": "RIGHt"})
 
 
-def test_bus_2_decode_result_stays_unverified():
+def test_bus_2_decode_result_for_a_pair_not_read_stays_unverified():  # (bus 2 UART in the stored format here, not HEX; see tests/test_bus2_results_1210.py)
     assert "never sent" in cmd_refusal("query.decode_result.other_bus")
     fake, s = mk()
     bus2(s, "UART")

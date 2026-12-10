@@ -16,11 +16,12 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from .decode_results import PARSERS, PROTOCOL_NOTES, can_wrong_signal_shape, cut_warnings, parse_uart_result  # noqa: F401  (parse_uart_result is re-exported)
+from .decode_results import (PARSERS, PROTOCOL_NOTES, UART_HEX_NOTE, can_wrong_signal_shape, cut_warnings, parse_uart_hex_result,  # noqa: F401
+                             parse_uart_result)  # (parse_uart_result is re-exported)
 from .errors import NotAllowed, ScopeError
 from .groups import PER_SOURCE_LEVEL_GROUPS, GroupMixin, coerce_bool, group, source_name
 from .scpi import canon_reply, choose, onoff, parse_int
-from .status import (DECODE_RESULT_FORMATS, HOLD_MODES, HOLDOFF_OBSERVED, MATH_SET_OPERATIONS, PARTNER_ONE_WAY, PARTNER_SOURCES,
+from .status import (DECODE_RESULT_FORMATS, DECODE_RESULT_FORMATS_BUS2, HOLD_MODES, HOLDOFF_OBSERVED, MATH_SET_OPERATIONS, PARTNER_ONE_WAY, PARTNER_SOURCES,
                      TIME_LIMIT_OBSERVED)
 
 TRIGGER_TYPES = ("EDGE", "PULSe", "SLOPe", "INTerval", "PATTern", "RUNT", "WINDow", "DROPout", "VIDeo",
@@ -107,9 +108,13 @@ class SurfaceMixin(GroupMixin):
             raise NotAllowed(f"{gname} {key}: the stored {other} could not be read, so the order of the two limits cannot be judged. Nothing of the time fields was sent." + tail)
         if (key == "tupper" and want <= stored) or (key == "tlower" and want >= stored):
             way = (f"Set {other} first (or give both in one call)" if not gname.startswith("search.") else
-                   "Under INNer or OUTer a lone tlower and a down pair are refused for search (never observed): set limit GREATerthan with tlower, then limit INNer or OUTer with tupper")
+                   ("Under INNer or OUTer a lone tlower and a single tupper that is not above the stored tlower are refused for search: give tlower and tupper together (search INTerval writes the lower limit first for a down move)"
+                    if gname in SEARCH_PAIR_GROUPS else
+                    "Under INNer or OUTer a lone tlower and a down pair are refused for search (never observed): set limit GREATerthan with tlower, then limit INNer or OUTer with tupper"))
             raise NotAllowed(f"{gname} {key} {want:g} would not keep the upper limit above the lower one: the unit stores {other} {stored:g}, and the unit clamped an upper limit "
-                             f"below the stored lower limit (interval trigger, 2026-12-10; the same is assumed for the search modes, by extension). {way}. "
+                             + ("written below the stored lower limit (search INTerval, 2026-12-10: 2.00E-05 written over 9.00E-04 read back 9.01E-04)" if gname in SEARCH_PAIR_GROUPS else
+                                "below the stored lower limit (interval trigger, 2026-12-10; the same is assumed for the search modes, by extension)")
+                             + f". {way}. "
                              "Nothing of the time fields was sent." + tail)
 
     def _pair_write_order(self, gname: str, vals: dict[str, Any], search: bool = False, written: str = "") -> str:
@@ -118,7 +123,8 @@ class SurfaceMixin(GroupMixin):
         limit is below the stored upper limit (the down move that applied on 2026-12-09 15:22:52: `TLOW 2E-4` then `TUPP 4E-4` with 9E-4 and 1.1E-3 stored). The stored values are
         the ones the unit REPORTS (under INNer it reports a tupper below the stored tlower clamped above it, so the reported pair is normally in order). When the reported pair is itself
         out of order (tlower 2E-3 over tupper 4E-4, as under LESSthan at 15:23:24; there `TUPP 1.1E-3` then `TLOW 9E-4` was sent and applied) `tupper` goes first, the order on record. Search
-        modes: only `tupper` first was ever observed, so a call that would need the lower limit first is refused with nothing written."""
+        modes: for search INTerval (2026-12-10, `SEARCH_PAIR_GROUPS`) the lower limit first was observed applied under INNer and OUTer, so a down move returns `tlower`; for the
+        other search modes only `tupper` first was ever observed, so a call that would need the lower limit first is refused with nothing written."""
         new_u, new_l = float(vals["tupper"]), float(vals["tlower"])
         stored = self._gread(gname, only={"tlower", "tupper"})
         self._pair_seen = dict(stored)
@@ -130,6 +136,15 @@ class SurfaceMixin(GroupMixin):
             return "tupper"
         if not search:
             return "tlower" if new_l < old_u and old_u > old_l else "tupper"
+        if gname in SEARCH_PAIR_GROUPS:
+            # search INTerval under INNer and OUTer (2026-12-10 13:03, live-probe-results-1210b steps 1-2, 12 and 17-18): with the stored pair in order, the lower limit written first
+            # (below the stored upper limit) applies, and the upper limit written after it (above the new lower limit) applies. The new upper limit is not above the stored lower
+            # one here, and the new lower limit is below the new upper one (judged before), so the lower limit is below the stored upper limit when the stored pair is in order.
+            if new_l < old_u and old_u > old_l:
+                return "tlower"
+            raise NotAllowed(f"{gname}: the stored time limits read tlower {old_l:g} and tupper {old_u:g}, not an ordered pair, and the new upper limit {new_u:g} is not above the "
+                             "stored lower one: the order in which to write the two limits cannot be judged from what was observed (an ordered stored pair only). "
+                             "Nothing of the time fields was sent." + tail)
         raise NotAllowed(f"{gname} tupper {new_u:g} is not above the stored tlower {old_l:g}: the upper limit would pass below the lower limit, which the unit clamps, and writing "
                          "the lower limit first was never observed for the search modes. Get there in steps that were observed: set limit GREATerthan with tlower first, then set "
                          "limit INNer or OUTer together with tupper (a single tupper is judged against the stored tlower). Nothing of the time fields was sent." + tail)
@@ -529,6 +544,11 @@ class SurfaceMixin(GroupMixin):
         query. With decode off the unit answered an empty table, `i2c,address,data;` (2026-12-09 15:08:07): meaningless, so the tool reports
         decode as off instead. For CAN the signal type (`CANH` or `CANL`) is read too and returned as `can_signal`.
 
+        Bus 2 (2026-12-10, one unit): UART in HEX with parity NONE (read right before), IIC, SPI and CAN in HEX, in the same state with bus 2 on. The IIC, SPI and CAN
+        replies were the same text as bus 1 on the same capture. Bus 1 UART in HEX stays refused. Two observations on bus 2, with no cause claimed: a read with the
+        acquisition RUNNING gave the same text as the read after the stop (UART, once; the tool still requires it stopped), and a read with bus 2 OFF still returned the
+        full UART table (UART, once): that reply is stale, not live, so the tool refuses with the bus off.
+
         CUT RESULTS: a frame that runs past the right edge of the screen is not returned whole. Where the evidence shows how that looks the
         result carries `frame_cut_suspected` and a `warnings` entry for IIC only (the reply has no closing `;`; the cut reply was the address only).
         For CAN, UART, SPI and I2S no cut reply was ever seen (the `1,0x7F` after a complete CAN record, returned as `trailing_text`, is not shown to
@@ -536,8 +556,6 @@ class SurfaceMixin(GroupMixin):
         the reply, so put the whole frame on the screen (a slower timebase) before trusting a short result."""
         n = _bus(bus)
         self._require_verified("query.decode_result")
-        if n != 1:
-            self._require_verified("query.decode_result.other_bus")  # only bus 1 was queried
         if not self._b(":DEC?"):
             raise NotAllowed("decode is switched off: its result was not queried (with decode off the unit answers an empty "
                              "table, which says nothing about the bus). Switch decode on with sds_decode first")
@@ -549,9 +567,23 @@ class SurfaceMixin(GroupMixin):
         if proto not in DECODE_RESULT_FORMATS:
             self._require_verified("query.decode_result.other_protocol")  # FlexRay, CAN FD and MIL-STD-1553 were never queried
         fmt = canon_reply(self.query(f":DEC:BUS{n}:FORM?"), DECODE_FORMATS)
-        if fmt != DECODE_RESULT_FORMATS.get(proto):
+        if n == 1 and fmt != DECODE_RESULT_FORMATS.get(proto):
             self._require_verified("query.decode_result.other_format")  # each protocol was queried in one number format only
         g = group(f"decode.{proto.lower()}")
+        if n == 2:
+            # bus 2 was read for UART (HEX, parity NONE), IIC, SPI and CAN (HEX) only (2026-12-10); every other pair, LIN, I2S, Manchester and SENT included, never
+            if DECODE_RESULT_FORMATS_BUS2.get(proto) != fmt:
+                try:
+                    self._require_verified("query.decode_result.other_bus")
+                except NotAllowed as ex:
+                    raise NotAllowed(f"{ex} Bus 2 reads protocol {proto}, number format {fmt}. The result was not queried.") from None
+            if proto == "UART":
+                parity = canon_reply(self.query(g.header(g.field("parity"), n) + "?"), ("NONE", "ODD", "EVEN", "MARK", "SPACe"))
+                if parity != "NONE":
+                    try:
+                        self._require_verified("query.decode_result.other_bus")
+                    except NotAllowed as ex:
+                        raise NotAllowed(f"{ex} Bus 2 UART reads parity {parity or '(unreadable)'}: the HEX reply was seen with parity NONE only. The result was not queried.") from None
         for f in g.fields:
             if f.kind == "s" and f.readable:
                 src = self.query(g.header(f, n) + "?").strip()
@@ -571,6 +603,8 @@ class SurfaceMixin(GroupMixin):
         if can_signal is not None:
             out["can_signal"] = can_signal
         key, parser = PARSERS[proto] if proto in PARSERS else (proto.lower(), lambda _t: None)
+        if n == 2 and proto == "UART" and fmt == "HEX":
+            parser = parse_uart_hex_result  # bus 2 only (read there); bus 1 UART HEX is refused above, and with allow_unverified it stays raw
         parsed = parser(text) if len(text) <= max_chars else None
         notes: list[str] = []
         if parsed is not None:
@@ -588,6 +622,8 @@ class SurfaceMixin(GroupMixin):
             out["warnings"] = warnings
         if proto in PROTOCOL_NOTES:
             notes.append(PROTOCOL_NOTES[proto])
+        if n == 2 and proto == "UART" and fmt == "HEX":
+            notes.append(UART_HEX_NOTE)
         if notes:
             out["notes"] = notes
         return out
@@ -625,8 +661,20 @@ SEARCH_INVERTED: dict[tuple[str, str], dict[str, str]] = {
     ("search.runt", "polarity"): {"POSitive": "NEGative", "NEGative": "POSitive"},
 }
 SEARCH_MODES = ("EDGE", "SLOPe", "PULSe", "INTerval", "RUNT")
+# The search mode whose limit pairs were observed (2026-12-10 13:03-13:04, live-probe-results-1210b, search INTerval only): the unit stores a separate (tlower, tupper) pair for each of the four
+# limit modes and writing LIMit swaps in that mode's pair; under INNer and OUTer the lower limit written first (below the stored upper one) applies, an upper limit written below the stored
+# lower one was stored just above it (2.00E-05 written over a lower limit of 9.00E-04 read back 9.01E-04; one value, the rule at other values is not established; an upper
+# limit 1E-9 above the lower one applied), a lower limit written above the stored upper one is accepted and not applied. The other search modes were never run that way: their
+# time-limit logic is unchanged (upper limit first only).
+SEARCH_PAIR_GROUPS = frozenset({"search.interval"})
 SEARCH_TIME_RULE = ("the time fields were seen applied under the limits LESSthan (2026-12-09), GREATerthan, INNer and OUTer (2026-12-10), the lower limit under INNer and OUTer "
                     "only after the upper limit was set in the same run: give `tupper` in the same call or set the limit first")
+
+
+def _time_rule(mode_group: str) -> str:
+    if mode_group in SEARCH_PAIR_GROUPS:
+        return (SEARCH_TIME_RULE + "; search INTerval: a lone lower limit below the stored upper one applied on 2026-12-10 13:03, the tool still sends it only with `tupper` in the call")
+    return SEARCH_TIME_RULE
 # measurement-setup fields set with measurement OFF only (15:15:05-15:15:16); `gate` and `gate_ga` were set with it ON, the threshold type and source are older rows
 MEASURE_SETUP_OFF_ONLY = {"mode", "astrategy", "astrategy_base", "astrategy_top", "threshold_absolute", "threshold_percent"}
 AREA_ONLY: dict[str, set[str]] = {"acquire_extra": {"amode", "mmanagement", "mode", "resolution", "numacq", "srate"}}
@@ -678,19 +726,33 @@ class AreasMixin(SurfaceMixin):
                         lim = canon_reply(self.query(lg.header(lg.field("limit")) + "?"), PULSE_LIMITS)
                     else:
                         lim = None  # a mode change or switch-on without a limit: not known before sending (refused below when the time fields need it)
-                    if not mode_same and (lim is None or (lim in ("INNer", "OUTer") and "tupper" in mode_vals)):
+                    pair_group = mode_group in SEARCH_PAIR_GROUPS
+                    both_timed = "tlower" in mode_vals and "tupper" in mode_vals
+                    # the unit stores one (tlower, tupper) pair per limit mode (search INTerval, 2026-12-10): when this call writes the limit mode (and it is not the one in force) or changes the
+                    # search mode, the partner limit that matters is the one stored for the NEW mode, readable only after that write. The limit in force is read here, before any write.
+                    fresh_pair = False
+                    if pair_group and lim in ("INNer", "OUTer") and "limit" in mode_vals:
+                        fresh_pair = (not mode_same) or canon_reply(self.query(lg.header(lg.field("limit")) + "?"), PULSE_LIMITS) != lim
+                    if pair_group and lim in ("INNer", "OUTer") and fresh_pair and not both_timed and "tupper" in mode_vals:
+                        raise NotAllowed(f"{mode_group} tupper {mode_vals['tupper']!r}: this call " + ("changes the search mode or switches search on" if not mode_same else f"changes the limit mode to {lim}")
+                                         + f" with a single time limit, and the unit stores a separate lower/upper pair for each limit mode, so the partner limit that matters is the one stored for "
+                                         f"{lim}, which can only be read after the write. Nothing was sent. Two calls work: " + ("change the search mode (or switch search on) first, then give limit and tupper"
+                                                                                                                                  if not mode_same else f"set limit {lim} first, then tupper (or give tlower and tupper together)"))
+                    if not mode_same and (lim is None or (lim in ("INNer", "OUTer") and "tupper" in mode_vals and not (pair_group and both_timed))):
                         # the stored partner limit could only be read under another mode or with search off, which this module does not trust: refused with nothing written
                         raise NotAllowed(f"{mode_group} time fields: this call switches search on or changes the mode, and the time limits need the stored partner limit (or the limit) read under the "
-                                         "mode in force, which cannot be read before the mode is written. Nothing was sent. Change the mode (or switch search on) in one call, then the time limits in the next")
+                                         "mode in force, which cannot be read before the mode is written. Nothing was sent. Change the mode (or switch search on) in one call, then the time limits in the next"
+                                         + (" (two calls work; with search INTerval, limit INNer or OUTer and BOTH tlower and tupper, one call works)" if pair_group else ""))
                     if lim is not None and (lim not in PULSE_LIMITS or (lim in ("INNer", "OUTer") and "tlower" in mode_vals and "tupper" not in mode_vals)):
-                        raise NotAllowed(f"{mode_group} time fields: unverified under limit {lim or '(unreadable)'} on this firmware ({SEARCH_TIME_RULE}). "
+                        raise NotAllowed(f"{mode_group} time fields: unverified under limit {lim or '(unreadable)'} on this firmware ({_time_rule(mode_group)}). "
                                          "Nothing was sent")
                     if lim in ("INNer", "OUTer") and "tlower" in mode_vals and "tupper" in mode_vals and float(mode_vals["tupper"]) <= float(mode_vals["tlower"]):
                         raise NotAllowed(f"{mode_group} tupper {mode_vals['tupper']!r} is not above tlower {mode_vals['tlower']!r}: under limit {lim} the lower limit was seen applied only "
                                          "after an upper limit above it was set (tupper 2E-3 or 3E-3 over tlower 1E-7). Nothing was sent")
-                    if lim in ("INNer", "OUTer") and mode_same:
+                    if lim in ("INNer", "OUTer") and mode_same and not fresh_pair:
                         # the stored partner is read now only when no switch-on or mode change of this call comes first (values read with search off, or under the old mode, may not be the
-                        # ones in force then; such a call with a time field that needs it was refused above)
+                        # ones in force then; such a call with a time field that needs it was refused above), and no limit-mode write of this call changes which pair is stored
+                        # (with one, the pair is read after that write, in `_search_apply`)
                         if "tupper" in mode_vals and "tlower" not in mode_vals:
                             self._pair_order(mode_group, mode_vals, lim)
                         elif "tupper" in mode_vals and "tlower" in mode_vals:
@@ -920,6 +982,7 @@ class AreasMixin(SurfaceMixin):
         applied: dict[str, Any] = {}
         timed = [p for p in plan if p[0].key in ("tlower", "tupper")]
         two_step = False
+        pair_first = "tupper"
         if timed:
             written = already
             if "limit" in vals:
@@ -932,14 +995,16 @@ class AreasMixin(SurfaceMixin):
             lg = group(mode_group)
             lim = canon_reply(self.query(lg.header(lg.field("limit")) + "?"), PULSE_LIMITS)
             if lim not in PULSE_LIMITS or (lim in ("INNer", "OUTer") and any(p[0].key == "tlower" for p in timed) and not any(p[0].key == "tupper" for p in timed)):
-                raise NotAllowed(f"{mode_group} {', '.join(p[0].key for p in timed)}: unverified under limit {lim or '(unreadable)'} on this firmware ({SEARCH_TIME_RULE}). "
+                raise NotAllowed(f"{mode_group} {', '.join(p[0].key for p in timed)}: unverified under limit {lim or '(unreadable)'} on this firmware ({_time_rule(mode_group)}). "
                                  f"Nothing of the time fields was sent. Already written by this call: {written or 'nothing'}")
             if lim in ("INNer", "OUTer") and len(timed) == 2:
                 # the lower limit under INNer and OUTer applied only after an upper limit ABOVE it was in force: the upper one is written alone and read back first
                 if float(vals["tupper"]) <= float(vals["tlower"]):
                     raise NotAllowed(f"{mode_group} tupper {vals['tupper']!r} is not above tlower {vals['tlower']!r}: under limit {lim} the lower limit was seen applied only after an "
                                      f"upper limit above it was set (tupper 2E-3 or 3E-3 over tlower 1E-7). Nothing of the time fields was sent. Already written by this call: {written or 'nothing'}")
-                self._pair_write_order(mode_group, vals, search=True, written=written)  # the stored lower limit is read before the first time field goes out; refused if tupper is not above it
+                # the stored pair is read here, after this call's own limit write (it is the pair stored for the limit mode now in force): the upper limit first when it is above the stored
+                # lower limit; for search INTerval the lower limit first otherwise (a down move); refused with nothing of the time fields written in any other case
+                pair_first = self._pair_write_order(mode_group, vals, search=True, written=written)
                 two_step = True
             elif lim in ("INNer", "OUTer") and len(timed) == 1:
                 self._pair_order(mode_group, vals, lim, written)  # (tlower alone is refused above; a single tupper is judged against the stored tlower)
@@ -947,12 +1012,24 @@ class AreasMixin(SurfaceMixin):
         normal = [p for p in plan if p not in inverted]
         normal.sort(key=lambda p: p[0].key == "tlower")  # the upper time limit before the lower one (the lower limit under INNer and OUTer applied after it)
         batches = [normal]
-        if two_step:
+        if two_step and pair_first == "tupper":
             batches = [[p for p in normal if p[0].key != "tlower"], [p for p in normal if p[0].key == "tlower"]]
+        elif two_step:
+            # a down move (search INTerval): the lower limit alone first, read back, then the rest including the upper limit
+            batches = [[p for p in normal if p[0].key == "tlower"], [p for p in normal if p[0].key != "tlower"]]
         for bi, batch in enumerate(batches):
             if not batch:
                 continue
-            if bi == 1:
+            if bi == 1 and two_step and pair_first == "tlower":
+                if applied.get("tlower") is not True:
+                    # the upper limit is below the stored lower one: written over a lower limit that did not take, the unit would store it just above the lower limit (observed once, 9.01E-04 over 9.00E-04)
+                    batch = [p for p in batch if p[0].key != "tupper"]
+                    applied["tupper"] = None
+                    notes.append(f"tupper was NOT sent: the lower limit written first did not read back as asked (applied: {applied.get('tlower')!r}), and an upper limit below the "
+                                 "stored lower limit was stored just above the lower limit by the unit (observed once, 2026-12-10: 9.01E-04 over 9.00E-04)")
+                    if not batch:
+                        continue
+            elif bi == 1:
                 # the lower limit goes only against the upper limit the unit now reports (a clamped or ignored tupper is `applied` False, and the value read back is judged too)
                 up_now = self._gread(mode_group, only={"tupper"}).get("tupper") if applied.get("tupper") is True else None
                 if not isinstance(up_now, float) or up_now <= float(vals["tlower"]):

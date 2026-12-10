@@ -133,6 +133,9 @@ OBSERVED_RESULTS = {
     "MANCHESTER": "manchester,header,data,trailer,error;\nB4,69,",
     "SENT": "sent,sync,state,id,data,crc,pause;\n0000,0010,,1 2 3 4 5 A,7",
 }
+# UART in HEX on BUS 2 (2026-12-10 13:01, parity NONE, 19200 8N1, the bytes of "Ab#7"): the same layout as the ASCii reply with `0xNN` tokens. Read on bus 2 only; the fake answers
+# it for a UART result in HEX on bus 2 (bus 1 UART HEX was never read: the fake keeps the ASCii text there, a fixture the tool never reaches because it refuses that pair).
+OBSERVED_UART_HEX_BUS2 = "uart,rx,rx_err;\n0x41,;\n0x62,;\n0x23,;\n0x37,;\nuart,tx,tx_err;\n0x41,;\n0x62,;\n0x23,;\n0x37,;"
 OBSERVED_RESULT_VARIANTS = {
     "iic_cut": "i2c,address,data;\n0xA0(W) A",
     "can_wrong_signal": "can,id,length,data,crc,ack;\n0x000,0,,0,0x00,,0x76E7,1,no;\n0",
@@ -337,6 +340,8 @@ class FakeScope(Transport):
         self.can_dominant = "CANH"
         self.spi_data: list[str] | None = None  # the last accepted `:TRIGger:SPI:DATA` list
         self.spi_data_sent: list[str] = []      # every argument text received by `:TRIGger:SPI:DATA`, accepted or not
+        # search INTerval limit pairs (observed 2026-12-10 13:03-13:04): the (tlower, tupper) stored for each limit mode OTHER than the one in force, keyed by the upper-cased limit mode
+        self.search_interval_pairs: dict[str, tuple[str, str]] = {}
 
     def now(self) -> float:
         return self._vt
@@ -797,6 +802,8 @@ class FakeScope(Transport):
             text = self.decode_results.get(proto)
             if text is None:
                 return b"\n"
+            if proto == "UART" and digits[1] == "2" and self._gq(":DECode:BUS2:FORMat?").upper() == "HEX" and text == OBSERVED_RESULTS["UART"]:
+                text = OBSERVED_UART_HEX_BUS2
             if proto == "IIC" and self.iic_cut:
                 text = OBSERVED_RESULT_VARIANTS["iic_cut"]
             if proto == "CAN" and self._gq(f":DECode:BUS{digits[1]}:CAN:SIGNal?").upper() != self.can_dominant:
@@ -986,6 +993,8 @@ class FakeScope(Transport):
             if lim.upper().startswith("OUT") and not getattr(self, "_pulse_tupper_first", False):
                 return None  # observed 2026-12-09 13:57:04: under OUTer 1.0E-04 was accepted without error and read back 2.00E-09
                 # (applied at 15:22:06 when the upper limit had been set first)
+        if len(names) == 3 and names[:2] == ("SEARCH", "INTERVAL") and names[2] in ("LIMIT", "TLOWER", "TUPPER"):
+            return self._search_interval_write(names[2], a, key)
         if names == ("SEARCH", "COPY"):
             # observed 2026-12-10 (search ON, mode EDGE, trigger EDGE C1 1.65 V): `SEARch:COPY FROMtrigger` changed the search EDGE level (0 to 1.65, the trigger
             # level); source, slope and the trigger fields stayed. The other copy values were never sent (no model).
@@ -1019,6 +1028,34 @@ class FakeScope(Transport):
             self._pulse_tupper_first = True
         if names == ("TRIGGER", "PULSE", "LIMIT"):
             self._pulse_tupper_first = False  # a new limit mode: the upper limit must be set again before the lower one
+        self.generic[key] = a
+        return None
+
+    # The search INTerval limit pairs, as observed on 2026-12-10 13:03-13:04 (live-probe-results-1210b), SEARCH INTERVAL only (the other search modes keep the plain model: never run that way):
+    #  - the unit stores a separate (tlower, tupper) pair for each of the four limit modes, and writing LIMit swaps in that mode's pair (steps 9, 13, 14, 23, 27, 33, 36, 39);
+    #  - first selection of a mode: OUTer read 2.00E-09 3.00E-09 (step 9), LESSthan 2.00E-09 2.00E-09 (the found pair), GREATerthan 2.00E-09 2.00E-09 (step 27); INNer read 9.00E-04 1.10E-03 in
+    #    the run (left by the run before), and 2.00E-09 3.00E-09 in the 2026-12-10 sweep, which this fake takes (a FIXTURE: the original pair is unknown);
+    #  - under INNer and OUTer an upper limit written BELOW the stored lower limit is stored just above it (observed at one value: 2.00E-05 over 9.00E-04 read 9.01E-04, steps 5 and 21; an upper 1E-9 above the lower, 3.00E-09 over 2.00E-09, applied, steps 34-38), the lower limit then moves down
+    #    on its own write and the upper stays at the clamped value (steps 6 and 22); a lower limit written above the stored upper limit is accepted without error and NOT applied (step 10);
+    #  - under LESSthan and GREATerthan the two limits are independent (steps 24-26, 28-30).
+    #  FIXTURES, not observed: a value EQUAL to the partner (an upper at the lower, a lower at the upper) is treated as at-or-below / at-or-above, and the stored value is exactly lower + 1e-6 at every value.
+    _SEARCH_INTERVAL_FIRST_PAIRS = {"GREATERTHAN": ("2.00E-09", "2.00E-09"), "INNER": ("2.00E-09", "3.00E-09"), "OUTER": ("2.00E-09", "3.00E-09"), "LESSTHAN": ("2.00E-09", "2.00E-09")}
+
+    def _search_interval_write(self, field: str, a: str, key) -> None:
+        keys = {f: next(k for k in _GENERIC if tuple(x for x, _ in k) == ("SEARCH", "INTERVAL", f)) for f in ("LIMIT", "TLOWER", "TUPPER")}
+        cur = self._gen_value("SEARCH", "INTERVAL", "LIMIT").upper()
+        lower, upper = self._gen_value("SEARCH", "INTERVAL", "TLOWER"), self._gen_value("SEARCH", "INTERVAL", "TUPPER")
+        if field == "LIMIT":
+            self.search_interval_pairs[cur] = (lower, upper)
+            new = a.upper()
+            self.generic[keys["TLOWER"]], self.generic[keys["TUPPER"]] = self.search_interval_pairs.get(new, self._SEARCH_INTERVAL_FIRST_PAIRS.get(new, (lower, upper)))
+            self.generic[key] = a
+            return None
+        if cur in ("INNER", "OUTER"):
+            if field == "TUPPER" and parse_float(a) <= parse_float(lower):
+                a = _f(parse_float(lower) + 1e-6)
+            elif field == "TLOWER" and parse_float(a) >= parse_float(upper):
+                return None
         self.generic[key] = a
         return None
 

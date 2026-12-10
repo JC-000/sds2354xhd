@@ -407,12 +407,12 @@ def test_decode_result_unobserved_state_is_refused_before_the_result_query(kw, w
     assert not any("RES?" in c.upper() for c in fake.commands()) and not fake.wedged
 
 
-def test_decode_result_bus2_is_refused_with_nothing_sent_and_off_states_still_refuse():
+def test_decode_result_bus2_pair_not_read_is_refused_with_no_write_or_result_query_and_off_states_still_refuse():
     fake, s = mk()
-    decode_ready(fake, bus=2)
+    decode_ready(fake, bus=2)  # UART in ASCii on bus 2: never read there (since 2026-12-10 bus 2 is read for UART HEX, IIC, SPI and CAN HEX only)
     with pytest.raises(NotAllowed, match="other_bus"):
         s.decode_result(2)
-    assert fake.commands() == []
+    assert fake.writes() == [] and not any("RES?" in c.upper() for c in fake.commands())
     fake2, s2 = mk()
     with pytest.raises(NotAllowed, match="decode is switched off"):
         s2.decode_result(1)

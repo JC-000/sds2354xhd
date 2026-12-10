@@ -360,10 +360,10 @@ def test_value_queries_that_were_not_observed_are_refused_as_unverified_with_not
     fake, s = mk()
     fake.state["MTESt"] = fake.state["SEARch"] = fake.state["CURSor"] = True
     fake.state["DECode"] = True
-    for call in (lambda: s.decode_result(2),):  # bus 2 was never queried
-        with pytest.raises(NotAllowed, match="unverified on this firmware"):
+    for call in (lambda: s.decode_result(2),):  # bus 2 is read since 2026-12-10, but only with the bus on: here it is off, so the result is not queried
+        with pytest.raises(NotAllowed, match="decode bus 2 is off"):
             call()
-    assert fake.commands() == []
+    assert fake.writes() == [] and not any("RES?" in c.upper() for c in fake.commands())
 
 
 # ------------------------------------------------------------------------------ wavegen

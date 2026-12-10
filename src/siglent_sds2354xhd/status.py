@@ -112,11 +112,13 @@ CMDS: dict[str, tuple[str, str]] = {
     "query.search_event.running": ("unverified", ":SEARch:EVENt? with the acquisition running: never sent (the guide defines it with the acquisition stopped)"),
     "query.history_frame": ("verified", ":HISTory:FRAMe? answered an integer with history on and the acquisition stopped"),
     "query.history_time": ("verified", ":HISTory:TIME? answered `HH: MM: SS. uuuuuu` WITH spaces after the colons; the driver strips them"),
-    "query.decode_result": ("verified", ":DECode:BUS1:RESult? (one unit, 2026-12-09, real frames from an ESP32, decode ON, bus 1 ON, that protocol selected, the acquisition stopped, every source channel on): UART in ASCii (13:06 \"SDS2\" at 9600 baud, and 16:18-16:25 \"Ab#7\" at 19200 8E1, with `Parity Err` once under parity ODD); IIC, SPI, LIN, CAN in HEX (16:18-16:25); I2S (IIS), Manchester (MANChester) and SENT in HEX (16:27-16:38). Each answered a `<protocol>,...;` header line and the records parsed in decode_results.py. The code checks exactly this state: those protocol and format pairs, decode and the bus on, the protocol selected, the source channels on, the CAN signal type read, the trigger status stop or fstop (every read followed `:TRIG:STOP`); it does not check settings that were in force and shape the reply (IIC RWBit, SENT LENGth, Manchester STARt and BITorder), and FStop was never the status of an observation (see the query.decode_result.* rows)"),
-    "query.decode_result.other_bus": ("unverified", ":DECode:BUS2:RESult?: never sent"),
+    "query.decode_result": ("verified", ":DECode:BUS1:RESult? (one unit, 2026-12-09, real frames from an ESP32, decode ON, bus 1 ON, that protocol selected, the acquisition stopped, every source channel on): UART in ASCii (13:06 \"SDS2\" at 9600 baud, and 16:18-16:25 \"Ab#7\" at 19200 8E1, with `Parity Err` once under parity ODD); IIC, SPI, LIN, CAN in HEX (16:18-16:25); I2S (IIS), Manchester (MANChester) and SENT in HEX (16:27-16:38). Each answered a `<protocol>,...;` header line and the records parsed in decode_results.py. The code checks exactly this state: those protocol and format pairs, decode and the bus on, the protocol selected, the source channels on, the CAN signal type read, the trigger status stop or fstop (every read followed `:TRIG:STOP`); it does not check settings that were in force and shape the reply (IIC RWBit, SENT LENGth, Manchester STARt and BITorder), and FStop was never the status of an observation (see the query.decode_result.* rows). "
+                               "BUS 2 (2026-12-10 13:01-13:03, one unit, `:DECode:BUS2:RESult?`, same state with bus 2 ON): UART in HEX with parity NONE (19200 8N1, `uart,rx,rx_err;\\n0x41,;\\n0x62,;\\n0x23,;\\n0x37,;\\nuart,tx,tx_err;` and the same four on tx), "
+                               "IIC, SPI and CAN in HEX (the same text as bus 1 on the same capture); the tool allows exactly those pairs on bus 2, UART only with parity NONE read right before. Bus 1 UART HEX stays refused"),
+    "query.decode_result.other_bus": ("unverified", ":DECode:BUS2:RESult? for a protocol and number format pair other than UART, IIC, SPI and CAN in HEX (UART with parity NONE): never sent"),
     "query.decode_result.other_protocol": ("unverified", ":DECode:BUS<n>:RESult? for FlexRay, CAN FD or MIL-STD-1553: never sent (not tried: no frame could be generated with confidence)"),
     "query.decode_result.other_format": ("unverified", ":DECode:BUS<n>:RESult? with a number format other than the one seen for the protocol: never sent (UART only in ASCii; IIC, SPI, LIN, CAN, I2S, Manchester and SENT only in HEX; IIC also answered with DECimal and ASCii, but only the cut address `160(W) A` and `0xA0(W) A`, no complete frame)"),
-    "query.decode_result.running": ("unverified", ":DECode:BUS<n>:RESult? with the acquisition running: never sent (the observed queries were made with it stopped)"),
+    "query.decode_result.running": ("unverified", ":DECode:BUS<n>:RESult? with the acquisition running: the tool does not send it (the bus 1 queries were made with it stopped). The one read made with it running (bus 2 UART, by probe, not by the tool, 2026-12-10 13:00:52, `Trig'd`) gave the same text as the read after the stop; no cause is claimed, the gate stays"),
     "query.decode_result.can_signal": ("unverified", ":DECode:BUS<n>:RESult? for CAN with a signal type other than CANH or CANL: never seen (the unit accepted only those two)"),
 }
 
@@ -793,6 +795,10 @@ NOTES[("counter", "statistics")] = "verified ON and OFF (one unit, 2026-12-09 15
 # bus ON, that protocol selected, every source channel on, the acquisition stopped: the code allows no other state (query.decode_result.* rows).
 DECODE_RESULT_FORMATS: dict[str, str] = {"UART": "ASCii", "IIC": "HEX", "SPI": "HEX", "LIN": "HEX", "CAN": "HEX", "IIS": "HEX",
                                          "MANChester": "HEX", "SENT": "HEX"}
+# Bus 2 (2026-12-10 13:00-13:03, live-probe-results-1210b, `:DECode:BUS2:RESult?` through probe.py, decode ON, bus 2 ON, that protocol selected, acquisition stopped, every
+# source channel on): UART in HEX with parity NONE (19200 8N1), IIC, SPI and CAN in HEX. The replies of IIC, SPI and CAN were identical to the bus 1 replies; the UART reply is
+# the same layout with `0xNN` tokens. Bus 1 is NOT widened: UART HEX on bus 1 is still refused (query.decode_result.other_format).
+DECODE_RESULT_FORMATS_BUS2: dict[str, str] = {"UART": "HEX", "IIC": "HEX", "SPI": "HEX", "CAN": "HEX"}
 
 # CAN signal type (`:DECode:BUS1:CAN:SIGNal`, 16:27-16:38, decode ON, bus 1 ON, CAN selected): CANH was the found value; CANH and CANL were each
 # set and read back equal; RX, TX, DIFFerential, DIFF, TXRX and CAN_L answered -224 (unit alive). CANH decoded a dominant-HIGH frame, CANL a
@@ -1006,7 +1012,8 @@ CMDS["decode.bus2.other_state"] = ("unverified", ":DECode:BUS2 ON|OFF or its pro
 CMDS["decode.settings.other_state"] = ("unverified", "a decode protocol selection, number format or protocol setting with decode off or that bus off, read by the driver after this call's own "
                                        "on/off writes and just before the setter (all 50 bus-1 protocol sets, the twelve bus-2 protocol sets and all field sets of the sweeps were made with "
                                        "decode ON and that bus ON; the unit ignores decode settings while decode is off): never sent in any other state")
-CMDS["query.decode_result.other_bus"] = ("unverified", ":DECode:BUS2:RESult?: never sent (the bus 2 decode RESULT was not read in the 2026-12-10 run: only the settings were set)")
+CMDS["query.decode_result.other_bus"] = ("unverified", ":DECode:BUS2:RESult? for a protocol and number format pair other than UART, IIC, SPI and CAN in HEX (UART with parity NONE): never sent "
+                                         "(bus 2 was read in the 2026-12-10 run for exactly those four: see DECODE_RESULT_FORMATS_BUS2)")
 
 
 # ----------------------------------------------------------------------------------------------------------------------
@@ -1086,7 +1093,23 @@ for _g in ("search.slope", "search.pulse", "search.interval", "search.runt"):
                            "only if the upper one applied and is above it). Under INNer and OUTer the unit read tupper 3.00E-09 where it read 2.00E-09 under LESSthan and GREATerthan "
                            "(observed; no cause was established)")
 CMDS["search.time_limit.other_limit"] = ("unverified", "search tlower alone (no `tupper` in the call) under limit INNer or OUTer, and any time field under a limit mode that does not read as one of "
-                                         "LESSthan, GREATerthan, INNer, OUTer: never sent (the lower limit under INNer and OUTer was set after tupper 2E-3 only)")
+                                         "LESSthan, GREATerthan, INNer, OUTer: never sent (the lower limit under INNer and OUTer was set after tupper 2E-3 only). Search INTerval only, "
+                                         "2026-12-10 13:03 (live-probe-results-1210b): the lower limit written first, below the stored upper limit, was applied under INNer and OUTer too; "
+                                         "the tool still refuses a lone tlower there and sends tlower first only with both limits in the call")
+_PAIR_1210B = ("SEARCH INTerval ONLY (one unit, 2026-12-10 13:03-13:04, search ON, mode INTerval, each write read back, error queue empty after every write; live-probe-results-1210b): the unit stores a "
+               "SEPARATE (tlower, tupper) pair for each of the four limit modes, and writing `LIMit` swaps in that mode's pair (the pairs of the other modes stay): after `LIMit OUTer` the pair read "
+               "2.00E-09 3.00E-09, after `LIMit INNer` 9.00E-04 1.10E-03 (the INNer pair kept), after `LIMit LESSthan` 2.00E-09 2.00E-09 and after `LIMit GREATerthan` 2.00E-09 2.00E-09. Under INNer and "
+               "OUTer, with the stored pair in order: a down move written lower then upper applied (tlower 1.00E-05 over a stored 1.10E-03, then tupper 2.00E-05; steps 1-2, 17-18, 34-35 and 37-38), an up move "
+               "written upper then lower applied (steps 3-4, 15-16, 19-20); INNer and OUTer were read back as limit values in this run; a tupper written BELOW the stored tlower was accepted without error and stored just above it (2.00E-05 written over 9.00E-04 read back 9.01E-04, "
+               "one value; the rule at other values is not established); tlower then "
+               "moved down on its own write and tupper stayed at 9.01E-04; a tupper 1E-9 above the stored tlower 2.00E-09 (3.00E-09) applied under INNer and OUTer (13:04:28-29); tlower written above the stored tupper (1.00E-05 over 3.00E-09) was accepted without error and NOT applied. "
+               "Under LESSthan and GREATerthan the two limits are independent: tupper below tlower applied, no clamp. Search slope reads inverted in INTerval mode (known). "
+               "The tool, with BOTH limits in a call under INNer or OUTer: writes the limit mode of the call (if any), reads the pair stored for the mode then in force, and writes tupper first "
+               "when the new tupper is above the stored tlower, otherwise tlower first (tupper only if tlower read back as asked), so no state has the upper limit at or below the lower one; with "
+               "ONE limit it keeps refusing when the call also changes the limit mode or the search mode (the stored partner is not knowable before the write: two calls work). Never sent: a "
+               "value equal to the stored partner, a stored pair that is not in order under INNer or OUTer")
+for _k in ("limit", "tlower", "tupper"):
+    NOTES[("search.interval", _k)] = NOTES[("search.interval", _k)] + "; " + _PAIR_1210B
 for _g, _k in (("search.slope", "hlevel"), ("search.slope", "llevel"), ("search.runt", "hlevel"), ("search.runt", "llevel")):
     NOTES[(_g, _k)] = (NOTES.get((_g, _k), "") + "; 2026-12-10: new values 0.3 V (SLOPe hlevel and llevel; RUNT hlevel 0.3, llevel -0.3) were read back. Raising the LOWER level above the UPPER one "
                        "drags the upper level along (SLOPe: `LLEVel 0.3` with both levels 0 left HLEVel at 0.3, and writing LLEVel 0 back did not undo it; with llevel -0.3 in RUNT nothing moved): the result "

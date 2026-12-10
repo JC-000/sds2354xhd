@@ -10,7 +10,7 @@ meaning is unknown. The raw text is always kept by the caller.
 Observed shapes (HEX number format except UART, which was ASCii):
 
 - UART: `uart,rx,rx_err;` then one `<char>,<error text>;` per character, then the same for `uart,tx,tx_err;`. The error text was empty,
-  or `Parity Err` (parity ODD against an EVEN signal).
+  or `Parity Err` (parity ODD against an EVEN signal). In HEX, read on bus 2 only (2026-12-10, parity NONE): the same layout with `<0xNN>,;` records.
 - IIC: `i2c,address,data;` then `0xA0(W) A,0x12 A 0x34 A ;` (address, `(W)`, address ack `A`, a comma, each data byte followed by
   its ack and a space, a closing `;`). With the frame running past the right edge of the screen only `0xA0(W) A` came back.
 - SPI: `spi,miso;` and its words `0x5A;`, then `spi,mosi;` and its words. MISO block first.
@@ -42,6 +42,21 @@ def parse_uart_result(text: str) -> dict[str, Any] | None:
     an EVEN signal). Returns `{"rx": [chars], "tx": [chars], "rx_text": str, "tx_text": str}` (plus `rx_errors` / `tx_errors`, one
     entry per character, only if any character has an error text) or None for anything else (another shape, a longer token, any other
     error text, a missing channel, a last record without its `;`): the caller then returns the raw text."""
+    return _parse_uart(text, _UART_RECORD, hex_form=False)
+
+
+_UART_HEX_RECORD = re.compile(r"(0x[0-9A-F]{2}),()")
+
+
+def parse_uart_hex_result(text: str) -> dict[str, Any] | None:
+    """The UART decode result in the HEX number format, as read on bus 2 (2026-12-10, parity NONE, 19200 8N1, the four bytes 0x41 0x62 0x23 0x37 on rx and on tx):
+    `uart,rx,rx_err;\\n0x41,;\\n0x62,;\\n0x23,;\\n0x37,;\\nuart,tx,tx_err;\\n0x41,;...`, one `<0xNN>,;` record per byte. Returns `{"rx": [tokens], "tx": [tokens]}` (the tokens
+    exactly as the unit wrote them) or None for anything else (an error text, which was never seen in HEX, a token of another form, a missing channel, a last record
+    without its `;`): the caller then returns the raw text."""
+    return _parse_uart(text, _UART_HEX_RECORD, hex_form=True)
+
+
+def _parse_uart(text: str, record_re: re.Pattern[str], hex_form: bool) -> dict[str, Any] | None:
     records = text.split(";")
     if not records or records[-1].strip():
         return None  # the observed text ends with `;`: a last record without it is cut off or another shape
@@ -59,13 +74,15 @@ def parse_uart_result(text: str) -> dict[str, Any] | None:
             chans[cur] = []
             errs[cur] = []
             continue
-        c = _UART_RECORD.fullmatch(rec)
+        c = record_re.fullmatch(rec)
         if cur is None or not c:
             return None
         chans[cur].append(c.group(1))
         errs[cur].append(c.group(2) or "")
     if list(chans) != ["rx", "tx"] or not chans["rx"] or len(chans["rx"]) != len(chans["tx"]):
         return None  # empty blocks and an rx/tx count mismatch were never seen (rx and tx were on one channel)
+    if hex_form:
+        return {"rx": chans["rx"], "tx": chans["tx"]}
     out: dict[str, Any] = {"rx": chans["rx"], "tx": chans["tx"], "rx_text": "".join(chans["rx"]), "tx_text": "".join(chans["tx"])}
     if any(errs["rx"]) or any(errs["tx"]):
         out["rx_errors"] = errs["rx"]
@@ -243,6 +260,10 @@ def cut_warnings(proto: str, text: str) -> list[str]:
                    "timebase, or the trigger point earlier) and read again")
     return out
 
+
+# UART in HEX, bus 2 only (one read, 2026-12-10): said in the tool result next to the parsed tokens
+UART_HEX_NOTE = ("UART in HEX: the bytes come as `0xNN` tokens in capture order for rx and for tx. The shape was read once, on bus 2 (2026-12-10, parity NONE, 19200 baud, 8 data bits, "
+                 "one stop bit, four bytes on rx and the same four on tx); an error text in HEX was never seen, so a reply with one is returned raw")
 
 # What a result's fields do not tell, said once per protocol in the tool result (only what the observation supports)
 PROTOCOL_NOTES = {
