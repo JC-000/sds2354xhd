@@ -124,8 +124,9 @@ MEASURE_LAG_WINDOW_S = 10.0  # after a change the readout can lag for several se
 MEASURE_REREAD_S = 0.4  # a second read this long after the first: values that do not change between reads are not evidence of freshness
 VOLT_LEVEL_ITEMS = ("MAX", "MIN", "TOP", "BASE", "MEAN", "CMEAN", "RMS", "CRMS", "MEDIAN")
 MEASURE_SETTLE_S = 1.5  # live check: a measurement 0.3 s after a range change still showed the previous range's values
-DVM_SETTLE_S = 1.5  # the DVM reading lags a mode change by about 1 s
+DVM_SETTLE_S = 2.5  # the DVM reading lags a mode or source change by about 2 s (2026-12-09: 1 s earlier, about 2 s on 15:16)
 TIMEBASE_MIN = 1e-9  # 1 ns/div, the smallest the unit offers
+COUNTER_MODES = ("FREQuency", "PERiod", "TOTalizer")
 COUNTER_BELOW_RANGE = 1.0  # the counter answers 1.0 when the frequency is below its range (the screen shows < 2.0 Hz)
 
 
@@ -2232,7 +2233,7 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
         for c in cmds:
             self.write(c)
         if cmds:
-            self.sleep(DVM_SETTLE_S)  # measured: the reading lags a mode change by about 1 s
+            self.sleep(DVM_SETTLE_S)  # measured: values settled 2.2-2.5 s after a change, stale at 0.25 s (probe log 15:16:47-15:17:02)
         out = self.dvm()
         if cmds:
             out["settled_after_s"] = DVM_SETTLE_S
@@ -2270,13 +2271,19 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
         if mode is not None:
             if not re.fullmatch(r"[A-Za-z]{3,12}", mode):
                 raise ValueError(f"invalid counter mode {mode!r}")
-            cmds.append(f":COUN:MODE {mode}")
+            cmds.append(f":COUN:MODE {choose(mode, COUNTER_MODES, 'counter mode')}")  # FREQuency, PERiod, TOTalizer: all three were set
         was_on = self._b(":COUN?") if enabled else True  # only a counter this call switches ON is waited for
         if enabled is not None:
             cmds.append(f":COUN {onoff(enabled)}")
         for c in cmds:
             self.write(c)
+        changed = (source is not None or mode is not None) and not (enabled and not was_on)
+        if changed:
+            # the reading lags a mode or source change by about 2 s (2026-12-09 15:16:09-15:16:11: a value read within 0.3 s answered the old or a stale number)
+            self.sleep(COUNTER_SETTLE_S)
         out = self.counter()
+        if changed:
+            out["settled_after_s"] = COUNTER_SETTLE_S
         if enabled and not was_on:
             # measured live (2026-12-09, one unit), two switch-ons: 0.0 at once and 0.3 s later; 0.0 at once and 1000.0 (the real value) about 2.3 s later
             waited = 0.0

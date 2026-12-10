@@ -52,9 +52,10 @@ unit answered the next query (2026-12-09 15:08:20 to 15:08:34): they do not hang
   query before the stream is back in step. A death after the final liveness query is caught by the next command, at the cost of that command plus a full
   liveness exchange. The order liveness, queue, liveness was run on the unit once (2026-12-09, `:HISTory:TIME?` with history off: `NotApplicableNow`
   after 3.4 s, the next queries answered, error queue empty afterwards); the probes' order was queue, then `*IDN?`. `-113`
-  (unknown header) is unchanged: a plain `NoReply`. Still true: `:CURSor:SOURce2?` is never sent, in any mode (`source2`
-  is reported as null with a note: it only costs a timeout), and in any cursor mode other than `MANual,X` the state read
-  sends only the mode (`:CURSor:SOURce1?` and the value reads were observed in `MANual,X` only). Unknown: one unit, one
+  (unknown header) is unchanged: a plain `NoReply`. Changed on 2026-12-09 after the probe sweep (15:20): `:CURSor:SOURce2?` is sent only in
+  TRACk and MEASure mode, where it answered; it is silent in all three MANual axes (no reply and -200, the unit alive, seven queries and two sets), so there `source2`
+  is reported as null with a note (it only costs a timeout). The state and value reads (SOURce1?, X1?, X2?, XDELta?, IXDelta?, and Y1?, Y2?, YDELta? where they
+  answered) were observed in all five modes; in a mode that is none of the five the state read sends only the mode. Unknown: one unit, one
   firmware; whether some other query is a real hang is not excluded by these observations.
 
 - **The cursor guard (automatic, narrow, not switchable).** `Scope.query` reads
@@ -257,6 +258,12 @@ self-calibration status query `:SYSTem:SELFCal?` were never exercised on this un
   spec-driven setter is one table in `src/siglent_sds2354xhd/status.py`; `docs/surface-status.md` is generated
   from it and a test keeps them equal. `Scope.allow_unverified` exists for live verification only; no tool sets
   it, and known-hang setters stay refused even then.
+- **A setter is also sent only in the state it was observed in** (round 39). Every gate that depends on instrument state reads that state itself
+  immediately before (after the call's own on/off writes where the call makes them), fails closed and sends nothing when it refuses; a refusal
+  that can only come after some writes says exactly what was already written. The states: decode ON and that bus ON for decode protocol, format and
+  settings; search ON for the search mode and its settings; counter ON in mode TOTalizer for the totalizer fields and the bare reset; measurement OFF for
+  the measurement-setup rows; strategy MANual for base and top; filter type LPASs for `LFRequency` and BPASs for `HFRequency`; operation already ADD for
+  the F2-F4 operation write; channel C1 for pattern and delay levels. docs/protocol-notes.md, "States the setters were observed in", lists the evidence.
 - **Second event (measured):** setting a 20-value X/L/H list, `:TRIGger:PATTern:INPut`, on a unit with four
   channels and no logic probe was followed by USB bulk-OUT write timeouts on every later command for a long period,
   while the front panel stayed responsive (see docs/protocol-notes.md; not a confirmed total hang). Only `:TRIGger:PATTern:INPut` was sent in that event;

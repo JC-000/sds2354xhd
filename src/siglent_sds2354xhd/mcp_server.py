@@ -509,7 +509,14 @@ async def sds_trigger_config(
     (all observed applied): the tool reads the limit mode itself just before (or takes the `limit` of the same call); under LESSthan
     it is refused (never sent). Under OUTer it applied when the upper limit was set first and was accepted without error but not
     applied once, at 13:57:04, when it had not been: in one call `tupper` is sent first, `tlower` is read back and the result says
-    if it was not applied. Only settings verified on this unit can be changed; the
+    if it was not applied. This unit answers -200 and changes nothing for a type's settings unless that type is the SELECTED type (2026-12-09), so a
+    `type` different from the current one is selected first, the result says so, and the previous type is not restored. The time limits of the
+    qualified, pattern and delay triggers apply only under some limit modes: `tlower` was seen applied under GREATerthan and `tupper` under LESSthan
+    only (the pattern trigger's `tupper` was never applied), so the tool reads the limit in force (or takes the `limit` of the same call, written and
+    read back first) and refuses the rest. Two-source triggers (qualified `esource`/`qsource`, setup/hold `dsource`/`csource`) silently ignore a source equal to
+    the partner source: that is refused before sending, with a message, and a move that would pass through an equal pair writes the partner first.
+    The enum-like settings of the slope coupling, FlexRay, CAN FD and I2S triggers take only the values that were set and read back (baud values
+    need their unit token: `5Mbps`, `10Mbps`, CAN FD nominal `100kbps` only). Only settings verified on this unit can be changed; the
     list-valued pattern input setter hung the instrument; the delay source setter takes the same list, was
     never sent, and is denied by analogy. Neither is ever sent."""
     return await _run(lambda s: s.trigger_config(type=type, settings=settings, frequency=frequency))
@@ -540,10 +547,20 @@ async def sds_decode(
     only possible for settings verified on this unit (docs/surface-status.md); until then this tool reports
     them as unverified and sends nothing. Side effect seen on this unit: enabling decode, a bus and the UART protocol
     rewrote the decode thresholds (0.2 V to 0.041 V on an open input) and switching back did not undo it; the result
-    carries a note and the thresholds read back, check them. Setters of decode settings are ignored while decode is off.
-    The UART rx and tx thresholds of bus 1 were set live (2026-12-09, one unit): setting the rx threshold also changed the
+    carries a note and the thresholds read back, check them. The protocol, the number format and every protocol setting are sent ONLY with decode
+    ON and that bus ON (every one was set in that state only, and the unit ignores decode settings while decode is off): the state is judged after this
+    call's own `decode_enabled` and `enabled` writes and read again once they were applied; otherwise the call is refused before the protocol or the
+    settings are sent, and the message lists what was already written. `decode_enabled=false` cannot be combined with a bus switch, protocol, format,
+    settings or list view. The UART rx and tx thresholds of bus 1 were set live (2026-12-09, one unit): setting the rx threshold also changed the
     tx threshold there (both sources were C1), so check both. The event list view D1 and OFF were set live (2026-12-09 13:38:34) with decode
-    and bus 1 on and are allowed only in that state; D2 and bus 2 stay unverified."""
+    and bus 1 on and are allowed only in that state; D2 was set too (15:40:40, same state). Protocol selection: the eleven protocols of the
+    tool each read back equal on bus 1 (`MANchester` reads back `MANChester`; `A429` is not offered; `USB20` was accepted and not applied: refused).
+    The per-protocol settings of bus 1 were each set to a new value and read back (2026-12-09 15:38-15:40): bus 2 settings stay unverified. Bus 2
+    itself: on, protocol SPI or IIC, off, only with decode and bus 1 on, read after this call's own switches (the bus-2 protocol also needs bus 2 on). UART baud
+    takes `19200` or `9600` and stop `2` or `1` (the values set). Baud values need their unit token for CAN (`100kbps`, `50kbps`), FlexRay
+    (`10Mbps`, `5Mbps`) and CAN FD (`5Mbps`, `10Mbps`; nominal `100kbps` only): a bare number answered -224; LIN takes `19200` or `9600`.
+    Enum-like values that were not set (SPI cstype other than CS/NCS, I2S annotate RIGHt and avariant RJ, SENT format SSERial/ESERial) are refused. The unit
+    quantises thresholds (0.41 reads back 4.17E-01). The decode RESULT is verified for UART on bus 1 only."""
     return await _run(lambda s: s.decode_config(bus, enabled=enabled, protocol=protocol, format=format,
                                                 settings=settings, list_view=list_view,
                                                 decode_enabled=decode_enabled))
@@ -584,8 +601,9 @@ _area_tool("sds_mask_test", "mask_test", ["mtest"],
            "buzzer options. Returns the settings read back.", True)
 _area_tool("sds_history", "history", ["history"],
            "History (waveform recording) on/off, play direction and interval. Settings are read only while history is on. "
-           "Switching history ON stops the acquisition and OFF resumes it (observed: ON once, OFF twice, one unit, 2026-12-09); play "
-           "is unverified. Frame and time: sds_history_frames.", True)
+           "Switching history ON stops the acquisition and OFF resumes it (observed: ON once, OFF twice, one unit, 2026-12-09); `play` "
+           "(FORWards, BACKWards, PAUSe) works with history on and runs to the last or first frame within about 0.3 s, so the read-back may already be PAUSe. "
+           "Frame and time: sds_history_frames.", True)
 _area_tool("sds_digital", "digital", ["digital"],
            "Digital (MSO) channels: on/off and settings, read only while on. This unit has no logic probe, so only "
            "configuration is meaningful.", True)
@@ -593,10 +611,20 @@ _area_tool("sds_system", "system", ["system"],
            "System settings: buzzer and screen saver. (Language, network, remote lock and clock source are never "
            "exposed.)", False)
 _area_tool("sds_search", "search", ["search", "search.edge", "search.slope", "search.pulse", "search.interval", "search.runt"],
-           "Search configuration: on/off, search mode and the mode's own settings (read only while search is on).", True)
+           "Search configuration: on/off, search mode and the mode's own settings (read only while search is on). The settings of a mode go in "
+           "`settings.mode_settings` (e.g. {\"mode\": \"SLOPe\", \"mode_settings\": {\"limit\": \"GREATerthan\"}}). The search MODE and the mode settings are sent only with search ON, read after this call's own switch "
+           "(`enabled=true` together with settings is allowed: search is read ON after the switch, then the mode is written and read back, and the mode's settings "
+           "are sent only against the mode the unit then reports); a call that switches search OFF and gives a mode or mode settings is refused with nothing sent. "
+           "The mode's time limits (tupper, tlower) are accepted under limit LESSthan only (judged before anything is written when the call or the unit's current "
+           "limit says so; with a mode change and no limit in the call after the mode write, and the refusal then lists what was written); limit takes LESSthan and GREATerthan; edge slope RISing and FALLing. In the SLOPe and INTerval "
+           "modes the slope and in the PULSe and RUNT modes the polarity READ BACK INVERTED on this unit (observed, cause unknown): the result shows the value as "
+           "written in `mode_settings`, the raw read-back in `raw_readback`, and says so in `notes`. For those four fields the read-back is interpreted through the inversion: "
+           "the requested value in force is applied (a same-value write too, with a note), an unchanged read-back showing the other value is NOT applied.", True)
 _area_tool("sds_measure_setup", "measure_setup", ["measure", "measure.adv"],
            "Measurement setup: mode (simple/advanced), thresholds, gate, top/base strategy, statistics, display style. "
-           "Values are read with sds_measure.", False)
+           "Values are read with sds_measure. The mode, the strategy, the strategy base and top, the threshold triples and the advanced style were set with "
+           "measurement OFF only: they are sent only with measurement read OFF just before. Base and top were set only under strategy MANual (read just before, "
+           "or read back after the strategy write of the same call, which then goes first and alone).", False)
 
 
 async def sds_math(
@@ -608,14 +636,16 @@ async def sds_math(
     belong to an operator (fft_*, filter_*, integrate_*, ...) are read and written only while the function is
     on and has that operation; set `operation` first. The filter frequency queries are never sent otherwise
     (they answered -200). Settings are refused (nothing sent) while the function is off, because the unit ignores them then: switch it
-    on (`enabled=true`, alone or in the same call). `operation` accepts only ADD, FFT and FILTer, the values ever set on this unit; the
-    other values are refused with nothing sent. The read-back depends on the operation in force (read first, whether the function is on
-    or off): under ADD the generic fields (invert, label, label text, position, scale, source1, source2); under FFT only operation,
-    source1, label and label text (observed under FFT, function on) plus the fft_* fields, and with the function off only the operation
-    (invert got no reply and -200 under FFT, 2026-12-09 13:27:37; position, scale and source2 are not read under FFT: TODO-VERIFY); under
-    FILTer the operation and the filter_* fields; under any other operation only the operation. `not_read` lists what was left out.
-    `source1` is verified on function 1 with the function on under operation ADD (C1 and C2 set) and under FFT (C2 and C1 set, 2026-12-09
-    13:57); C3 and C4 are allowed by extension, never sent. The tool reads the operation in force just before and refuses `source1`
+    on (`enabled=true`, alone or in the same call). `operation` accepts all 22 values of the guide on function 1 (each was set and read back, 2026-12-09);
+    functions 2-4 take on/off, `operation` ADD only while the operation already reads ADD (the observed same-value write) and `source1` under ADD only
+    (anything else is refused with nothing sent). `filter_lfrequency` is sent only under filter type LPASs and `filter_hfrequency` only under BPASs (the types
+    they were set under), the type read just before, never in a call that also changes the filter type, the operation or the function switch. The read-back depends on the
+    operation in force (function on): operation, source1, source2, position, scale, label and label text under every operation, `invert` only under ADD,
+    SUBTract, MULTiply and DIVision (it got no reply and -200 under the other 18, the unit alive: listed in `not_read`), the fft_* fields under FFT and, under
+    FILTer, filter_type, filter_lfrequency and filter_hfrequency (the last only under BPASs and BREJect); with the function off only ADD reads the generic fields.
+    `not_read` lists what was left out. Each operation keeps its own source1 (C1 under ADD, C2 under FFT, C1 under FILTer). `fft_autoset` NORMal (the only value
+    sent) changes span, centre frequency and reference level; the result says so. `source1` is verified on functions 1-4 under ADD and on function 1 under FFT
+    (2026-12-09); C3 and C4 are allowed by extension, never sent. The tool reads the operation in force just before and refuses `source1`
     under any other operation (nothing sent); in a call that also changes the operation, the operation is applied first, re-read, and
     `source1` is judged on what is then read."""
     return await _run(lambda s: s.math_config(function, settings=settings, enabled=enabled))
@@ -627,7 +657,9 @@ mcp.tool(annotations=SAFE_CHANGE)(sds_math)
 
 _area_tool("sds_counter_settings", "counter", ["counter"],
            "Frequency counter extras: level, mode, source, statistics, totalizer gate/slope/type. Settings are read "
-           "only while the counter is on (totalizer ones only in totalizer mode). Use sds_counter for the reading.", True)
+           "only while the counter is on (totalizer ones only in totalizer mode). Use sds_counter for the reading. The totalizer fields and the totalizer reset "
+           "are sent only with the counter ON and mode TOTalizer, both read just before, and not in a call that also switches the counter or changes its mode. "
+           "`totalizer_reset: true` sends exactly the bare `:COUNter:TOTalizer:RESet` that was observed once (no argument, no read-back).", True)
 _area_tool("sds_dvm_settings", "dvm", ["dvm"],
            "Digital voltmeter extras: hold, alarm, auto range, mode, source (read only while the DVM is on). "
            "Use sds_dvm for the reading.", True)
@@ -685,14 +717,13 @@ async def sds_cursors(
     y1: float | None = Field(default=None, description="Volts (manual mode)"),
     y2: float | None = None,
 ) -> dict[str, Any]:
-    """Cursor setup. With no arguments it reads the state (on/off and style; mode while on; source 1 in `MANual,X` only).
-    Verified on one unit (2026-12-09): `enabled` (on/off) and the X positions `x1`, `x2` in `MANual,X`. After switching cursors on
-    the tool reads the mode and sets positions only if it reads `MANual,X` (otherwise `positions_set` is false, with a note).
-    Mode, axis, source1/2 and the Y positions are unverified and refused with nothing sent. Values: sds_cursor_values. The state read never sends
-    `:CURSor:SOURce2?` (it got no reply and -200 in the MANual modes, seven times, with the unit alive, and answered in TRACk and MEASure modes: it only costs a timeout): `source2` is
-    always null, with a note.
-    In any mode other than `MANual,X` (track, measure, other axes: unverified) it reads nothing more than the mode and says so in a
-    note. And `:CURSor:MITem?` is never sent by any tool (every send hung the unit, five of five: four single sends, three with
+    """Cursor setup. With no arguments it reads the state (on/off and style; while on the mode, source 1 and, in TRACk and MEASure only, source 2).
+    Observed on one unit (2026-12-09): `enabled` in any state; `mode` MANual with axis X, Y or XY, TRACk, and MEASure (set with measurement OFF only: refused
+    with measurement on); `source1` in `MANual,XY` and `TRACk`; `source2` in `TRACk` only (silent, -200, in every MANual axis); `y1`/`y2` in `MANual,XY`
+    only; `x1`/`x2` in `MANual,X` and `MANual,XY`, and `x1` only in `TRACk`. Anything outside those modes is refused with nothing sent. The mode a setting is
+    judged on is the one in the same call, else the one read (cursors must be on); after a switch-on without a mode, an X position the mode does not allow is
+    skipped (`positions_set` false, with a note). Values: sds_cursor_values. `:CURSor:SOURce2?` is not sent in the MANual modes (no reply and -200, seven queries and two sets,
+    the unit alive). `:CURSor:MITem?` is never sent by any tool (every send hung the unit, five of five: four single sends, three with
     cursors off and one with cursors on, plus the 2026-12-07 sequence)."""
     return await _run(lambda s: s.cursor_config(enabled, mode, axis, source1, source2, x1, x2, y1, y2)
                       if any(v is not None for v in (enabled, mode, axis, source1, source2, x1, x2, y1, y2)) else s.cursor_state())
@@ -700,14 +731,14 @@ async def sds_cursors(
 
 @mcp.tool(annotations=ACTION)
 async def sds_cursor_values() -> dict[str, Any]:
-    """Manual cursor X positions and deltas (x1, x2, xdel, and ixdel = 1/delta). Refused unless cursors are on, the mode reads
-    `MANual,X` and cursor source 1 is a channel that is on. The driver reads `:CURSor?` itself before every cursor value query and
+    """Cursor values: x1, x2, xdel, ixdel (= 1/delta) and source1 in every mode, y1, y2 and ydel where the unit answers them, and source2 in TRACk and
+    MEASure. Refused unless cursors are on, the mode is one of the five observed (`MANual,X`, `MANual,Y`, `MANual,XY`, `TRACk`, `MEASure`) and cursor
+    source 1 is a channel that is on. y1, y2 and ydel are null in `MANual,X` (the unit answers `***` there); in TRACk and MEASure they are the trace values at the
+    cursors; in MEASure x1 and x2 read 0. The driver reads `:CURSor?` itself before every cursor value query and
     sends nothing if cursors are not ON: with cursors off such a query gets no reply and an execution error (-200), costs a
     timeout and leaves the error in the queue, and the unit stays alive (X1?, X2?, XDELta?, IXDelta?, Y1?, 2026-12-09 15:08:20 to
-    15:08:34). No confirmation is involved and none is accepted. Verified with cursors ON in `MANual,X` on one unit
-    (2026-12-09); every other mode or axis is unverified and refused. y1, y2 and ydel are null with a note: the unit answers `***`
-    there (not applicable in X mode). `:CURSor:MITem?` is never sent (every send hung the unit, five of five: four single sends,
-    three with cursors off and one with cursors on, plus the 2026-12-07 sequence), and neither is `:CURSor:SOURce2?` (no reply and
+    15:08:34). No confirmation is involved and none is accepted. `:CURSor:MITem?` is never sent (every send hung the unit, five of five: four single sends,
+    three with cursors off and one with cursors on, plus the 2026-12-07 sequence), and `:CURSor:SOURce2?` is not sent in the MANual modes (no reply and
     -200, it only costs a timeout)."""
     return await _run(lambda s: s.cursor_values())
 
@@ -737,7 +768,9 @@ async def sds_mask_counts() -> dict[str, Any]:
 
 @mcp.tool(annotations=SAFE_CHANGE)
 async def sds_mask_create(x_margin: float = Field(ge=0.08, le=4.0), y_margin: float = Field(ge=0.08, le=4.0)) -> dict[str, Any]:
-    """Create the mask from the current trace with the given horizontal and vertical margins (divisions). Mask test must be on."""
+    """Create the mask from the current trace with the given horizontal and vertical margins (divisions). Mask test must be on. Sent once on this unit
+    with margins 0.50,0.50 (2026-12-09 15:35:52) and no read-back exists (no query shows the mask): only those margins are allowed, any other is
+    refused as unverified, and the result says the mask was sent, not verified by read-back."""
     return await _run(lambda s: s.mask_create(x_margin, y_margin))
 
 

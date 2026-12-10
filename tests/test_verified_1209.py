@@ -31,19 +31,19 @@ def adv_on(fake, stats=True):
 # ------------------------------------------------------------------ the status rows
 @pytest.mark.parametrize("cid", ["history.enable", "history.frame", "advanced.config", "advanced.statistics", "query.mask_counts",
                                  "query.search_event", "query.decode_result", "cursor.enable", "cursor.positions",
-                                 "decode.list_view"])
+                                 "decode.list_view", "decode.list_view.d2", "decode.enable.other_bus"])
 def test_rows_marked_verified(cid):
     assert cmd_refusal(cid) is None
 
 
 @pytest.mark.parametrize("cid", ["advanced.config.other_types",
                                  "advanced.config.source2", "advanced.other_state", "advanced.statistics.reset_when_off",
-                                 "cursor.config", "mask_test.create", "mask_test.operate.other_state", "query.search_event.running",
+                                 "cursor.source1.other_mode", "mask_test.create.other_margins", "mask_test.operate.other_state", "query.search_event.running",
                                  "query.decode_result.other_bus", "query.decode_result.other_protocol",
                                  "query.decode_result.other_format", "query.decode_result.running",
                                  "query.advanced_value.other_type", "query.advanced_statistics.when_off",
-                                 "decode.list_view.d2", "decode.list_view.other_state", "math.source1.other_operation",
-                                 "decode.enable.other_bus", "display.clear_sweeps", "math.operation.other_values",
+                                 "decode.list_view.other_state", "math.source1.other_operation",
+                                 "decode.protocol.bus2.other_values", "decode.bus2.other_state", "decode.protocol.other_values", "display.clear_sweeps", "math.operation.other_values",
                                  "trigger.pulse.tlower.other_limit"])
 def test_rows_left_unverified(cid):
     assert "unverified" in cmd_refusal(cid)
@@ -53,14 +53,16 @@ def test_setter_rows_marked_and_their_neighbours_left():
     assert setter_status("mtest", "operate") == "verified"
     assert setter_status("mtest", "reset") == "unverified"
     assert setter_status("measure.adv", "statistics") == "verified"
-    assert setter_status("measure.adv", "style") == "unverified"
-    assert setter_status("history", "play") == "unverified"
+    assert setter_status("measure.adv", "style") == "verified"  # M2 then M1 (15:15:15)
+    assert setter_status("acquire", "resolution") == "unverified" and setter_status("acquire", "srate") == "unverified"  # accepted, not applied
+    assert setter_status("history", "play") == "verified"  # 15:37:23-15:37:35, history ON
     assert setter_status("decode.uart", "rxthreshold", 1) == "verified"
     assert setter_status("decode.uart", "txthreshold", 1) == "verified"
     assert setter_status("decode.uart", "rxthreshold", 2) == "unverified"
     assert setter_status("decode.uart", "txthreshold", 2) == "unverified"
-    assert setter_status("decode.spi", "clkthreshold", 1) == "unverified"
-    assert setter_status("trigger.edge", "holdoff") == "unverified"  # left as the previous commit had it
+    assert setter_status("decode.spi", "clkthreshold", 1) == "verified" and setter_status("decode.spi", "clkthreshold", 2) == "unverified"
+    assert setter_status("trigger.edge", "holdoff") == "verified"  # all three values seen on 2026-12-09 15:10:41
+    assert setter_status("trigger.edge", "impedance") == "unverified"  # 50 ohm: never
 
 
 # ---------------------------------------------------------------------------------- history
@@ -79,7 +81,7 @@ def test_history_switch_result_says_it_stops_and_resumes_the_acquisition():
     assert "notes" not in s.area_config("history")
 
 
-def test_history_play_and_interval_neighbours_unchanged():
+def test_history_play_with_history_off_stays_refused():
     fake, s = mk()
     with pytest.raises(NotAllowed, match="unverified"):
         s.area_config("history", settings={"play": "PAUSe"})
@@ -229,8 +231,6 @@ def test_advanced_reset_needs_statistics_on_and_style_stays_refused():
         s.advanced_config(reset_statistics=True)
     with pytest.raises(NotAllowed, match="reset_when_off"):
         s.advanced_config(statistics=False, reset_statistics=True)
-    with pytest.raises(NotAllowed, match="unverified"):
-        s.advanced_config(settings={"style": "M2"})
     assert fake.writes() == []
 
 
@@ -468,8 +468,7 @@ def test_uart_thresholds_verified_for_bus_1_only_with_the_coupling_note():
     for key in ("rxthreshold", "txthreshold"):
         with pytest.raises(NotAllowed, match="index"):
             s2.decode_config(2, settings={key: 1.65})
-    with pytest.raises(NotAllowed, match="unverified"):
-        s.decode_config(1, settings={"clkthreshold": 1.0, "protocol": "SPI"}, protocol="SPI")
+    assert setter_status("decode.spi", "clkthreshold", 1) == "verified" and setter_status("decode.spi", "clkthreshold", 2) == "unverified"
     assert fake2.writes() == []
 
 
@@ -485,24 +484,32 @@ def test_cursor_enable_and_x_positions_in_manual_x():
     assert not any("MIT" in c.upper() or "SOUR2" in c.upper() for c in fake.commands())
 
 
-def test_cursor_positions_only_when_the_mode_reads_manual_x_after_switching_on():
-    for mode in ("TRACk", "MEASure", "MANual,Y", "MANual,XY"):
+def test_cursor_positions_only_when_the_mode_reads_an_observed_one_after_switching_on():
+    for mode in ("MEASure", "MANual,Y"):  # x positions were never set in these two
         fake, s = mk()
         fake.state["CURSor:MODE"] = mode
         out = s.cursor_config(enabled=True, x1=1e-4)
         assert fake.writes() == [":CURS ON"] and out["positions_set"] is False
         assert any("positions NOT set" in n for n in out["notes"]) and not fake.wedged
+    for mode in ("MANual,X", "MANual,XY", "TRACk"):
+        fake, s = mk()
+        fake.state["CURSor:MODE"] = mode
+        s.cursor_config(enabled=True, x1=1e-4)
+        assert fake.writes()[-1].startswith(":CURS:X1")
 
 
 def test_cursor_positions_with_cursors_already_on_read_the_mode_first():
     fake, s = mk()
     fake.state["CURSor"] = True
-    fake.state["CURSor:MODE"] = "MANual,XY"
+    fake.state["CURSor:MODE"] = "MANual,Y"
     out = s.cursor_config(x2=1e-4)
     assert fake.writes() == [] and out["positions_set"] is False
     fake.state["CURSor:MODE"] = "MANual,X"
     s.cursor_config(x2=1e-4)
     assert fake.writes()[0].startswith(":CURS:X2")
+    fake.state["CURSor:MODE"] = "TRACk"  # x2 was never set in TRACk, x1 was
+    out = s.cursor_config(x1=1e-4, x2=2e-4)
+    assert fake.writes()[-1].startswith(":CURS:X1") and out["positions_set"] is False
 
 
 def test_cursor_positions_with_cursors_off_are_refused():
@@ -519,8 +526,10 @@ def test_setter_rows_of_the_13_38_run():
     for g, k in (("trigger.pulse", "source"), ("trigger.pulse", "tlower"), ("trigger.slope", "source"), ("trigger.uart", "ttype")):
         assert setter_status(g, k) == "verified", (g, k)
     assert setter_status("function", "source1", 1) == "verified"
-    for g, k, n in (("function", "source1", 2), ("function", "source1", 4), ("function", "source2", 1), ("function", "invert", 1),
-                    ("function", "position", 1), ("function", "scale", 1), ("trigger.pulse", "hldtime", None)):
+    assert setter_status("function", "source1", 2) == "verified" and setter_status("function", "source1", 4) == "verified"  # 15:31:44-49
+    assert setter_status("function", "fft_span", 2) == "unverified"  # the index rule still holds for everything but operation and source1
+    for g, k, n in (("function", "source2", 1), ("function", "invert", 1),
+                    ("function", "position", 1), ("function", "scale", 1), ("trigger.video", "fcnt", None)):
         assert setter_status(g, k, n) != "verified", (g, k, n)
 
 
@@ -567,7 +576,7 @@ def test_pulse_tlower_is_numeric_and_a_neighbour_stays_refused():
     assert [c.upper().endswith("TLOWER " + fmt_num(1.8e-4).upper()) for c in tlow_writes(fake)] == [True]
     assert out["applied"] is True and out["settings"]["tlower"] == pytest.approx(1.8e-4)
     with pytest.raises(NotAllowed, match="unverified"):
-        s.trigger_config(settings={"hldtime": 1e-3})  # not observed: refused with nothing sent
+        s.trigger_config(type="EDGE", settings={"impedance": "ONEMeg"})  # not observed: refused with nothing sent
 
 
 @pytest.mark.parametrize("limit", ["INNer", "GREATerthan"])
@@ -662,8 +671,8 @@ def test_math_source1_on_function_1_operation_add_function_on():
 def test_math_source1_refused_for_other_functions_operations_and_off_channels_with_nothing_sent():
     fake, s = mk()
     math_on(fake)
-    with pytest.raises(NotAllowed, match="index"):
-        s.math_config(2, settings={"source1": "C1"})
+    with pytest.raises(NotAllowed, match="other_settings"):
+        s.math_config(2, settings={"source1": "C1", "label": True})
     with pytest.raises(NotAllowed, match="unverified"):
         s.math_config(1, settings={"source2": "C1"})
     for op in ("SUBTract", "FILTer", "INTegrate"):
@@ -671,7 +680,7 @@ def test_math_source1_refused_for_other_functions_operations_and_off_channels_wi
         with pytest.raises(NotAllowed, match="other_operation"):
             s.math_config(1, settings={"source1": "C1"})
     fake.state["FUNCtion1:OPERation"] = "ADD"
-    with pytest.raises(NotAllowed, match="other_values"):
+    with pytest.raises(NotAllowed, match="other_operation"):  # SUBTract is set now, but source1 under it never was
         s.math_config(1, settings={"operation": "SUBTract", "source1": "C1"})
     with pytest.raises(NotAllowed, match="other_operation"):  # FILTer is a value that was set, but source1 under it never was
         s.math_config(1, settings={"operation": "FILTer", "source1": "C1"})
@@ -764,23 +773,64 @@ def test_math_field_not_valid_for_the_new_operation_is_refused_with_nothing_writ
     assert [c for c in fake2.writes()] == [":FUNCtion1:OPERation FILTer"]
 
 
-@pytest.mark.parametrize("op", ["SUBTract", "SQRT", "INTegrate", "MAXHold", "ABSolute"])
-def test_math_operation_other_than_add_fft_filter_is_refused_before_sending(op):
-    fake, s = mk()
-    math_on(fake)
-    with pytest.raises(NotAllowed, match="other_values"):
-        s.math_config(1, settings={"operation": op})
-    with pytest.raises(NotAllowed, match="other_values"):
-        s.math_config(1, settings={"operation": op}, enabled=True)
-    assert fake.writes() == []
+ALL_OPERATIONS = ("ADD", "SUBTract", "MULTiply", "DIVision", "INTegrate", "DIFF", "FFT", "SQRT", "ERES", "AVERage", "ABSolute", "SIGN", "IDENtity",
+                  "NEGation", "EXP", "TEN", "LN", "LOG", "INTErpolate", "MAXHold", "MINHold", "FILTer")
 
 
-@pytest.mark.parametrize("op", ["ADD", "FFT", "FILTer"])
-def test_math_operation_values_that_were_set_are_sent(op):
+@pytest.mark.parametrize("op", ALL_OPERATIONS)
+def test_math_every_operation_of_the_guide_was_set_and_is_sent_with_the_function_on(op):
     fake, s = mk()
     math_on(fake)
     out = s.math_config(1, settings={"operation": op})
-    assert out["operation"] == op and out["applied"] in (True, None) and not s.dead
+    assert out["operation"] == op and out["applied"] is True and not s.dead and fake.errors == []
+    assert f":FUNCtion1:OPERation {op}" in fake.writes()
+
+
+def test_math_operation_not_in_the_guide_is_refused_before_sending():
+    fake, s = mk()
+    math_on(fake)
+    with pytest.raises(ValueError):
+        s.math_config(1, settings={"operation": "SQUARE"})
+    assert fake.writes() == []
+
+
+def f_on(fake, n, op="ADD"):
+    fake.respond(f":FUNCtion{n} ON")
+    fake.respond(f":FUNCtion{n}:OPERation {op}")
+    fake.state["CHANnel2:SWITch"] = True
+
+
+@pytest.mark.parametrize("n", [2, 3, 4])
+def test_math_f2_to_f4_on_off_operation_add_and_source1_work(n):
+    fake, s = mk()
+    s.math_config(n, enabled=True)
+    out = s.math_config(n, settings={"operation": "ADD"})
+    assert out["operation"] == "ADD" and out["applied"] is True
+    for src in ("C2", "C1"):
+        fake.state["CHANnel2:SWITch"] = True
+        out = s.math_config(n, settings={"source1": src})
+        assert out["settings"]["source1"] == src and out["applied"] is True
+    s.math_config(n, enabled=False)
+    assert [c for c in fake.writes() if c.startswith(f":FUNC{n} ")] == [f":FUNC{n} ON", f":FUNC{n} OFF"]
+
+
+@pytest.mark.parametrize("n", [2, 3, 4])
+@pytest.mark.parametrize("kw", [{"settings": {"operation": "FFT"}}, {"settings": {"operation": "SUBTract"}}, {"settings": {"operation": "FFT", "fft_span": 1e6}},
+                                {"settings": {"label": True}}, {"settings": {"position": 0.5}}])
+def test_math_f2_to_f4_anything_but_add_and_source1_stays_refused_with_nothing_sent(n, kw):
+    fake, s = mk()
+    f_on(fake, n)
+    with pytest.raises(NotAllowed, match="unverified"):
+        s.math_config(n, **kw)
+    assert fake.writes() == []
+
+
+def test_math_f2_source1_under_another_operation_is_refused():
+    fake, s = mk()
+    f_on(fake, 2, "FFT")
+    with pytest.raises(NotAllowed, match="unverified"):
+        s.math_config(2, settings={"source1": "C1"})
+    assert fake.writes() == []
 
 
 @pytest.mark.parametrize("fn", ["invert", "position", "scale", "source2", "label"])
@@ -810,8 +860,9 @@ def test_math_read_back_under_fft_does_not_send_invert_and_does_not_latch():
     out = s.math_config(1, settings={"operation": "FFT"})
     assert out["operation"].upper().startswith("FFT") and not s.dead and fake.errors == []
     assert not any("INV" in c.upper() for c in fake.commands()[-40:] if c.upper().startswith(":FUNC"))
-    assert {"invert", "position", "scale", "source2"} <= set(out["not_read"]) and "invert" not in out["settings"]
-    assert any("TODO-VERIFY" in n for n in out["notes"])
+    assert {"invert"} <= set(out["not_read"]) and "invert" not in out["settings"]
+    assert {"position", "scale", "source2"} <= set(out["settings"])  # these answered under FFT (15:30:16)
+    assert any("invert is not read under FFT" in n for n in out["notes"])
     out = s.math_config(1)  # a plain read under FFT: still no INVert
     assert not s.dead and not any("INV?" in c.upper() for c in fake.commands())
     back = s.math_config(1, settings={"operation": "ADD"})  # and back to ADD: the full set is read again
@@ -830,7 +881,7 @@ def read_headers(fake, start):
     return out
 
 
-OBSERVED_UNDER_FFT = {"OPER", "SOUR1", "LABE", "LABE:TEXT"}
+OBSERVED_UNDER_FFT = {"OPER", "SOUR1", "SOUR2", "SCAL", "POSI", "LABE", "LABE:TEXT"}
 
 
 def test_math_read_under_fft_function_on_sends_only_what_was_observed_under_fft():
@@ -839,12 +890,12 @@ def test_math_read_under_fft_function_on_sends_only_what_was_observed_under_fft(
     start = len(fake.commands())
     out = s.math_config(1)
     heads = set(read_headers(fake, start))
-    assert {"SOUR1", "LABE", "LABE:TEXT", "OPER"} <= heads  # the 13:57 observations
+    assert {"SOUR1", "SOUR2", "SCAL", "POSI", "LABE", "LABE:TEXT", "OPER"} <= heads  # 13:57 and 15:30:16
     extra = {h for h in heads if h not in OBSERVED_UNDER_FFT and not h.startswith("FFT:")}
-    assert extra == set(), extra  # no INV, POS, SCAL, SOUR2, filter or other operation's fields
+    assert extra == set(), extra  # no INV (silent under FFT), filter or other operation's fields
     assert not s.dead and fake.errors == []
-    assert {"invert", "position", "scale", "source2"} <= set(out["not_read"])
-    assert {"source1", "label", "label_text", "operation"} <= set(out["settings"])
+    assert "invert" in out["not_read"]
+    assert {"source1", "source2", "position", "scale", "label", "label_text", "operation"} <= set(out["settings"])
 
 
 @pytest.mark.parametrize("how", ["plain read", "enabled=False", "settings with function off"])
@@ -869,25 +920,50 @@ def test_math_read_under_fft_with_the_function_off_keys_on_the_operation_alone(h
     assert set(out["settings"]) == {"operation"} and "invert" in out["not_read"]
 
 
-def test_math_read_under_other_operations_sends_only_what_is_known():
+def test_math_read_invert_only_under_add_subtract_multiply_and_division_and_the_rest_is_read_under_every_operation():
     fake, s = mk()
-    math_on(fake, "FILTer")
-    start = len(fake.commands())
-    out = s.math_config(1)
-    heads = set(read_headers(fake, start))
-    assert all(h in ("OPER",) or h.startswith("FILT:") for h in heads), heads
-    assert "invert" in out["not_read"] and "filter_type" in out["settings"]
-    for op in ("INTegrate", "SQRT", "SUBTract"):
-        fake.state["FUNCtion1:OPERation"] = op
+    for op in ALL_OPERATIONS:
+        math_on(fake, op)
         start = len(fake.commands())
         out = s.math_config(1)
-        assert set(read_headers(fake, start)) == {"OPER"} and set(out["settings"]) == {"operation"}, op
-        assert any("TODO-VERIFY" in n for n in out["notes"])
-    fake.state["FUNCtion1:OPERation"] = "ADD"
-    start = len(fake.commands())
-    out = s.math_config(1)
-    assert {"INVE", "POSI", "SCAL", "SOUR1", "SOUR2", "LABE", "LABE:TEXT", "OPER"} == set(read_headers(fake, start))
-    assert "invert" in out["settings"]
+        heads = set(read_headers(fake, start))
+        generic = {"OPER", "SOUR1", "SOUR2", "SCAL", "POSI", "LABE", "LABE:TEXT"}
+        assert generic <= heads, (op, heads)
+        assert ("INVE" in heads) == (op in ("ADD", "SUBTract", "MULTiply", "DIVision")), (op, heads)
+        assert ("invert" in out["settings"]) == ("INVE" in heads)
+        assert not s.dead and fake.errors == [], op
+        extra = {h for h in heads if h not in generic | {"INVE"}}
+        assert all(h.startswith(("FFT:", "FILT:")) for h in extra), (op, extra)
+        if op not in ("FFT", "FILTer"):
+            assert not extra, (op, extra)
+        if op not in ("ADD", "FFT", "FILTer", "SUBTract", "MULTiply", "DIVision"):
+            assert any("TODO-VERIFY" in n for n in out["notes"])
+
+
+def test_math_filter_frequencies_hfrequency_only_under_bpass_and_breject():
+    fake, s = mk()
+    math_on(fake, "FILTer")
+    for typ, hfr in (("LPASs", False), ("HPASs", False), ("BPASs", True), ("BREJect", True)):
+        fake.generic[(("FUNCTION", "1"), ("FILTER", ""), ("TYPE", ""))] = typ
+        start = len(fake.commands())
+        out = s.math_config(1)
+        heads = set(read_headers(fake, start))
+        assert "FILT:LFRE" in heads and ("FILT:HFRE" in heads) == hfr, (typ, heads)
+        assert ("filter_hfrequency" in out["settings"]) == hfr and fake.errors == [] and not s.dead
+
+
+def test_math_fft_autoset_is_sent_and_the_result_says_what_it_changes():
+    fake, s = mk()
+    math_on(fake, "FFT")
+    out = s.math_config(1, settings={"fft_autoset": "NORMal"})
+    assert ":FUNCtion1:FFT:AUToset NORMal" in fake.writes()
+    assert any("span, the centre frequency and the reference level" in n for n in out["notes"])
+    with pytest.raises(NotAllowed, match="unverified"):
+        s.math_config(1, settings={"fft_autoset": "SPAN"})
+    with pytest.raises(NotAllowed, match="unverified"):
+        s.math_config(1, settings={"fft_unit": "DBm"})
+    s.math_config(1, settings={"fft_unit": "Vrms"})
+    assert ":FUNCtion1:FFT:UNIT Vrms" in fake.writes()
 
 
 def test_the_fake_answers_invert_under_fft_with_silence_and_minus_200_and_it_is_not_a_hang():
@@ -917,8 +993,8 @@ def test_decode_list_view_d1_and_off_with_decode_and_bus_1_on(lv):
 def test_decode_list_view_d2_and_other_states_are_refused_with_nothing_sent():
     fake, s = mk()
     decode_live(fake)
-    with pytest.raises(NotAllowed, match="d2"):
-        s.decode_config(1, list_view="D2")
+    s.decode_config(1, list_view="D2")  # observed with decode and bus 1 on (15:40:40)
+    assert fake.writes()[-1] == ":DEC:LIST D2"
     for kw in ({"bus_on": False}, {"decode_on": False}):
         fake2, s2 = mk()
         decode_live(fake2, **kw)
@@ -932,7 +1008,7 @@ def test_decode_list_view_d2_and_other_states_are_refused_with_nothing_sent():
         s3.decode_config(2, list_view="D1")
     with pytest.raises(NotAllowed, match="other_state"):
         s3.decode_config(1, list_view="D1", decode_enabled=False)
-    assert fake.writes() == [] and fake3.writes() == []
+    assert fake3.writes() == []
 
 
 # ------------------------------------------------------------------------- round 35 fixes

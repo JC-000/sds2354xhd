@@ -108,6 +108,10 @@ def _load_generic() -> tuple[dict, dict]:
 
 
 _GENERIC, _OPTIONS = _load_generic()
+# answered on the real unit (2026-12-09 15:31) but not in the matrix the defaults come from: the filter frequencies and the write-only FFT autoset
+_GENERIC[(("FUNCTION", "1"), ("FILTER", ""), ("LFREQUENCY", ""))] = (["FUNCtion1", "FILTer", "LFRequency"], "2.50E+07")
+_GENERIC[(("FUNCTION", "1"), ("FILTER", ""), ("HFREQUENCY", ""))] = (["FUNCtion1", "FILTer", "HFRequency"], "1.00E+08")
+_GENERIC[(("FUNCTION", "1"), ("FFT", ""), ("AUTOSET", ""))] = (["FUNCtion1", "FFT", "AUToset"], "NORMal")
 _OPTIONS[("DECODE", "LIST")] = ("OFF", "D1", "D2")  # the list view reads back `D1` (observed 2026-12-09 13:38:34), not just ON/OFF
 
 
@@ -138,7 +142,7 @@ for _n in (1, 2, 3, 4):
 _ENTRIES += [
     ("ACQuire:TYPE", "NORMal", "acqtype", True),
     ("ACQuire:SEQuence:COUNt", 2, "int", True),
-    ("ACQuire:MODE", "YT", "str", False),
+    ("ACQuire:MODE", "YT", "str", True),  # YT, XY, ROLL set and read back (2026-12-09 15:14:18); ROLL forces 50 ms/div, see _entry
     ("ACQuire:SRATe", 2e9, "float", False),
     ("ACQuire:MDEPth", "20M", "str", True),
     ("ACQuire:RESolution", "16Bits", "str", False),
@@ -515,6 +519,10 @@ class FakeScope(Transport):
         if not mnemonics:
             return None
         head = mnemonics[0]
+        if head.upper() == "HIST":
+            # observed 2026-12-09 (15:17 to 15:37, five times, and 17:38 through the MCP server): the history subsystem answers only the
+            # full spelling `HISTory`; the short form `HIST` is an undefined header for every query and set (no reply, -113)
+            return self._undefined(command, is_query)
         if head == "*IDN":
             return self.idn.encode() + b"\n"
         if head == "*OPT":
@@ -559,6 +567,13 @@ class FakeScope(Transport):
             return None
         if header_matches("RECall:FDEFault", mnemonics) and not is_query:
             self._factory_reset(buzzer=False)
+            return None
+        if header_matches("COUNter:TOTalizer:RESet", mnemonics) and not is_query:
+            if args.strip():
+                # never sent to the real unit: only the BARE command was (2026-12-09 15:16:18.953); a form with an argument is not modelled
+                self.push_error(-113, f"Undefined header;{command}")
+                return None
+            self.totalizer_resets = getattr(self, "totalizer_resets", 0) + 1  # observed: the counter reading went to 0
             return None
         if header_matches("TRIGger:RUN", mnemonics) and not is_query:
             self.trigger_status = "Arm" if self.acq_dead else "Auto"
@@ -744,13 +759,18 @@ class FakeScope(Transport):
                 return (b"uart,rx,rx_err;\nS,;\nD,;\nS,;\n2,;\nuart,tx,tx_err;\nS,;\nD,;\nS,;\n2,;\n")
             return b"\n"
         if is_query and len(n) == 2 and n[0].startswith("FUNC") and n[1].startswith("INV") \
-                and str(self.state.get(f"FUNCtion{digits[0]}:OPERation", "")).upper().startswith("FFT"):
-            # observed 2026-12-09 13:27:37: `:FUNCtion1:INVert?` under FFT got no reply and -200; the unit stayed alive
+                and not str(self.state.get(f"FUNCtion{digits[0]}:OPERation", "ADD")).upper().startswith(("ADD", "SUBT", "MULT", "DIV")):
+            # observed 2026-12-09 13:27:37 (FFT) and 15:29:03-15:29:58 (16 more operations and FILTer): `:FUNCtion1:INVert?` got no reply
+            # and -200 under every operation except ADD, SUBTract, MULTiply and DIVision; the unit stayed alive
             self.push_error(-200, "Execution error")
             return None
         if is_query and len(n) == 4 and n[0].startswith("FUNC") and n[2].startswith("FILT") and n[3].startswith(("HFR", "LFR")):
-            self.push_error(-200, "Execution error")  # measured: HFRequency? with a non-filter operator
-            return None
+            ftype = self._gq(f":FUNCtion{digits[0]}:FILTer:TYPe?").upper()
+            if not str(self.state.get(f"FUNCtion{digits[0]}:OPERation", "ADD")).upper().startswith("FILT") or \
+                    (n[3].startswith("HFR") and not ftype.startswith(("BPAS", "BREJ"))):
+                # measured: not under another operator; observed 2026-12-09 15:31: HFRequency? answers under BPASs and BREJect only
+                self.push_error(-200, "Execution error")
+                return None
         if not is_query and len(n) == 2 and n[0].startswith("REF") and n[1].startswith("DATA"):
             self.stored.append(command)
             return None
@@ -801,8 +821,10 @@ class FakeScope(Transport):
     def _is_hang_setter(mnemonics, is_query) -> bool:
         if is_query:
             return False
-        n = tuple(a for a, _ in _norm(mnemonics))
-        return any(len(n) == 3 and n[0].startswith("TRIG") and n[1].startswith(a) and n[2].startswith(b)
+        norm = _norm(mnemonics)
+        n = tuple(a for a, _ in norm)
+        # the list setters only: `:TRIGger:DELay:SOURce2` (a channel) is a different setter and was set on 2026-12-09 15:44:22
+        return any(len(n) == 3 and n[0].startswith("TRIG") and n[1].startswith(a) and n[2].startswith(b) and not norm[2][1]
                    for a, b in (("PATT", "INP"), ("DEL", "SOUR")))
 
     def _generic(self, mnemonics, is_query, args, command):
@@ -828,7 +850,7 @@ class FakeScope(Transport):
             return NotImplemented
         key, default = hit
         names = tuple(a for a, _ in key)
-        if names[-1] == "LEVEL" and names[0] == "TRIGGER" and names[1] in ("PATTERN", "DELAY") and default.startswith("C1,"):
+        if names[-1] == "LEVEL" and names[0] == "TRIGGER" and names[1] in ("PATTERN", "DELAY") and not key[-1][1]:
             if is_query:
                 if not args:
                     if self.state["TRIGger:TYPE"].upper().startswith(names[1][:4]):
@@ -836,6 +858,8 @@ class FakeScope(Transport):
                         return None
                     return default.encode() + b"\n"
                 src = args.strip().upper()
+                if names[1] == "DELAY":  # observed 2026-12-09 15:44:24: `LEV? C1` -> 1.00E+00 (the bare number)
+                    return _f(self.levels.get(src, 0.0)).encode() + b"\n"
                 return f"{src},{_f(self.levels.get(src, 0.0))}".encode() + b"\n"
             src, _, val = args.partition(",")
             self.levels[src.strip().upper()] = parse_float(val)
@@ -857,6 +881,19 @@ class FakeScope(Transport):
         except ValueError:
             self.push_error(-224, "Illegal parameter value")
             return None
+        if len(names) == 3 and names[0] == "TRIGGER" and self._trigger_quirk(names, a):
+            return None
+        if names in (("MEASURE", "THRESHOLD", "PERCENT"), ("MEASURE", "THRESHOLD", "ABSOLUTE")) and not is_query:
+            # observed 15:15:14-15:15:15: the comma-list setters log -108 (Parameter not allowed) and apply; both queries answer the one stored triple
+            trip = ",".join(_f(parse_float(x)) for x in args.split(","))
+            for k in [k for k in _GENERIC if tuple(x for x, _ in k) in (("MEASURE", "THRESHOLD", "PERCENT"), ("MEASURE", "THRESHOLD", "ABSOLUTE"))]:
+                self.generic[k] = trip
+            self.push_error(-108, "Parameter not allowed")
+            return None
+        if len(names) == 3 and names[0] == "SEARCH" and (names[1], names[2]) in (("SLOPE", "SLOPE"), ("INTERVAL", "SLOPE"), ("PULSE", "POLARITY"),
+                                                                              ("RUNT", "POLARITY")):
+            # observed 2026-12-09 15:32:59-15:33:01: these four read back the OPPOSITE of what was written
+            a = {"RISING": "FALLing", "FALLING": "RISing", "POSITIVE": "NEGative", "NEGATIVE": "POSitive"}.get(a.upper(), a)
         if names == ("TRIGGER", "PULSE", "TLOWER"):
             lim = next((self.generic.get(k, d) for k, (_mn, d) in _GENERIC.items()
                         if tuple(x for x, _ in k) == ("TRIGGER", "PULSE", "LIMIT")), "")
@@ -869,6 +906,34 @@ class FakeScope(Transport):
             self._pulse_tupper_first = False  # a new limit mode: the upper limit must be set again before the lower one
         self.generic[key] = a
         return None
+
+    def _gen_value(self, *names: str) -> str:
+        for k, (_mn, d) in _GENERIC.items():
+            if tuple(x for x, _ in k) == names:
+                return self.generic.get(k, d)
+        return ""
+
+    # type-specific trigger setters (2026-12-09 15:11-15:47): hstart (and slope nreject) applied whatever the type
+    _TRIGGER_ANY_TYPE = {("PULSE", "HSTART"), ("SLOPE", "HSTART"), ("NEDGE", "HSTART"), ("SLOPE", "NREJECT")}
+    _PARTNERS = {("QUALIFIED", "ESOURCE"): "QSOURCE", ("QUALIFIED", "QSOURCE"): "ESOURCE",
+                 ("SHOLD", "DSOURCE"): "CSOURCE", ("SHOLD", "CSOURCE"): "DSOURCE"}
+
+    def _trigger_quirk(self, names, a: str) -> bool:
+        """True when the unit accepted a trigger setter without applying it (the caller returns, nothing is stored):
+        -200 unless the setter's type is the selected type; a source equal to its partner source is ignored silently; a time limit
+        is ignored under the limit modes that do not use it."""
+        grp, field = names[1], names[2]
+        if grp != "EDGE" and (grp, field) not in self._TRIGGER_ANY_TYPE and str(self.state["TRIGger:TYPE"]).upper() != grp:
+            self.push_error(-200, "Execution error")  # observed: the type must be selected; read back unchanged
+            return True
+        partner = self._PARTNERS.get((grp, field))
+        if partner is not None and a.strip().upper() == self._gen_value("TRIGGER", grp, partner).strip().upper():
+            return True  # observed 15:43:36 / 15:45:13: accepted, no error, read back unchanged
+        if grp in ("QUALIFIED", "PATTERN", "DELAY"):
+            lim = self._gen_value("TRIGGER", grp, "LIMIT").upper()
+            if (field == "TLOWER" and lim.startswith("LESS")) or (field == "TUPPER" and lim.startswith("GREAT")):
+                return True  # observed 15:43:38 (qualified tlower, LESSthan) and 15:13:34 (pattern tupper, GREATerthan)
+        return False
 
     @staticmethod
     def _matches(pattern: str, mnemonics: list[str]) -> bool:
@@ -956,6 +1021,16 @@ class FakeScope(Transport):
                 return None
             if self.stale_reads:
                 self._stale = (self._model()[0], int(self._model()[1]), self.stale_reads)
+        if pattern == "ACQuire:MODE":
+            if str(value).strip().upper() not in ("YT", "XY", "ROLL"):
+                self.push_error(-224, "Illegal parameter value")
+                return None
+            value = {"YT": "YT", "XY": "XY", "ROLL": "ROLL"}[str(value).strip().upper()]
+            if value == "ROLL":
+                self.state["TIMebase:SCALe"] = 5e-2  # observed 15:14:19: entering ROLL forces 50 ms/div; going back to YT does not restore it
+        if pattern == "DISPlay:PERSistence" and not re.fullmatch(r"(?i)OFF|INF(INITE)?|\d+S", str(value).strip()):
+            self.push_error(-224, "Illegal parameter value")  # observed 15:14:46: a bare number and AUTO are rejected; the unit wants the suffix S
+            return None
         if pattern == "FUNCtion1:OPERation" and not self.state["FUNCtion1"]:
             return None  # measured: accepted but ignored while the function is off
         if pattern == "TRIGger:EDGE:SOURce":

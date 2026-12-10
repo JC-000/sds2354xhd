@@ -91,25 +91,41 @@ def test_cursor_state_reads_mode_only_while_on_and_values_are_gated():
     assert not any(c.startswith((":CURS:X1", ":CURS:X2")) or "XDEL" in c for c in fake.commands()) and not fake.wedged
 
 
-def test_cursor_values_need_manual_x_mode_and_source1_on_and_never_send_mitem_or_source2():
-    fake, s = mk()  # verified status, not allow_unverified: the reads of MANual,X are verified
+@pytest.mark.parametrize("mode", ["MANual,X", "MANual,Y", "MANual,XY", "TRACk", "MEASure"])
+def test_cursor_values_are_read_in_each_of_the_five_observed_modes_and_never_send_mitem(mode):
+    fake, s = mk()  # verified status, not allow_unverified
     fake.state["CURSor"] = True
-    for mode in ("TRACk", "MANual,XY", "MANual,Y", "MEASure"):
-        fake.state["CURSor:MODE"] = mode
-        with pytest.raises(NotAllowed, match="MANual,X"):
-            s.cursor_values()
+    fake.state["CURSor:MODE"] = mode
+    out = s.cursor_values()
+    assert out["mode"] == mode and out["source1"] == "C1"
+    assert out["x1"] == -2e-6 and out["x2"] == 2e-6 and out["xdel"] == 4e-6
+    assert out["ixdel"] == pytest.approx(2.5e5, rel=1e-2)  # 1 / XDELta
+    if mode == "MANual,X":
+        assert out["y1"] is None and out["y2"] is None and out["ydel"] is None and "not applicable" in " ".join(out["notes"])
+        assert out["source2"] is None
+    else:
+        assert out["y1"] is not None and out["ydel"] is not None
+    if mode in ("TRACk", "MEASure"):
+        assert out["source2"] == "C1"
+    elif mode != "MANual,X":
+        assert out["source2"] is None and "silent" in " ".join(out["notes"])
+    sent = " ".join(fake.commands()).upper()
+    assert "MIT" not in sent and not fake.wedged and fake.errors == []
+    if mode.startswith("MANual"):
+        assert "SOUR2" not in sent  # silent with -200 in every MANual axis: not sent there
+
+
+def test_cursor_values_refuse_a_mode_none_of_the_five_and_a_source_that_is_off():
+    fake, s = mk()
+    fake.state["CURSor"] = True
+    fake.state["CURSor:MODE"] = "XY"
+    with pytest.raises(NotAllowed, match="unverified"):
+        s.cursor_values()
     fake.state["CURSor:MODE"] = "MANual,X"
     fake.state["CURSor:SOURce1"] = "C2"  # C2 is off in the fake
     with pytest.raises(NotAllowed, match="not a channel that is on"):
         s.cursor_values()
-    fake.state["CURSor:SOURce1"] = "C1"
-    out = s.cursor_values()
-    assert out["mode"] == "MANual,X" and out["source1"] == "C1"
-    assert out["x1"] == -2e-6 and out["x2"] == 2e-6 and out["xdel"] == 4e-6
-    assert out["ixdel"] == pytest.approx(2.5e5, rel=1e-2)  # 1 / XDELta
-    assert out["y1"] is None and out["y2"] is None and out["ydel"] is None and "not applicable" in out["notes"][0]
-    sent = " ".join(fake.commands()).upper()
-    assert "MIT" not in sent and "SOUR2" not in sent and ":CURS:Y" not in sent and not fake.wedged and fake.errors == []
+    assert not any(c.upper().startswith(":CURS:X") for c in fake.commands()) and fake.errors == []
 
 
 def test_cursor_state_in_manual_mode_does_not_send_source2():
@@ -121,16 +137,27 @@ def test_cursor_state_in_manual_mode_does_not_send_source2():
 
 
 @pytest.mark.parametrize("mode", ["TRACk", "MEASure", "MANual,Y", "MANual,XY"])
-def test_cursor_state_in_any_other_mode_reads_the_mode_and_nothing_more(mode):
-    """Only what was observed (MANual,X) is read: in every other mode the state read says the rest is unverified and sends no
-    source query at all (not SOURce1, not SOURce2)."""
+def test_cursor_state_reads_source1_in_every_observed_mode_and_source2_only_in_track_and_measure(mode):
     fake, s = mk()
     fake.state["CURSor"] = True
     fake.state["CURSor:MODE"] = mode
     st = s.cursor_state()
-    assert st["mode"] == mode and st["source1"] is None and st["source2"] is None and "unverified" in st["notes"][0]
+    assert st["mode"] == mode and st["source1"] == "C1"
     sent = [c.upper() for c in fake.commands() if c.upper().startswith(":CURS:")]
-    assert not any("SOUR" in c for c in sent) and not fake.wedged and fake.errors == []
+    if mode in ("TRACk", "MEASure"):
+        assert st["source2"] == "C1" and any("SOUR2" in c for c in sent)
+    else:
+        assert st["source2"] is None and not any("SOUR2" in c for c in sent) and "MANual" in st["notes"][0]
+    assert not fake.wedged and fake.errors == []
+
+
+def test_cursor_state_in_a_mode_none_of_the_five_reads_the_mode_and_nothing_more():
+    fake, s = mk()
+    fake.state["CURSor"] = True
+    fake.state["CURSor:MODE"] = "XY"
+    st = s.cursor_state()
+    assert st["mode"] == "XY" and st["source1"] is None and st["source2"] is None
+    assert not any("SOUR" in c.upper() for c in fake.commands() if c.upper().startswith(":CURS:"))
 
 
 def test_a_silent_cursor_query_with_minus_200_is_not_applicable_and_not_a_hang():
@@ -179,23 +206,68 @@ def test_a_silent_non_cursor_query_with_minus_200_is_not_applicable_too():
     assert not s.dead
 
 
-def test_cursor_config_refuses_unobserved_setters_and_changes_while_off():
+def test_cursor_config_mode_axis_sources_and_y_positions_in_the_modes_where_they_were_observed():
     fake, s = mk()
-    for kw in ({"mode": "MANual"}, {"axis": "X"}, {"source1": "C1"}, {"source2": "C1"}, {"y1": 0.1}, {"y2": 0.1},
-               {"enabled": True, "mode": "MANual"}, {"enabled": True, "x1": 1e-6, "y1": 0.0}):
-        with pytest.raises(NotAllowed, match="unverified"):
-            s.cursor_config(**kw)
-    assert fake.writes() == [] and fake.state["CURSor"] is False  # nothing sent, not even the switch-on
-    with pytest.raises(ScopeError, match="cursors are off"):
-        s.cursor_config(x1=-1e-6)  # verified setter, but cursors are off
+    fake.state["CURSor"] = True
+    fake.state["CHANnel2:SWITch"] = True
+    out = s.cursor_config(mode="MANual", axis="XY", source1="C2", y1=1.0, y2=0.5, x1=-1e-4, x2=2e-4)
+    w = fake.writes()
+    assert w[0] == ":CURS:MODE MANual,XY" and ":CURS:SOUR1 C2" in w and any(c.startswith(":CURS:Y1 1") for c in w)
+    assert out["mode"] == "MANual,XY" and out["source1"] == "C2" and fake.errors == []
+    out = s.cursor_config(mode="TRACk", source1="C1", source2="C2", x1=-1e-4)
+    assert out["mode"] == "TRACk" and out["source2"] == "C2" and fake.errors == []
+    for m, ax in (("MANual", "X"), ("MANual", "Y"), ("MEASure", None)):
+        s.cursor_config(mode=m, axis=ax)
+        assert fake.state["CURSor:MODE"].startswith(m)
+
+
+@pytest.mark.parametrize("state_mode,kw", [
+    ("MANual,X", {"source2": "C1"}), ("MANual,Y", {"source2": "C1"}), ("MANual,XY", {"source2": "C1"}), ("MEASure", {"source2": "C1"}),
+    ("MANual,X", {"source1": "C1"}), ("MANual,Y", {"source1": "C1"}), ("MEASure", {"source1": "C1"}),
+    ("MANual,X", {"y1": 0.1}), ("TRACk", {"y1": 0.1}), ("MANual,Y", {"y2": 0.1}), ("MEASure", {"y1": 0.1}),
+])
+def test_cursor_setters_outside_the_observed_modes_are_refused_with_nothing_sent(state_mode, kw):
+    fake, s = mk()
+    fake.state["CURSor"] = True
+    fake.state["CURSor:MODE"] = state_mode
+    with pytest.raises(NotAllowed):
+        s.cursor_config(**kw)
+    assert fake.writes() == [] and fake.errors == [] and not fake.wedged
+
+
+def test_cursor_source2_in_a_manual_mode_says_what_was_observed_when_the_mode_is_in_the_same_call():
+    fake, s = mk()
+    fake.state["CURSor"] = True
+    with pytest.raises(NotAllowed, match="-200"):
+        s.cursor_config(mode="MANual", axis="XY", source2="C1")
     assert fake.writes() == []
-    s.allow_unverified = True  # live-test mode: the old code paths
+
+
+def test_cursor_mode_measure_with_measurement_on_is_refused_and_x_positions_in_measure_mode_too():
+    fake, s = mk()
+    fake.state["CURSor"] = True
+    fake.state["MEASure"] = True
+    with pytest.raises(NotAllowed, match="unverified"):
+        s.cursor_config(mode="MEASure")
+    fake.state["MEASure"] = False
+    with pytest.raises(NotAllowed, match="unverified"):
+        s.cursor_config(mode="MEASure", x1=1e-4)
+    assert fake.writes() == []
+
+
+def test_cursor_config_while_off_and_bad_axis():
+    fake, s = mk()
+    with pytest.raises(ScopeError, match="cursors are off"):
+        s.cursor_config(x1=-1e-6)
     with pytest.raises(ScopeError, match="cursors are off"):
         s.cursor_config(mode="MANual")
-    s.cursor_config(enabled=True, mode="MANual", axis="X", source1="C1", x1=-1e-6)
-    assert fake.state["CURSor"] is True and not fake.wedged
+    assert fake.writes() == [] and fake.state["CURSor"] is False
+    fake.state["CURSor"] = True
     with pytest.raises(ValueError):
         s.cursor_config(mode="TRACk", axis="X")
+    with pytest.raises(ValueError):
+        s.cursor_config(axis="X")
+    assert fake.writes() == []
 
 
 # ---------------------------------------------------------------- references, mask, search, history

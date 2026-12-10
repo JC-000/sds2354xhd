@@ -185,9 +185,9 @@ def test_dvm_mode_change_waits_for_the_reading_to_settle():
     s.set_dvm(enabled=True)
     s.sleeps.clear()
     out = s.set_dvm(mode="ACRMs")
-    assert 1.5 in s.sleeps and out["settled_after_s"] == 1.5
+    assert 2.5 in s.sleeps and out["settled_after_s"] == 2.5  # the reading lags a mode or source change by about 2 s (2026-12-09)
     s.sleeps.clear()
-    assert "settled_after_s" not in s.dvm() and 1.5 not in s.sleeps
+    assert "settled_after_s" not in s.dvm() and 2.5 not in s.sleeps
 
 
 # -------------------------------------------------------------------------------- B7 counter

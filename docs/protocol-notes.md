@@ -894,7 +894,7 @@ About 6 400 driver operations, no hang. Facts that changed the driver (details a
 - **Timebase:** 2e-10 s/div from 1e-6 was clipped to 1 ns/div (the minimum); a request below 1 ns/div while the scale already sits there is accepted without error and
   nothing changes: reported as coerced (clipped at the limit) instead of a failure.
 - **`fetch_waveform` right after `run()` then `stop()`:** the restart clears the record and the descriptor's interval is not a finite number; the driver now says so.
-- **DVM:** the reading lags a mode change by about 1 s; `set_dvm` waits 1.5 s and says so (`settled_after_s`).
+- **DVM:** the reading lags a mode change by about 1 s; `set_dvm` waited 1.5 s then (the earlier value; the wait is now 2.5 s) and says so (`settled_after_s`).
 - **Counter:** `:COUN:CURR?` answers 1.0 when the frequency is below the counter's range (the screen shows `< 2.0 Hz`): returned as `below_range: true`, value null.
 - **Memory depth by channel combination:** one channel, or C1+C3, C2+C4, C1+C4, C2+C3: 20k, 200k, 2M, 20M (2 GSa/s per channel); C1+C2, C3+C4, or three or four channels:
   10k, 100k, 1M, 10M (1 GSa/s). Other values answer `-224`; the driver checks before sending and names the allowed set.
@@ -1174,3 +1174,119 @@ sent, nothing stopped and no run. Then:
 - Limits of all this: it is derived from one unit, one firmware, one signal and one timebase, and from a fake that models the finding. The controls were separate calls; the driver's
   own stop, read and run inside one session, milliseconds apart, was not tried on the unit. The fix itself was not run on the unit.
 
+## The 2026-12-09 probe sweep (five runs, 15:10 to 15:48, one unit)
+
+Five probe runs sent about 3,400 single commands (800, 508, 644, 723 and 697 items) to the real unit between 15:10 and 15:48, each followed by an
+error-queue read and a liveness query (`*IDN?`). Nothing hung; the only error codes seen were `-200` (unit alive), `-113` (misspelt headers),
+`-224` and `-108`. The runs covered trigger types, cursors, math, search, mask test, history, decode, acquisition, display, measurement setup, DVM
+and counter. This section records what the sweep proved for the areas folded into the status table (every area the runs covered, listed above); the
+areas it did not reach are listed under "Not reached by any of the five runs". The evidence is the per-command log kept outside the repository; times below are host times.
+
+### Trigger types
+
+- **A type's settings need the type selected.** With EDGE selected, the pulse and slope hold-off group (`HOLDoff`, `HLDEVent`, `HLDTime`), the slope
+  `COUPling`, the window `CLEVel`/`DLEVel` and the video `FCNT` each answered `-200` and changed nothing (15:11:08-15:11:23); with their own type selected
+  the same commands applied (15:11:32-15:11:45). `HSTart` on pulse, slope and nedge, and `NREJect` on slope, applied whatever the type (15:11:11-15:11:23).
+  `trigger_config` selects the type first and says so in the result; the previous type is not restored.
+- **Time limits apply only under some limit modes.** Qualified `TLOWer` was accepted without error and not applied under LESSthan (15:43:38, read back
+  2.00E-09) and applied under GREATerthan (15:43:49); pattern `TUPPer` was accepted and not applied under GREATerthan (15:13:34) while pattern `TLOWer`
+  applied there; delay `TUPPer` applied under LESSthan (15:44:25) and `TLOWer` under GREATerthan (15:44:26). Pulse `TLOWer` under OUTer applied when `TUPPer` had
+  been set first (15:22:06). The tool reads the limit in force and refuses a time limit under a limit mode in which it was never seen applied.
+- **Two-source triggers ignore a source equal to the partner.** Qualified `ESOURce` C1 with `QSOURce` C1 was accepted and read back C2 (15:43:36); setup/hold
+  `DSOURce` C1 with `CSOURce` C1 likewise (15:13:01, 15:45:13). It applied once the partner had been moved first (15:43:47, 15:45:14).
+- **Value forms.** Baud values need a unit token (`5Mbps`, `10Mbps`, `9600bps`); FlexRay `FRAMe:COMPare EQUAL` reads back `EQUal` (15:45:53). CAN FD
+  `BAUDNominal` accepted only the value found (`100kbps`); `500kbps` answered `-224` (15:46:09). I2S `DSOurce` on an off channel answered `-200` even for the
+  same value (15:46:47-15:46:48). SPI `CSSource` and `MOSISource` answered `-200` for an off channel and `NCSSource` accepted it without applying it
+  (15:13:01-15:13:14). The per-channel level queries (`PATTern:LEVel`, `DELay:LEVel`) need the channel (`LEV? C1`): the bare query answered no reply and `-200`.
+  Video `FCNT` was accepted and not applied under NTSC and CUSTom (15:12:49, part 5). The query spellings `SHOLd:DSOURCE?`, `IIS:BCLKThreshold?`, `IIS:BITorder?` and
+  `IIS:WSTHreshold?` need these long forms.
+- Not changed: `:TRIGger:PATTern:INPut` and `:TRIGger:DELay:SOURce` (the list setters) were not sent; their reads answered (`X,X,...`, 20 values).
+
+### Cursors (cursors on, 15:20:00 to 15:20:49)
+
+- Mode `MANual,X`, `MANual,Y`, `MANual,XY`, `TRACk` and `MEASure` (set with measurement off) each set and read back. The value queries
+  X1?, X2?, XDELta?, IXDelta?, SOURce1? answered in all five; Y1?, Y2?, YDELta? answered `***` in `MANual,X` and numbers in the other four; SOURce2? answered in
+  TRACk and MEASure and got no reply and `-200` (the unit alive) in the three MANual axes, as a query and as a set. In MEASure X1 and X2 read 0 and XDELta has more digits;
+  in TRACk and MEASure Y1 and Y2 read the trace value at the cursor.
+- Set and read back: SOURce1 C1/C2 in `MANual,XY` and `TRACk`; SOURce2 C2/C1 in `TRACk`; Y1/Y2 in `MANual,XY`; X1/X2 in `MANual,XY` and X1 in `TRACk`. `:CURSor:MITem` was never sent.
+
+### Math (F1 on unless stated, 15:25 to 15:32)
+
+- All 22 operations were set and read back (SUBTract 15:25:54; MULTiply to MINHold 15:29:02-15:29:58). Position, scale, source1, source2, label and label text answered under
+  every operation tried; `INVert?` answered under ADD, SUBTract, MULTiply and DIVision and got no reply and `-200` (the unit alive) under the other 18 operations (16 of them 15:29:06-15:30:02, FFT 13:27:37, FILTer 15:31:09).
+  Each operation keeps its own source1 (C1 under ADD and FILTer, C2 under FFT, 15:30:16).
+- FFT: all 15 settable fields were set to a new value, read back and restored (15:30:40-15:30:50); `FFT:AUToset NORMal` was accepted and changed the span (5.00E+08),
+  the centre (9.54E+02) and the reference level (+14) (15:30:50); `FFT:SEARch:MON` was accepted without a read-back; `FFT:LOAD` and `FFT:RESET` were not sent.
+  FILTer: `FILTer:TYPe` (four values), `LFRequency` (1E7 then 2.5E7) and `HFRequency` (under BPASs, 15:31:42) were set and read back; `HFRequency?` answered only under
+  BPASs and BREJect and got no reply and `-200` under LPASs and HPASs (15:31).
+- F2, F3 and F4: on, operation ADD (a same-value write), source1 C2 then C1, off (15:31:44-15:31:49).
+
+### Search (search on, 15:32:05 to 15:33:01)
+
+- The mode setter was set and read back for all five modes (`PULSE` reads `PULSe`, 15:32:05). In each mode every field was set to a new value, read back, the found value written back and
+  read back (15:32:25-15:32:46): EDGE source, slope, level; SLOPe source, hlevel, llevel, limit (GREATerthan), tupper (1E-6), tlower (5E-7); PULSe, INTerval and RUNT alike with their own fields.
+  All time fields were set under the found limit LESSthan and applied there, and the 2E-9 floor was restored exactly.
+- Four fields READ BACK THE OPPOSITE of the value written: slope in SLOPe and INTerval, polarity in PULSe and RUNT (RISing reads FALLing, POSitive reads NEGative, and the reverse;
+  repeated with the found value at 15:32:59-15:33:01, so not a toggle and not a lag). The EDGE slope is not inverted (FALLing reads FALLing). Whether the unit applies the opposite or reports it
+  is not known (no screen check). The tool maps the read-back for exactly those four fields, keeps the raw value in `raw_readback` and says so in `notes`.
+- `:SEARch:COUNt?` in modes other than EDGE was not read.
+
+### Mask test and history (15:35:36 to 15:37:35)
+
+- `:MTESt ON` from OFF over the remote (15:35:36) and OFF (15:35:54) read back. With the mask test ON: type ANY_IN and ALL_IN, source C2 and C1, idisplay, `FUNCtion:BUZZer` and
+  `FUNCtion:SOF` ON and OFF each read back (15:35:47-15:35:53). `FUNCtion:COF ON` answered `-200` and read back OFF; `FUNCtion:FTH ON` was accepted and read back OFF (15:35:49). With the mask
+  test OFF these display options had been accepted and ignored.
+- `:MTESt:MASK:CREate 0.50,0.50` (source C2, mask test ON) was accepted without error at 15:35:52; no query shows the mask, and `:MTESt:COUNt?` did not change until `:MTESt:OPERate ON`
+  (38 to 50 within about 0.3 s, then kept after OFF). A mask made from C2 remained on the unit.
+- History ON stopped the acquisition (status `Stop`, 15:37:12) and OFF resumed it (`Trig'd`, 15:37:25). `HISTory:INTERval` 2E-6 then 1E-6 read back (15:37:33). `HISTory:PLAY` FORWards, BACKWards
+  and PAUSe were set (15:37:23-15:37:35): playback runs through the 48 frames within about 0.3 s, so the first FORWards read back PAUSe at the last frame (15:37:23.657) and a later one read FORWards with
+  the frame already at 48. The header is `HISTory:INTERval` (`HIST:` and `HISTory:INT?` are undefined).
+- The unit accepts only the full `HISTory` header for the whole history subsystem (`:HISTory?`, `:HISTory:FRAMe?`, `:HISTory:TIME?`, `:HISTory:INTERval`, `:HISTory:PLAY`); the short form `HIST` is an undefined header (`-113`, no reply), observed 2026-12-09 (15:17 to 15:37 in the probe runs, and 17:38 through the MCP server, where the driver's own `:HIST?` check failed `sds_history` play), so the driver and the fake scope use and accept only `HISTory`.
+
+### Decode (decode ON, bus 1 ON, 15:37:52 to 15:40:41)
+
+- Protocol selection on bus 1 read back equal for SPI, UART, CAN, LIN, FLEXray, CANFd, IIS, M1553, SENT and A429; `MANchester` reads back `MANChester`; `USB20` was accepted without error
+  and read back A429 (15:37:56, not applied). 80 fields over the eleven protocols were each set to a new value, read back, and the found value written back (15:38:40-15:40:19).
+- CAN, FlexRay and CAN FD baud values need the unit token (`100kbps`, `10Mbps`): a bare number answered `-224` (15:39:43); UART, LIN and Manchester accept bare numbers (read back `19200bps`, `250000`).
+  CAN FD nominal baud accepted only the found value `100kbps`; `500kbps` answered `-224` (15:40:39).
+- The unit quantises thresholds: 0.41 reads back 4.17E-01 (25/60), so the four found values of 4.10E-01 (CAN, FlexRay, CAN FD, M1553) could not be restored.
+- `:DECode:LIST D2` then OFF read back (15:40:40). Bus 2: ON, protocol SPI, protocol IIC, OFF each read back (15:40:40-15:40:41), with decode ON and bus 1 ON.
+- Decode results for protocols other than UART, and for bus 2, were not read.
+
+### Acquisition, display, measurement setup, DVM and counter (15:10 to 15:17)
+
+- Acquisition (two channels on, 200 us/div): memory depth 100K, 1M, 10K and 10M each set and read back (the unit answers lower-case `100k`, `10k`; the sample rate followed, 15:14:02); sequence count 4, 3, 2
+  and sequence ON and OFF (15:14:12-15:14:13); mode XY (the timebase unchanged) and ROLL (status `Roll`, 15:14:18); interpolation OFF and ON (15:14:32); type PEAK (15:14:33).
+  Entering ROLL changed the timebase from 2.00E-04 to 5.00E-02 and going back to YT did NOT restore it (restored with `:TIMebase:SCALe`, 15:14:19-15:14:23). `:ACQuire:RESolution` 8Bits and
+  10Bits and `:ACQuire:SRATe` 5E8 were accepted without error and read back unchanged (`16Bits`, 1.00E+09; 15:14:33-15:14:38): not applied. The unit reports `16Bits`, a value the driver's
+  enum lacked; the reader now accepts it.
+- Display: persistence `1S`, `5S`, `30S`, `INFinite` and OFF set and read back; `1`, `5`, `AUTO` and `1.0` answered `-224` (15:14:46-15:14:47). Graticule 20 and 40, intensity 60 and 50, backlight 80 and 100
+  (15:14:48-15:14:49). `:DISPlay:CLEar` and `:ACQuire:CSWeep` were accepted without error and have no read-back (15:14:50).
+- Measurement setup (measurement OFF unless stated): strategy MANual, base MIN and HISTogram, top MAX and HISTogram (15:15:12); `:MEASure:ADVanced:STYLe` M2 and M1 and `:MEASure:MODE` ADVanced and SIMPle
+  (15:15:15-15:15:16); gate ON, gate A -2E-4 and -4E-4, gate OFF with measurement ON (15:15:50). The threshold triples `:THReshold:PERCent 80,50,20` and `:ABSolute 2.0,1.0,0.5` each logged `-108`
+  (Parameter not allowed) and were applied (read back `8.00E+01,5.00E+01,2.00E+01` and `2.00E+00,1.00E+00,5.00E-01`; 15:15:14-15:15:15). `:PERCent?` and `:ABSolute?` both answer the one stored triple of the
+  active type, so the absolute triple that had been stored before the probe is unknown.
+- DVM (15:15:57-15:16:01): modes DCRMs, ACRMs, PKPK, AMPLitude and DCavg set and read back; alarm, auto range and hold ON and OFF; source C2, C3 and C1. Counter (15:16:09-15:16:20): modes PERiod, TOTalizer
+  and FREQuency; source C2 and C3; level 1.0 and 0; statistics ON and OFF; totalizer slope, gate, gate type, gate slope and gate level (each both values); the bare `:COUNter:TOTalizer:RESet` (no argument; the only spelling ever sent) took the reading from
+  4.44E+03 to 0.00E+00 (15:16:18.953); `:COUNter:STATistics:RESet` was accepted without a read-back. A DVM or counter value read within 0.3 s of a mode or source change answered the old or a stale number;
+  settled values appeared after about 2 s.
+- Reference waveforms: `:REF1:...` and `:REF2:...` are undefined (`-113`); the headers are `REFA` to `REFD` (15:42:56), which is what the driver sends. The reference setters were not probed.
+
+### States the setters were observed in (round 39: nothing is sent outside them)
+
+Each setter is sent only in the state it was observed in, read by the driver immediately before (after the call's own switches where the call makes them), and refused with nothing sent otherwise:
+
+- Decode protocol selection, number format and every protocol setting: decode ON and that bus ON (all 50 bus-1 protocol sets, both bus-2 protocol sets and all 266 field sets were made so; the unit ignores decode settings while decode is off). Bus 2 also with bus 1 ON.
+- Search mode and mode settings: search ON (15:32:05-15:33:02). Time fields: under limit LESSthan only. For the four fields read back inverted the read-back is interpreted through the inversion: the requested value in force is applied, an unchanged read-back showing the other value is NOT applied.
+- Counter totalizer fields and the reset: counter ON, mode TOTalizer (15:16:10-15:16:18). The reset was the bare `:COUNter:TOTalizer:RESet` (15:16:18.953); a form with an argument was never sent.
+- Measurement top/base strategy: strategy MANual (15:15:12). Measurement mode, strategy, base/top, threshold triples and advanced style: measurement OFF (15:15:05-15:15:16).
+- Filter frequencies: `HFRequency` under BPASs (15:31:42-43), `LFRequency` under LPASs (15:31:16-17); `HFRequency?` answers under BPASs and BREJect only, `LFRequency?` under all four types.
+- Math functions 2-4: operation ADD written while the operation read ADD (15:31:44-49).
+- Pattern and delay per-channel levels: channel C1 only (15:13:35, 15:44:24).
+- Mask creation: margins 0.50,0.50 only. The command has no read-back (no query shows the mask; the counts moved only after operate ON), so no numeric range can be extended from it.
+
+### Not reached by any of the five runs
+
+Reference scale, position and label setters; advanced-measurement `source2` and other item types; the search count in modes other than EDGE; decode results for protocols other than UART and for bus 2; `FFT:LOAD`
+and `FFT:RESET`; operation-specific math fields (`diff_dx`, `eres_bits`, `average_num`, `integrate_gate`, `integrate_offset`, `interpolate_coef`, `maxhold_sweeps`, `minhold_sweeps`); display `hidemenu`; memory depths above
+10M; `:TRIGger:PATTern:INPut` and `:TRIGger:DELay:SOURce` (denied, never sent).

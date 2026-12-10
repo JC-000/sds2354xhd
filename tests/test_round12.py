@@ -92,16 +92,15 @@ def test_history_time_reply_shape_is_validated_strictly():
 # --------------------------------------------------------- 3. verified ids carry index / variant
 def test_decode_and_math_verification_is_for_bus_1_and_f1_only():
     fake, s = mk()
-    assert setter_status("decode.bus", "protocol", 1) == "verified" and setter_status("decode.bus", "protocol", 2) == "unverified"
+    assert setter_status("decode.bus", "protocol", 1) == "verified" and setter_status("decode.bus", "protocol", 2) == "verified"  # SPI/IIC on bus 2
+    assert setter_status("decode.bus", "format", 2) == "unverified"
     assert setter_status("function", "fft_window", 1) == "verified" and setter_status("function", "fft_window", 3) == "unverified"
-    with pytest.raises(NotAllowed, match="index \\[1\\] only"):
-        s.math_config(3, settings={"operation": "FFT"})
-    with pytest.raises(NotAllowed, match="other_function"):
-        s.math_config(2, enabled=True)
-    with pytest.raises(NotAllowed, match="other_bus"):
+    with pytest.raises(NotAllowed, match="other_settings"):
+        s.math_config(3, settings={"operation": "FFT"})  # F2-F4: operation ADD and source1 under ADD only
+    with pytest.raises(NotAllowed, match="other_state"):
         s.decode_config(2, enabled=True)
-    with pytest.raises(NotAllowed, match="index \\[1\\] only"):
-        s.decode_config(2, protocol="UART")
+    with pytest.raises(NotAllowed, match="other_values"):
+        s.decode_config(2, protocol="UART")  # bus 2 was set to SPI and IIC only
     assert fake.writes() == []
     assert "(index 1 only)" in table()
 
@@ -137,12 +136,13 @@ def test_search_off_read_carries_the_caveat():
 # ------------------------------------------------------------- 5. same-value-only status
 def test_same_value_only_fields_have_their_own_status_and_a_first_use_caution():
     fake, s = mk()
-    assert setter_status("display", "intensity") == "verified_same_value"
+    assert setter_status("display", "transparence") == "verified_same_value"
+    assert setter_status("display", "intensity") == "verified"  # a new value was set on 2026-12-09 15:14:48
     assert setter_status("display", "axis") == "verified"
-    assert "| display | intensity | verified_same_value |" in table()
-    out = s.area_config("display", settings={"intensity": 40})
-    assert out["applied"] is True and any("intensity: caution" in n for n in out["notes"])
-    out = s.area_config("display", settings={"intensity": 40})  # the value it already has: no caution
+    assert "| display | transparence | verified_same_value |" in table()
+    out = s.area_config("display", settings={"transparence": 40})
+    assert out["applied"] is True and any("transparence: caution" in n for n in out["notes"])
+    out = s.area_config("display", settings={"transparence": 40})  # the value it already has: no caution
     assert not any("caution" in n for n in out.get("notes", []))
 
 
@@ -158,13 +158,16 @@ def test_history_frames_sends_nothing_after_silence_not_even_run():
     assert ":TRIG:STOP" in fake.commands() and ":TRIG:RUN" not in fake.commands()
 
 
-def test_decode_protocols_other_than_uart_and_iic_are_refused_unsent():
+def test_decode_protocol_usb20_is_refused_unsent_and_the_others_are_sent():
     fake, s = mk()
-    for proto in ("SPI", "CAN", "LIN", "FLEXray"):
-        with pytest.raises(NotAllowed, match="decode.protocol.other_values|hardware"):
-            s.decode_config(1, protocol=proto)
+    with pytest.raises(NotAllowed, match="unverified"):
+        s.decode_config(1, protocol="USB20")  # accepted and read back A429 at 15:37:56: not applied
     assert fake.writes() == []
-    s.decode_config(1, protocol="UART")  # verified
+    s.decode_config(1, enabled=True, decode_enabled=True)  # protocols were selected with decode ON and the bus ON only
+    for proto in ("SPI", "CAN", "LIN", "FLEXray", "UART"):  # each read back equal (15:37:5x)
+        before = len(fake.writes())
+        s.decode_config(1, protocol=proto)
+        assert fake.writes()[before:] == [f":DECode:BUS1:PROTocol {proto}"]  # exactly this protocol, nothing else
 
 
 def test_advanced_value_refuses_an_item_whose_type_is_not_the_verified_one():

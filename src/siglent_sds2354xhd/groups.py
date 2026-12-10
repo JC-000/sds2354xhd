@@ -149,10 +149,10 @@ class GroupMixin:
                 raise ValueError(f"{f.key} must be a number")
             return fmt_num(float(value))
         if k == "e":
-            from .status import blocked_option
+            from .status import BLOCKED_OPTION_ALLOWED, blocked_option
 
             opt = choose(value, f.options, f.key)
-            if blocked_option(opt):
+            if blocked_option(opt) and opt.upper() not in BLOCKED_OPTION_ALLOWED.get((gname, f.key), ()):
                 raise NotAllowed(f"{gname} {f.key}: {opt} implies hardware, an input or an option this unit does not "
                                  "have (or needs the user's confirmation, as 50 ohm does): refused")
             return opt
@@ -188,6 +188,9 @@ class GroupMixin:
             s = source_name(src)
             if not self._source_on(s):
                 raise ScopeError(f"channel {s} is off: switch it on before using it in {gname} {f.key}")
+            if s != "C1":
+                # the per-channel level setters (pattern, delay) were set on C1 only (2026-12-09 15:13:35, 15:44:24): no other channel was ever set
+                self._require_verified("trigger.level.other_channel")
             return f"{s},{fmt_num(float(val))}"
         text = str(value).strip()
         if not _FREE.fullmatch(text):
@@ -201,7 +204,7 @@ class GroupMixin:
         g = group(gname)
         values = dict(values or {})
         out = []
-        from .status import KNOWN_HANG, refusal
+        from .status import KNOWN_HANG, OBSERVED_VALUES, refusal
 
         for key in values:
             f = g.field(key)
@@ -210,6 +213,15 @@ class GroupMixin:
             why = refusal(gname, key, n)
             if why and not (getattr(self, "allow_unverified", False) and (gname, key) not in KNOWN_HANG):
                 raise NotAllowed(why)
+            seen = OBSERVED_VALUES.get((gname, key))
+            if seen is not None and not getattr(self, "allow_unverified", False):
+                # enum-like setters are not generalised: only the values set and read back on this unit
+                text = str(values[key]).strip()
+                if f.kind == "e":
+                    text = choose(text, f.options, f.key)
+                if text.upper() not in {s.upper() for s in seen}:
+                    raise NotAllowed(f"{gname} {key}: the value {values[key]!r} is unverified on this firmware (never sent to the instrument); "
+                                     f"only {', '.join(seen)} were set and read back: refused until it has been verified live")
             if allowed is not None and key not in allowed:
                 raise ValueError(f"{gname}: {key} is not available now")
         for f in g.fields:
@@ -218,9 +230,25 @@ class GroupMixin:
                 out.append((f, f"{g.header(f, n)} {arg}", arg))
         return out
 
-    def _gwrite(self, plan: list[tuple[Field, str, str]]) -> None:
-        for _, cmd, _ in plan:
-            self.write(cmd)
+    def _gwrite(self, plan: list[tuple[Field, str, str]], gname: str | None = None) -> list[str]:
+        """Send the commands of a plan. A setter listed in `status.TOLERATED_ERRORS` may log the listed error codes and still apply
+        (the measurement threshold triples answer -108 and take effect): the error is read (drained) and reported in the returned notes,
+        and the caller reads the value back to see what the unit did. Any other error is raised."""
+        from .errors import CommandRejected
+        from .status import TOLERATED_ERRORS
+
+        notes: list[str] = []
+        for f, cmd, _ in plan:
+            ok = TOLERATED_ERRORS.get((gname, f.key)) if gname else None
+            try:
+                self.write(cmd)
+            except CommandRejected as e:
+                if ok and e.errors and all(x.code in ok for x in e.errors):
+                    notes.append(f"{f.key}: the unit logged {', '.join(f'{x.code} ({x.message})' for x in e.errors)} (the same setting applied on 2026-12-09 "
+                                 "despite it): the error was read and cleared, the read-back says what is in force")
+                    continue
+                raise
+        return notes
 
     def _gread(self, gname: str, n: int | None = None, only: set[str] | None = None,
                skip: set[str] | None = None) -> dict[str, Any]:
@@ -254,17 +282,29 @@ class GroupMixin:
         from .status import setter_status
 
         g = group(gname)
-        before = {f.key: self._parse_value(f, self.query(g.header(f, n) + "?")) for f, _, _ in plan if f.readable}
-        self._gwrite(plan)
+        # (`_gread` asks an argument-taking level field per channel: the bare query is refused with -200 and no reply)
+        before = self._gread(gname, n, only={f.key for f, _, _ in plan})
+        notes: list[str] = list(self._gwrite(plan, gname))
         after = self._gread(gname, n, only={f.key for f, _, _ in plan})
         applied: dict[str, Any] = {}
-        notes: list[str] = []
         for f, _cmd, _arg in plan:
             k = f.key
             if k not in after:
                 applied[k] = None
                 continue
             want = values[k]
+            if f.kind == "srcval":
+                src, lvl = (want.partition(",")[0], want.partition(",")[2]) if isinstance(want, str) else (want[0], want[1])
+                src = source_name(src)
+                got = after[k].get(src)
+                if got is None:
+                    applied[k] = None
+                elif abs(got - float(lvl)) <= 1e-3 * max(abs(float(lvl)), 1e-12) + 1e-12:
+                    applied[k] = True
+                else:
+                    applied[k] = False if before[k].get(src) == got else True
+                    notes.append(f"{k}: asked {float(lvl):g} on {src}, the scope reports {got:g}")
+                continue
             if not self._gcheck(gname, {k: want}, {k: after[k]}):
                 applied[k] = True
             elif k in before and before[k] == after[k]:

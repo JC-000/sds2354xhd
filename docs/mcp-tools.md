@@ -31,24 +31,24 @@ setup or can do anything.
 | `sds_set_trigger` | change | Edge trigger: mode, source, level, slope, coupling, hold-off. The tool sends `:TRIG:EDGE:HOLD TIME` with a hold-off time (the mode becomes TIME); `holdoff=0` sends `:TRIG:EDGE:HOLD OFF`, which switched it back (observed twice, one unit); with `holdoff` the result has `holdoff_mode_before`, `holdoff_mode` and, for a time above zero, a note |
 | `sds_trigger_config` | change | Read or change the settings of any trigger type (22 types incl. serial triggers); only the active type's fields are read; only verified setters can be sent |
 | `sds_decode_state` | RO | Serial decode state per bus (settings only while a bus is on) |
-| `sds_decode` | change | Configure a decode bus (on/off, protocol, format, settings, list view); unverified setters are refused |
+| `sds_decode` | change | Configure a decode bus (on/off, protocol, format, settings, list view D1/D2/OFF); bus 1 fields of all eleven protocols, bus 2 on/off and protocol SPI or IIC; protocol, format and settings only with decode ON and that bus ON (read after the call's own switches); unverified setters and values are refused |
 | `sds_decode_result` | action | Decoded frames of a bus; refused unless decode, the bus and its source channels are on (with decode off the unit answers an empty table, `i2c,address,data;`: the tool reports decode as off instead) |
-| `sds_math` | change | Math function F1-F4; `operation` ADD, FFT or FILTer only; what is read depends on the operation in force; operator-specific fields only while the function is on and has that operation |
-| `sds_measure_setup` | change | Measurement mode, thresholds, gate, strategy, statistics setup |
-| `sds_search` | change | Search on/off, mode and mode settings (read only while on) |
+| `sds_math` | change | Math function F1-F4; all 22 `operation` values on F1 (F2-F4: on/off, operation ADD only while it already reads ADD, and `source1` under ADD only); what is read depends on the operation in force (`invert` only under ADD, SUBTract, MULTiply, DIVision); operator-specific fields only while the function is on and has that operation |
+| `sds_measure_setup` | change | Measurement mode, thresholds (the triple of the active threshold type; the unit logs -108 and applies it: the error is drained and reported), gate, strategy, style; mode, strategy, base/top and the triples only with measurement OFF (base/top only under strategy MANual) |
+| `sds_search` | change | Search on/off, mode and mode settings (`settings.mode_settings`; the mode and its settings only with search ON, read after the call's own switch; the slope in SLOPe/INTerval and the polarity in PULSe/RUNT read back inverted: mapped, with `raw_readback`) |
 | `sds_mask_test` | change | Mask test configuration |
 | `sds_history` | change | History on/off, play, interval (read only while on) |
-| `sds_display` | change | Persistence, grid, intensity, transparency, colour grade, menu |
+| `sds_display` | change | Persistence (`OFF`, `1S`, `5S`, `30S`, `INFinite`: the suffix is required), backlight, grid, intensity, transparency, colour grade, menu |
 | `sds_system` | change | Buzzer and screen saver only |
 | `sds_digital` | change | Digital channel configuration (no logic probe on this unit) |
-| `sds_counter_settings` / `sds_dvm_settings` | change | Counter (totalizer, statistics, level) and DVM (hold, alarm, auto range) extras; read only while on |
-| `sds_acquisition_extras` | change | Acquire mode and memory management; read-only sample rate and resolution |
+| `sds_counter_settings` / `sds_dvm_settings` | change | Counter (totalizer, statistics, level) and DVM (hold, alarm, auto range) extras; read only while on; the totalizer fields and `totalizer_reset` (the bare command) only with the counter ON in TOTalizer mode |
+| `sds_acquisition_extras` | change | Acquire mode (YT, XY, ROLL: the result gives the timebase before and after, ROLL forces 50 ms/div) and memory management; sample rate and resolution (reads `16Bits`) are read-only |
 | `sds_measure_advanced` | change | Advanced measurement items (verified: items 3 and 4, the fifteen types PKPK MAX MIN AMPL TOP BASE MEAN RMS FREQ PER RISE FALL PWID NWID DUTY, source1 C1 and C2, on/off, with statistics on or off; by extension, never sent: items 1, 2, 5-12 and source1 C3/C4; other types and `source2` are refused as unverified), statistics on/off and reset (measurement on, mode ADVanced; a reset only with statistics already on) |
 | `sds_measure_advanced_values` | action | Item values and statistics; the item is listed under `skipped` while measurement is off (the unit answers a meaningless 0, no hang); refused unless mode ADVanced, the item and its source channel are on |
-| `sds_cursors` | change | Cursor state and setup; verified setters: on/off and the X positions in `MANual,X` (mode, axis, sources and Y are refused as unverified); positions need cursors on |
-| `sds_cursor_values` | action | Manual cursor X positions and deltas (`x1`, `x2`, `xdel`, `ixdel`); refused unless cursors are on, the mode reads `MANual,X` and source 1 is on. The driver reads `:CURSor?` before every cursor value query and sends nothing unless it answers ON (no confirmation). Never sends `MITem?` (every send hung the unit: four single sends, three with cursors off and one on) or `SOURce2?`. Verified with cursors on in `MANual,X` only (one unit); Y values are null (`***` there) |
+| `sds_cursors` | change | Cursor state and setup; on/off, mode and axis, sources and positions, each only in the mode where it was observed (see Cursors); needs cursors on |
+| `sds_cursor_values` | action | Cursor values: `x1`, `x2`, `xdel`, `ixdel`, `source1` in each of the five observed modes, `y1`/`y2`/`ydel` where the unit answers them, `source2` in TRACk and MEASure only; refused unless cursors are on, the mode is one of the five and source 1 is on. The driver reads `:CURSor?` before every cursor value query and sends nothing unless it answers ON (no confirmation). Never sends `MITem?` (every send hung the unit: four single sends, three with cursors off and one on); `SOURce2?` is not sent in the MANual modes (one unit, 2026-12-09) |
 | `sds_reference` | change | Reference waveforms A-D: read, scale, position, label, save a channel into one |
-| `sds_mask_counts` / `sds_mask_create` | action / change | Pass/fail counts as three integers plus the raw text (mask test and source on); create the mask from the trace (unverified, refused) |
+| `sds_mask_counts` / `sds_mask_create` | action / change | Pass/fail counts as three integers plus the raw text (mask test and source on); create the mask from the trace (`sds_mask_create`: exactly the margins 0.50,0.50 that were sent, mask test on; no read-back exists, so the result says it was sent, not verified by read-back) |
 | `sds_search_results` | action | Event count and central event; search and source on |
 | `sds_history_frames` | action | Current frame, select a frame, acquisition timestamp; history on |
 | `sds_save_setup` / `sds_recall_setup` | destructive | Internal setup slots 1-10; `confirm=true` |
@@ -126,17 +126,19 @@ scope every time it was sent (five of five: four single sends, cursors off three
 2026-12-07 sequence), so no path ever sends it, typed or raw, in any cursor state. `sds_cursor_values` (typed) sends the others only after
 `Scope.query` has read `:CURSor?` in the same session and it answered exactly ON (with cursors off those queries get no reply and an
 execution error, `-200`, and the unit stays alive: the check avoids the timeout and the error in the queue; it does not prevent a hang); there is no
-flag that skips the check, and nobody has to approve anything. With cursors on in `MANual,X`
-(one unit, 2026-12-09) the reads of mode, source 1, X1, X2, X delta and 1/delta answered, so
-`sds_cursor_values` reads exactly those (`x1`, `x2`, `xdel`, `ixdel`); `y1`, `y2` and `ydel` are
-null with a note (the unit answers `***` in X mode). Every other mode is refused as
-unverified. `sds_cursors` with no arguments never sends `:CURSor:SOURce2?` (it got no reply and
-`-200` in the MANual modes (seven times, the unit alive; it answered in TRACk and MEASure modes at the times in the log, which changes nothing about what the tool sends): it only costs a timeout and leaves an error in the queue; the driver calls
-such a no-reply-plus-`-200` with an answered follow-up `NotApplicableNow`, not a hang), so `source2` is always null with a note. It reads source 1 only in `MANual,X`;
-in any other mode it reads the mode and nothing more, and says so in a note. Of the cursor setters only
-`enabled` (on/off) and the X positions `x1`, `x2` were verified (one unit, 2026-12-09 13:22:40, `MANual,X`): after switching cursors
-on, `sds_cursors` reads the mode and sets positions only if it reads `MANual,X` (otherwise `positions_set` is false with a note);
-mode, axis, source and the Y positions stay unverified and are refused with nothing sent.
+flag that skips the check, and nobody has to approve anything. With cursors on, the mode and source 1 and X1, X2, X delta and 1/delta
+answered in each of the five modes `MANual,X`, `MANual,Y`, `MANual,XY`, `TRACk` and `MEASure` (one unit, 2026-12-09 15:20), so
+`sds_cursor_values` reads those (`x1`, `x2`, `xdel`, `ixdel`) in all five; `y1`, `y2` and `ydel` are numbers in the four modes where the unit
+answered them (in TRACk and MEASure they are the trace values at the cursors) and null with a note in `MANual,X` (the unit answers `***`).
+In MEASure mode x1 and x2 read 0 and `xdel` has more digits (the result says so). `:CURSor:SOURce2` is silent in the three MANual
+modes (no reply and `-200`, the unit alive, seven queries and two sets; the driver calls it `NotApplicableNow`, not a hang) and answers in TRACk and MEASure, so
+`sds_cursors` and `sds_cursor_values` read `source2` in those two modes only and it is null with a note in the MANual modes. A mode that is none of the
+five is refused. The cursor setters work in the modes where they were observed and are refused (`unverified`, nothing sent) elsewhere:
+`enabled` in any state; `mode` MANual with axis X, Y or XY, TRACk, and MEASure (set with measurement OFF only; refused with measurement on);
+`source1` in `MANual,XY` and `TRACk` (C1 and C2; other channels that are on by extension); `source2` in `TRACk` only (in a MANual mode the tool says that the unit
+answers -200 and does nothing); `y1`/`y2` in `MANual,XY` only; `x1`/`x2` in `MANual,X` and `MANual,XY`, and `x1` only in `TRACk`. The mode a
+setting is judged on is the one in the same call, else the one read (cursors must be on); with the switch-on in the same call and no mode given, an X position the
+mode does not allow is skipped (`positions_set` false, with a note).
 Labels (`sds_set_channel` `label`, `sds_reference` `label_text`) are printable ASCII without `;`,
 `?`, `'` or `"`: the driver refuses them with nothing sent, because whether the firmware treats
 those inside a quoted string as separators or queries was never tested and must not be. File names
@@ -214,19 +216,21 @@ slope read RISing with search off and FALLing with search on), so features that 
   GREATerthan or OUTer, all observed applied; the tool reads the limit itself just before; under OUTer it was not applied at 13:57:04 (accepted without error, when the upper limit had not been set first) and applied at 15:22:06 with `tupper` set first: in one call the tool sends `tupper` first, reads `tlower` back and says so if it was not applied; under LESSthan it is refused because it was never sent; numeric
   values other than 1.8e-4 and 1.5E-04 are by extension), slope `source`
   (sources C1-C4 that are on; C3 and C4 by extension), UART `ttype` (RX and TX); `sds_math` `source1` on function 1 with the function on, allowed when the operation in force (read by the driver just before) is ADD or FFT (C3 and C4 by extension; other operations and functions 2-4 are refused);
-  the math `operation` setter takes only ADD, FFT and FILTer (the values that were set on this unit; the other 19 are refused with nothing sent);
-  `sds_decode` `list_view` D1 and OFF with decode and bus 1 on, also after this call's own `:DEC ON` and `:DEC:BUS1 ON` (stated extension; D2 and any other state refused). `sds_math` refuses settings while the function is off (the unit ignores them) and reads by operation in force: under ADD the generic fields; under FFT only operation, source1, label, label text and the fft_* fields
-  (with the function off only the operation; invert, position, scale and source2 are listed in `not_read`: `:FUNCtion1:INVert?` got no reply and -200 under FFT and under most other operations (it answered under ADD, SUBTract, MULTiply and DIVision only), the other three are TODO-VERIFY; today the driver would call the missed reply `NotApplicableNow`, not a hang); under FILTer the operation and filter_*; under any other operation only the operation.
+  the math `operation` setter takes all 22 values of the guide on F1 (all were set and read back, 2026-12-09);
+  `sds_decode` `list_view` D1 and OFF with decode and bus 1 on, also after this call's own `:DEC ON` and `:DEC:BUS1 ON` (stated extension; D2 and any other state refused). `sds_math` refuses settings while the function is off (the unit ignores them) and reads by operation in force (function on): operation, source1, source2, position, scale, label and label text under every operation, `invert` only under ADD,
+  SUBTract, MULTiply and DIVision (`:FUNCtion1:INVert?` got no reply and -200 under the other 18, the unit alive, 2026-12-09: listed in `not_read` with a note), the fft_* fields under FFT and, under FILTer, filter_type, filter_lfrequency and
+  filter_hfrequency (the last answers only under BPASs and BREJect and is not read otherwise); with the function off only ADD reads the generic fields and any other operation reads the operation alone. Each operation keeps its own source1.
+  `fft_autoset` NORMal (the only value sent) changes the span, the centre frequency and the reference level: the result says so (the filter and FFT setters were all set with new values; `fft_unit` Vrms and DBVrms only).
 - `sds_search_results`: the event **count** in **EDGE** mode, and with `include_event` the event index, verified with the acquisition **stopped**. It is refused while the acquisition runs and the
   tool does not stop it: **the user must stop the acquisition first** (`sds_control stop`).
 - `sds_history_frames`: frame and time with history on and the acquisition **stopped**; the driver stops a running acquisition first and sets it running again (never after a missed reply, a transport error or an interrupt: it is then left stopped). The time
   reply (`HH: MM: SS. uuuuuu`, spaces inside) is validated strictly and returned as `time` (`HH:MM:SS.uuuuuu`) and `time_raw`. Selecting a frame (1, 24 and 48 were set) is verified;
-  a read-back that differs from the request is reported in `notes`. `sds_history` `enabled` (ON stops the acquisition, OFF resumes it; the result carries a note saying so and no stop record is kept) is verified; `play` is not.
+  a read-back that differs from the request is reported in `notes`. `sds_history` `enabled` (ON stops the acquisition, OFF resumes it; the result carries a note saying so and no stop record is kept) is verified; `play` (FORWards, BACKWards, PAUSe, history on) is verified: playback runs to the last or first frame within about 0.3 s, so the read-back may already be PAUSe (the result says so).
 - `sds_mask_counts`: the count with the mask test **on** (observed with operate off and on): `counts` is `{fail, pass, total}` as integers and `raw` the unit's text
-  `FAIL,n,PASS,n,TOTAL,n`; another shape comes back raw with a note. `sds_mask_test` `operate` is verified only with the mask test already on (the tool checks that the mask test is on but **cannot tell whether a mask exists**; one existed in the observation); mask creation is not verified.
+  `FAIL,n,PASS,n,TOTAL,n`; another shape comes back raw with a note. `sds_mask_test` `operate` is verified only with the mask test already on (the tool checks that the mask test is on but **cannot tell whether a mask exists**; one existed in the observation); mask creation was sent once with margins 0.50,0.50 and has no read-back; only those margins are allowed. `sds_mask_test` `type` takes ANY_IN and ALL_IN, `source`, `idisplay`, `function_buzzer` and `function_sof` work with the mask test on (and are refused with it off, where the unit ignored them); `function_cof` (-200) and `function_fth` (accepted, not applied) stay refused.
 - `sds_decode_result`: bus **1**, protocol **UART**, number format **ASCii**, decode and the bus on, the acquisition **stopped** (the tool does not stop it: **the user must stop the acquisition first**). The raw text is kept in `result`;
   `uart` (rx and tx characters as lists plus text) appears only when the reply has exactly the observed shape. Other buses, protocols, formats and a running acquisition are refused as unverified.
-- Not verified as readings: the mask count and decode result with the feature off (the unit answers the stale counts and an empty table, 2026-12-09 15:08; the tools report the feature as off instead), cursor values in any mode but `MANual,X`.
+- Not verified as readings: the mask count and decode result with the feature off (the unit answers the stale counts and an empty table, 2026-12-09 15:08; the tools report the feature as off instead), cursor values in a mode that is none of the five.
 
 ## Decode: a side effect on the thresholds
 
@@ -252,7 +256,7 @@ threshold also changed the tx threshold there (both sources were C1), and `sds_d
 - `sds_set_acquisition`: the memory depth is checked against the channels that are on (the error names the allowed set); the result carries `settled` (rate and points agree
   with depth and timebase) and `coerced` (ERES: 0.5, 1.0, 2.0 and 3.0 were accepted as asked (2.5 was also tried in the first live session), 4.0 was coerced to 3.0 at 2 GSa/s; 1.5 and 3.5 were never tried).
   `sds_waveform` refuses to size pages from unsettled values within 5 s of a change (also across sessions) and has `notes` (informational) apart from `warnings`.
-- `sds_set_timebase` reports `coerced` when a request is beyond the limit the scale already sits at. `sds_dvm` waits 1.5 s after a change (`settled_after_s`). `sds_counter`
+- `sds_set_timebase` reports `coerced` when a request is beyond the limit the scale already sits at. `sds_dvm` waits 2.5 s after a change (`settled_after_s`). `sds_counter`
   returns `below_range: true` (value null) when the counter reads 1.0. `sds_waveform` right after run then stop says the record was cleared.
 
 ## When the settle state is unusable
@@ -290,3 +294,29 @@ the record cannot be written, `sds_waveform` adds a warning and `sds_measure` a 
 too and `sds_status` shows `leftover.ese_not_recorded`. A pointer reply that is not a valid pointer value (and a source that is not
 C1..C4) is never written back: `sds_waveform` notes say which pointer was left as the read set it. A pointer restore that the scope
 rejected is reported in `warnings` with the error codes.
+
+## The 2026-12-09 sweep: what the tools can now do, and the limits (one unit, five probe runs, about 3,400 single commands, nothing hung)
+
+Evidence and times: [protocol-notes.md](protocol-notes.md), "The 2026-12-09 probe sweep"; the per-setter table: [surface-status.md](surface-status.md). Allowed by extension in this sweep, and
+nothing else: channel sources C1-C4 that are on (two channels were set); numeric values over the range the driver validates (one new value was set and read back); item numbers of the same
+kind (two were set). Enum-like values are NOT generalised: a value that was not set and read back is refused with nothing sent ("unverified"), and the status table lists the allowed values.
+
+- **`sds_trigger_config`**: all fields of the edge, pulse, slope, window, interval, dropout, runt, pattern (not `input`, not `tupper`), qualified, nedge, delay (not `source`), setup/hold, IIC, SPI (not `data`),
+  UART, LIN, CAN, FlexRay, CAN FD, I2S (not `dsource`) and SENT triggers that were set, with the limits below. EDGE `impedance` (50 ohm) is not marked. The unit answers `-200` to a type's settings unless
+  that type is selected, so a different `type` is selected first (the result says so; the previous type is not restored). Time limits: qualified, pattern and delay `tlower` only under limit GREATerthan,
+  qualified and delay `tupper` only under LESSthan (the tool reads the limit in force, or takes the `limit` of the same call, written and read back first); the pulse trigger keeps its own rule. Qualified
+  `esource`/`qsource` and setup/hold `dsource`/`csource` must differ (an equal source is accepted by the unit and ignored): refused before sending, and a move that would pass through an equal pair writes
+  the partner first (a swap needs a third source). Slope `coupling` takes AC and DC only; FlexRay `condition` TSS and FRAMe, `frame_repetition` 1 and 2, `frame_compare` ANY and EQUal, `baud`
+  `5Mbps` and `10Mbps`; CAN FD `bauddata` `5Mbps` and `10Mbps`, `baudnominal` `100kbps` only, `condition` ID and STARt, `ftype` CAN and BOTH; I2S `avariant` LJ and I2S, `condition` MUTE and DATA.
+- **`sds_cursors`, `sds_cursor_values`**: see "Cursors and the raw tools" above.
+- **`sds_math`**: see the math paragraph above: all 22 operations on F1, F2-F4 on/off with operation ADD (only while the operation already reads ADD: the observed same-value write) and `source1` under ADD, per-operation reads, `fft_unit` Vrms/DBVrms, `fft_autoset` NORMal,
+  filter frequencies (`filter_lfrequency` only under filter type LPASs, `filter_hfrequency` only under BPASs, the type read just before, never in a call that also changes the type, the operation or the function switch), `fft_mode` MAXHold/NORMal, `fft_points` 1M/2M.
+  `fft_load`, `fft_reset`, `fft_search_mon`, `invert`, `position`, `scale`, `source2`, `label` and the operation-specific fields of the other operations stay refused.
+- **`sds_search`**: `settings={"mode": ..., "mode_settings": {...}}`; the mode and its settings are sent only with search ON, read after the call's own switch (a call that switches search OFF and gives a mode or settings is refused with nothing sent; after the mode write the mode is read back and the settings go out only against it); limit LESSthan and GREATerthan, time fields only under LESSthan (judged before any write when the call or the unit's limit says so, otherwise after the mode write, and the refusal then lists what was written), edge slope RISing and FALLing. For these four fields the read-back is interpreted through the inversion: the requested value in force is applied (a same-value write too, with a note), an unchanged read-back showing the other value is NOT applied; the raw read-back stays in `raw_readback`.
+- **`sds_mask_test`, `sds_mask_create`**: see the mask paragraph above; **`sds_history`**: `play` with history on. Mask creation stays limited to the margins 0.50,0.50 that were sent: the command has no read-back (no query shows the mask, and the counts moved only after operate ON), so a numeric range cannot be extended from it.
+- **`sds_decode`**: see its description. Protocol selection, number format and protocol settings are sent only with decode ON and that bus ON (read by the driver after the call's own `decode_enabled` and `enabled` writes and read again once they were applied); `decode_enabled=false` cannot be combined with them; bus 2 also needs bus 1 ON. UART `baud` takes 19200 and 9600, `stop` 2 and 1. The decode RESULT is still verified for UART on bus 1 only.
+- **`sds_display`**: persistence needs its suffix; **`sds_acquisition_extras`**: `mode`; **`sds_measure_setup`**: top/base strategy (MIN, MAX, HISTogram; base and top only under strategy MANual, read just before or read back after the same call's strategy write), `mode`, the threshold triples (not in the call that changes `threshold_type`), `style` M1/M2 (`style` is sent through `sds_measure_advanced`'s `settings`). Mode, strategy, base/top, the threshold triples and the style were set with measurement OFF only: they are sent only with measurement read OFF just before.
+- **`sds_counter` / `sds_dvm`**: the reading lags a mode or source change by about 2 s, so the tool waits (counter modes FREQuency, PERiod, TOTalizer). The totalizer fields and `totalizer_reset` are sent only with the counter ON and mode TOTalizer, both read just before, and not in a call that also switches the counter or changes its mode; `totalizer_reset: true` sends exactly the bare `:COUNter:TOTalizer:RESet` observed once (no argument, no read-back).
+- **Per-channel levels**: `sds_trigger_config` pattern and delay `level` (`C<n>,<volts>`) are sent for channel C1 only (the only channel ever set); other channels are refused as unverified.
+- Not covered by the sweep and still refused: reference scale, position and label setters (headers are `REFA` to `REFD`), advanced-measurement `source2`, other item types, search count outside EDGE mode, decode
+  results for protocols other than UART and for bus 2, `fft_load`, `fft_reset`, memory depths above 10M, display `hidemenu` and `clear`.

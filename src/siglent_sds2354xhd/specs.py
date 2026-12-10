@@ -463,6 +463,8 @@ SPECS: dict[str, tuple[str, tuple[tuple[str, str, str, str, str], ...]]] = {
         ('fft_unit', 'FFT:UNIT', 'e', 'DBVrms|Vrms|DBm', ''),
         ('fft_window', 'FFT:WINDow', 'e', 'RECTangle|BLACkman|HANNing|HAMMing|FLATtop', ''),
         ('filter_type', 'FILTer:TYPe', 'e', 'LPASs|HPASs|BPASs|BREJect', ''),
+        ('filter_lfrequency', 'FILTer:LFRequency', 'f', '', ''),  # answers under every filter type (2026-12-09 15:31)
+        ('filter_hfrequency', 'FILTer:HFRequency', 'f', '', ''),  # answers only under BPASs and BREJect (-200 and no reply otherwise)
         ('integrate_gate', 'INTegrate:GATE', 'b', '', ''),
         ('integrate_offset', 'INTegrate:OFFSet', 'f', '', ''),
         ('interpolate_coef', 'INTErpolate:COEF', 'e', '2|5|10|20', ''),
@@ -567,7 +569,7 @@ SPECS: dict[str, tuple[str, tuple[tuple[str, str, str, str, str], ...]]] = {
         ('mdepth', 'MDEPth', 't', '', ''),
         ('numacq', 'NUMACq', 'ro', '', 'r'),
         ('points', 'POINts', 'ro', '', 'r'),
-        ('resolution', 'RESolution', 'e', '8Bits|10Bits', ''),
+        ('resolution', 'RESolution', 'e', '8Bits|10Bits|16Bits', ''),
         ('sequence', 'SEQuence', 'b', '', ''),
         ('sequence_count', 'SEQuence:COUNt', 'i', '', ''),
         ('srate', 'SRATe', 'f', '', ''),

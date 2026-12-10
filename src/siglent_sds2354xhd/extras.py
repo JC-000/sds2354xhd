@@ -38,9 +38,18 @@ WAVEGEN_MAX_HZ = 1e6  # conservative: the sine of a 350 MHz scope's generator is
 _NAME = re.compile(r"[A-Za-z0-9_\-]{1,32}")
 
 
+_CMODES = {"MANUAL,X": "MANual,X", "MAN,X": "MANual,X", "MANUAL,Y": "MANual,Y", "MAN,Y": "MANual,Y", "MANUAL,XY": "MANual,XY",
+           "MAN,XY": "MANual,XY", "TRACK": "TRACk", "TRAC": "TRACk", "MEASURE": "MEASure", "MEAS": "MEASure"}
+
+
+def _cmode(mode: str) -> str | None:
+    """The cursor mode in its canonical spelling when it is one of the five observed on this unit (2026-12-09 15:20), else None."""
+    return _CMODES.get(str(mode).upper().replace(" ", ""))
+
+
 def _is_manual_x(mode: str) -> bool:
-    """The one cursor mode whose reads were observed on this unit (`MANual,X`, 2026-12-09), short or long form, any case."""
-    return mode.upper().replace(" ", "") in ("MANUAL,X", "MAN,X")
+    """`MANual,X`, short or long form, any case."""
+    return _cmode(mode) == "MANual,X"
 
 
 def _item(n: int) -> int:
@@ -102,8 +111,8 @@ class ExtrasMixin(AreasMixin):
         numbers 3 and 4, the fifteen types in `status.ADV_SET_TYPES`, source1 C1 and C2, item on/off, statistics on/off and reset, with
         measurement ON and mode ADVanced, the item setters with statistics ON (12:53, 13:37) and OFF (13:57:01). Allowed BY EXTENSION,
         never sent: items 1, 2 and 5-12, source1 C3 and C4. A reset is refused unless statistics are already ON (read just before) and
-        no statistics switch is in the same call. Anything else (other types such as OVSP or ALL, source2, another state, the style) is
-        refused as unverified and nothing is sent."""
+        no statistics switch is in the same call. The style (`settings`) was set with measurement OFF only and is sent only with it read
+        OFF just before. Anything else (other types such as OVSP or ALL, source2, another state) is refused as unverified and nothing is sent."""
         settings = dict(settings or {})
         if "statistics" in settings:  # the same command as the argument: one path, one set of checks
             if statistics is not None:
@@ -144,6 +153,9 @@ class ExtrasMixin(AreasMixin):
                 self._require_verified("advanced.statistics.reset_when_off")
             cmds.append(":MEAS:ADV:STATistics:RESet")
         plan = self._plan("measure.adv", settings) if settings else []
+        if plan and self._b(":MEAS?"):
+            # the style was set (M2 then M1, 2026-12-09 15:15:15) with measurement OFF only, read just before
+            self._require_verified("measure.setup.other_state")
         for c in cmds:
             self.write(c)
         self._gwrite(plan)
@@ -240,128 +252,197 @@ class ExtrasMixin(AreasMixin):
 
     # -------------------------------------------------------------- cursors
     def cursor_state(self) -> dict:
-        """Cursor on/off and the always-answered style settings; mode and sources only while cursors are on."""
+        """Cursor on/off and the always-answered style settings; mode and sources only while cursors are on.
+
+        Observed on one unit (2026-12-09 15:20): with cursors on, SOURce1? answers in all five modes (MANual,X / MANual,Y / MANual,XY /
+        TRACk / MEASure); SOURce2? answers in TRACk and MEASure and is silent (no reply, -200, the unit alive) in all three MANual axes,
+        so it is sent only in TRACk and MEASure."""
         on = self._b(":CURS?")
         out: dict[str, Any] = {"enabled": on, "tag_style": self.query(":CURS:TAGS?").strip(),
                                "x_reference": self.query(":CURS:XREF?").strip(),
                                "y_reference": self.query(":CURS:YREF?").strip()}
         if on:
             out["mode"] = self.query(":CURS:MODE?").strip()
-            # Only what was observed is sent: in `MANual,X` the cursor reads below answered (2026-12-09, one unit). In any other mode or
-            # axis (TRACk, MEASure, MANual,Y, MANual,XY) nothing more than the mode is sent (query.cursor_values.other_modes, unverified).
-            # `:CURSor:SOURce2?` is sent in NO mode: it was silent with -200 in the MANual modes (X at 12:13:36, 12:15:58 and 15:20:04, Y
-            # at 15:20:13, XY at 15:20:17, :28 and :32; the unit stayed alive), so there it only costs a timeout and leaves an error in
-            # the queue (the driver calls it `NotApplicableNow`). It answered in TRACk and MEASure modes (probe log, 15:2x); the
-            # tool still does not send it there (what is sent is not changed by that observation).
+            cm = _cmode(out["mode"])
             out["source2"] = None
-            if _is_manual_x(out["mode"]):
-                out["source1"] = self.query(":CURS:SOUR1?").strip()
-                out["notes"] = ["source2 is null: `:CURSor:SOURce2?` is never sent (no reply and -200 in the MANual modes, seven times, one unit, "
-                                "2026-12-09; the unit stayed alive)"]
-            else:
+            if cm is None:
                 out["source1"] = None
                 out["notes"] = [f"source1 and source2 are null: nothing more than the mode is read in mode {out['mode']!r} "
-                                "(cursor reads were verified in MANual,X only, one unit, 2026-12-09; other modes are unverified)"]
+                                "(a mode that none of the five observed answers)"]
+                return out
+            out["source1"] = self.query(":CURS:SOUR1?").strip()
+            if cm in ("TRACk", "MEASure"):
+                out["source2"] = self.query(":CURS:SOUR2?").strip()
+            else:
+                out["notes"] = ["source2 is null: `:CURSor:SOURce2?` is not sent in the MANual modes (no reply and -200 in MANual,X, "
+                                "MANual,Y and MANual,XY, the unit alive each time, 2026-12-09; it answers in TRACk and MEASure)"]
         return out
 
     def cursor_config(self, enabled: bool | None = None, mode: str | None = None, axis: str | None = None,
                       source1: str | None = None, source2: str | None = None, x1: float | None = None,
                       x2: float | None = None, y1: float | None = None, y2: float | None = None) -> dict:
-        """Cursors on/off and the X positions, verified on this unit in `MANual,X` only (one unit, 2026-12-09 13:22:40). Mode, axis,
-        sources and the Y positions are unverified: they are refused with nothing sent. The X positions are set only while cursors
-        are on AND a read of the mode (after any switch-on in this call) says `MANual,X`; otherwise nothing is set and the result
-        says so. The enable and position setters are validated before anything is written."""
-        other = any(v is not None for v in (mode, axis, source1, source2, y1, y2))
-        if other:
-            self._require_verified("cursor.config")  # mode, axis, source and Y setters were never sent
+        """Cursors on/off, mode and axis, sources and positions, each only in the mode where it was observed (one unit, 2026-12-09):
+
+        - on/off: any state. Mode `MANual` with axis X, Y or XY, `TRACk`, `MEASure` (set with measurement OFF only).
+        - source1: in `MANual,XY` and `TRACk`. source2: in `TRACk` only (silent, -200, in every MANual axis; never set in MEASure).
+        - X positions: in `MANual,X` and `MANual,XY`; in `TRACk` x1 only. Y positions: in `MANual,XY` only.
+        Anything else is refused with nothing sent ("unverified"). The mode the settings are judged on is the one in this call, else
+        the one read (cursors must be on); with the switch-on in the same call and no mode given, the mode is read after the switch-on
+        and a position the mode does not allow is skipped with a note (as before)."""
         if enabled is not None:
             self._require_verified("cursor.enable")
+        has_other = any(v is not None for v in (mode, axis, source1, source2, y1, y2))
+        if mode is not None or axis is not None:
+            self._require_verified("cursor.config")
         if x1 is not None or x2 is not None:
             self._require_verified("cursor.positions")
         on = self._b(":CURS?")
         will_on = on if enabled is None else bool(coerce_bool(enabled))
-        if any(v is not None for v in (mode, axis, source1, source2, x1, x2, y1, y2)) and not will_on:
+        if (has_other or x1 is not None or x2 is not None) and not will_on:
             raise ScopeError("cursors are off: switch them on (enabled=true) before setting mode, sources or positions")
-        cmds_x = [f":CURS:{name} {fmt_num(v)}" for name, v in (("X1", x1), ("X2", x2)) if v is not None]  # validates the numbers
-        cmds: list[str] = []
-        if enabled is not None and will_on != on:
-            cmds.append(f":CURS {onoff(will_on)}")
-        if other:  # reachable only with `allow_unverified` (live-test scripts): the code the unverified setters were written with
-            if mode is not None:
-                m = choose(mode, CURSOR_MODES, "cursor mode")
-                if m == "MANual":
-                    ax = choose(axis or "X", CURSOR_AXES, "cursor axis")
-                    cmds.append(f":CURS:MODE MANual,{ax}")
-                else:
-                    if axis is not None:
-                        raise ValueError("axis only applies to manual cursors")
-                    cmds.append(f":CURS:MODE {m}")
-            elif axis is not None:
-                raise ValueError("axis needs mode='MANual'")
-            for k, hdr in ((source1, "SOUR1"), (source2, "SOUR2")):
-                if k is not None:
-                    src = source_name(k)
-                    if not self._source_on(src):
-                        raise ScopeError(f"channel {src} is off: switch it on before putting a cursor on it")
-                    cmds.append(f":CURS:{hdr} {src}")
-            if y1 is not None or y2 is not None:
-                if mode is not None:
-                    manual = choose(mode, CURSOR_MODES, "cursor mode") == "MANual"
-                elif on:  # only a read of the mode while cursors are really on
-                    manual = self.query(":CURS:MODE?").strip().upper().startswith("MAN")
-                else:
-                    manual = False
-                if not manual:
-                    raise ScopeError("positions y1/y2 belong to manual cursors: set mode='MANual' first")
-                for name, v in (("Y1", y1), ("Y2", y2)):
-                    if v is not None:
-                        cmds.append(f":CURS:{name} {fmt_num(v)}")
-        for c in cmds:
-            self.write(c)
-        skipped: str | None = None
-        if cmds_x:
-            mode_now = self.query(":CURS:MODE?").strip()  # after any switch-on: `Scope.query` itself reads :CURSor? first
-            if _is_manual_x(mode_now):
-                for c in cmds_x:
-                    self.write(c)
+        cmds_x = [(name, fmt_num(v)) for name, v in (("X1", x1), ("X2", x2)) if v is not None]  # validates the numbers
+        cmds_y = [(name, fmt_num(v)) for name, v in (("Y1", y1), ("Y2", y2)) if v is not None]
+        cmds_s = []
+        for k, hdr in ((source1, "SOUR1"), (source2, "SOUR2")):
+            if k is not None:
+                src = source_name(k)
+                if not self._source_on(src):
+                    raise ScopeError(f"channel {src} is off: switch it on before putting a cursor on it")
+                cmds_s.append((hdr, src))
+        want_mode: str | None = None
+        if mode is not None:
+            m = choose(mode, CURSOR_MODES, "cursor mode")
+            if m == "MANual":
+                want_mode = f"MANual,{choose(axis or 'X', CURSOR_AXES, 'cursor axis')}"
             else:
-                skipped = (f"positions NOT set: the cursor mode reads {mode_now!r}; only `MANual,X` positions were verified "
-                           "(one unit, 2026-12-09), every other mode or axis is unverified")
+                if axis is not None:
+                    raise ValueError("axis only applies to manual cursors")
+                want_mode = m
+            if m == "MEASure" and self._b(":MEAS?"):
+                self._require_verified("cursor.mode.measure_with_measurement_on")  # set with measurement OFF only
+        elif axis is not None:
+            raise ValueError("axis needs mode='MANual'")
+        # the mode the settings are judged on, known before anything is sent when it is given or the cursors are already on
+        eff = want_mode
+        if eff is None and (cmds_s or cmds_y or cmds_x) and on:
+            eff = self.query(":CURS:MODE?").strip()
+        deferred = eff is None and bool(cmds_s or cmds_y or cmds_x)
+        skipped: str | None = None
+        skip_note = ("positions NOT set: the cursor mode reads {m!r}; X positions were observed in MANual,X and MANual,XY (x1 only in TRACk), "
+                     "every other mode is unverified")
+        if not deferred:
+            if want_mode is None and eff is not None:  # the mode was only read: a position it does not allow is skipped with a note
+                self._cursor_gate(eff, cmds_s, cmds_y, [], sent="")
+                allowed = self._cursor_positions_allowed(eff, cmds_x)
+                if len(allowed) < len(cmds_x):
+                    skipped = skip_note.format(m=eff)
+                cmds_x = allowed
+            else:
+                self._cursor_gate(eff, cmds_s, cmds_y, cmds_x, sent="")
+        writes: list[str] = []
+        if enabled is not None and will_on != on:
+            writes.append(f":CURS {onoff(will_on)}")
+        if want_mode is not None:
+            writes.append(f":CURS:MODE {want_mode}")
+        for c in writes:
+            self.write(c)
+        if want_mode is not None and (cmds_s or cmds_y or cmds_x):
+            # the mode write is not trusted: the mode is read back and the dependent settings are judged on what was read, before any is sent
+            mode_back = self.query(":CURS:MODE?").strip()
+            late = (" The write(s) " + ", ".join(writes) + f" WERE sent (the cursor mode now reads {mode_back!r}); "
+                    "the sources and positions of this call were not sent.")
+            try:
+                self._cursor_gate(mode_back, cmds_s, cmds_y, cmds_x, sent="")
+            except NotAllowed as e:
+                raise NotAllowed(f"{e}{late}") from e
+        if deferred:
+            mode_now = self.query(":CURS:MODE?").strip()  # after the switch-on: `Scope.query` itself reads :CURSor? first
+            self._cursor_gate(mode_now, cmds_s, cmds_y, [], sent=" The `:CURS ON` write WAS sent.")
+            cmds_x2 = self._cursor_positions_allowed(mode_now, cmds_x)
+            if cmds_x and len(cmds_x2) < len(cmds_x):
+                skipped = skip_note.format(m=mode_now)
+            cmds_x = cmds_x2
+        for hdr, src in cmds_s:
+            self.write(f":CURS:{hdr} {src}")
+        for name, v in cmds_y + cmds_x:
+            self.write(f":CURS:{name} {v}")
         out = self.cursor_state()
         if skipped:
             out["positions_set"] = False
             out.setdefault("notes", []).append(skipped)
+        if want_mode is not None and want_mode.upper().startswith("MEASURE"):
+            out.setdefault("notes", []).append("in MEASure mode X1 and X2 read 0 and XDELta has more digits (observed 2026-12-09 15:20:44)")
         return out
 
+    def _cursor_positions_allowed(self, eff: str, xs: list[tuple[str, str]]) -> list[tuple[str, str]]:
+        cm = _cmode(eff)
+        if cm in ("MANual,X", "MANual,XY"):
+            return list(xs)
+        if cm == "TRACk":
+            return [x for x in xs if x[0] == "X1"]
+        return []
+
+    def _cursor_gate(self, eff: str | None, srcs, ys, xs, sent: str) -> list[tuple[str, str]]:
+        """Refuse (nothing sent beyond `sent`) what the mode `eff` was not observed to accept; return the X positions that may go out."""
+        cm = _cmode(eff) if eff else None
+        what = f" in cursor mode {eff!r}" if eff else ""
+        for hdr, _ in srcs:
+            if hdr == "SOUR1" and cm not in ("MANual,XY", "TRACk"):
+                self._require_verified("cursor.source1.other_mode")
+            if hdr == "SOUR2":
+                if cm is not None and cm.startswith("MANual"):
+                    raise NotAllowed(f"cursor source2{what}: the unit answers no reply and an execution error (-200) and does nothing in the three "
+                                     f"MANual modes (observed, 2026-12-09); it works in TRACk only (set){sent}")
+                if cm != "TRACk":
+                    self._require_verified("cursor.source2.other_mode")
+        if ys and cm != "MANual,XY":
+            self._require_verified("cursor.y.other_mode")
+        if xs and (not self._cursor_positions_allowed(eff or "", xs) or len(self._cursor_positions_allowed(eff or "", xs)) < len(xs)):
+            self._require_verified("cursor.positions.other_mode")
+        return xs
+
     def cursor_values(self) -> dict:
-        """Manual-cursor X positions and deltas, asked for only while cursors are on and the mode reads `MANual,X`, with cursor
-        source 1 on (with cursors off a cursor value query gets no reply and an execution error, -200, and costs a timeout; the unit
-        stays alive: 2026-12-09 15:08). Verified with cursors ON in `MANual,X`
-        on one unit (2026-12-09): MODE?, SOURce1?, X1?, X2?, XDELta?, IXDelta? (the last is `ixdel`, 1/delta). The Y values read `***` in
-        X mode (not applicable): they are not asked for and come back as null with a note. Every other mode or axis is refused
-        (never observed). The explicit check below is for a clear message; `Scope.query` independently reads `:CURSor?` before EACH cursor
-        value query it sends, so the guard does not depend on this method. `:CURSor:MITem?` is never sent (it hung the unit every
-        time, five of five, in either cursor state) and neither is `:CURSor:SOURce2?` (no reply and -200 in MANual,X: it only costs
-        a timeout)."""
+        """The cursor values, asked for only while cursors are on and the mode is one of the five that were observed to answer
+        (`MANual,X`, `MANual,Y`, `MANual,XY`, `TRACk`, `MEASure`; one unit, 2026-12-09). X1?, X2?, XDELta?, IXDelta? and SOURce1? answered in
+        every one. Y1?, Y2? and YDELta? answered `***` in `MANual,X` (not asked here: null with a note) and numbers in the other four (in TRACk
+        and MEASure they read the trace value at the cursor, 3.35 V on the one signal observed). SOURce2? answers in TRACk and MEASure only.
+        In MEASure mode X1 and X2 read 0 and the delta has more digits. With cursors off every cursor value query gets no reply and -200 (the
+        unit stays alive), so none is sent. `:CURSor:MITem?` is never sent (it hung the unit every time, five of five). `Scope.query`
+        independently reads `:CURSor?` before EACH cursor value query it sends."""
         self._require_verified("query.cursor_values")
         if not self._b(":CURS?"):
             raise NotAllowed("cursors are off: with cursors off a cursor value query gets no reply and an execution error (-200) "
                              "and costs a timeout (the unit stays alive), so none was sent (switch the cursors on first)")
         mode = self.query(":CURS:MODE?").strip()
-        if not _is_manual_x(mode):
-            raise NotAllowed(f"cursor mode is {mode!r}: only `MANual,X` values were ever read on this unit; every other mode or axis "
-                             "is unverified and refused (query.cursor_values.other_modes)")
+        cm = _cmode(mode)
+        if cm is None:
+            self._require_verified("query.cursor_values.other_modes")  # a mode none of the five observed ones
+            raise NotAllowed(f"cursor mode {mode!r} is not one of the five observed modes")
         src = self.query(":CURS:SOUR1?").strip()
         if not self._source_on(src):
             raise NotAllowed(f"cursor source {src!r} is not a channel that is on")
-        out: dict[str, Any] = {"mode": mode, "source1": src}
-        for nm, key in (("X1", "x1"), ("X2", "x2"), ("XDEL", "xdel"), ("IXD", "ixdel")):
+        out: dict[str, Any] = {"mode": mode, "source1": src, "source2": None}
+        notes: list[str] = []
+        names = [("X1", "x1"), ("X2", "x2"), ("XDEL", "xdel"), ("IXD", "ixdel")]
+        if cm != "MANual,X":
+            names += [("Y1", "y1"), ("Y2", "y2"), ("YDEL", "ydel")]
+        for nm, key in names:
             out[key] = parse_float_or_none(self.query(f":CURS:{nm}?"))
+        if cm in ("TRACk", "MEASure"):
+            out["source2"] = self.query(":CURS:SOUR2?").strip()
+        else:
+            notes.append("source2 is null: `:CURSor:SOURce2?` is silent (no reply and -200, the unit alive) in the MANual modes")
         if self.query(":CURS:MODE?").strip() != mode:  # a panel change between the first read and the values: discard them
             raise ScopeError(f"the cursor mode changed from {mode!r} while the values were read (front panel?): the values were "
                              "discarded; read again")
-        out["y1"] = out["y2"] = out["ydel"] = None
-        out["notes"] = ["y1, y2 and ydel are null: not applicable in X mode (the unit answers `***`; 2026-12-09, one unit)"]
+        if cm == "MANual,X":
+            out["y1"] = out["y2"] = out["ydel"] = None
+            notes.append("y1, y2 and ydel are null: not applicable in X mode (the unit answers `***`; 2026-12-09, one unit)")
+        if cm == "MEASure":
+            notes.append("in MEASure mode x1 and x2 read 0 and xdel has more digits (observed 2026-12-09 15:20:44)")
+        if cm in ("TRACk", "MEASure"):
+            notes.append("in this mode y1 and y2 read the trace value at each cursor (observed 2026-12-09 15:20:37 and 15:20:44)")
+        out["notes"] = notes
         return out
 
     # ----------------------------------------------------------- references
@@ -426,10 +507,16 @@ class ExtrasMixin(AreasMixin):
             if not 0.08 <= float(v) <= 4.0:
                 raise ValueError("mask margins are 0.08 to 4.00")
         self._require_verified("mask_test.create")
+        if (float(x_margin), float(y_margin)) != (0.5, 0.5):
+            self._require_verified("mask_test.create.other_margins")  # exactly 0.50,0.50 was sent (a command with no read-back)
         if not self._b(":MTES?"):
             raise ScopeError("mask test is off: switch it on before creating a mask")
         self.write(f":MTES:MASK:CRE {float(x_margin):.2f},{float(y_margin):.2f}")
-        return self.area_config("mask_test")
+        out = self.area_config("mask_test")
+        out.setdefault("notes", []).append(
+            "the mask was created from the current trace of the mask test source: SENT, NOT verified by read-back (no query shows the mask itself; the unit "
+            "answered without error at 15:35:52 and the counts did not change until operate was switched on)")
+        return out
 
     # ---------------------------------------------------- search and history
     def search_results(self, include_event: bool = False) -> dict:

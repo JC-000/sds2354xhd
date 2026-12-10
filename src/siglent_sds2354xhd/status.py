@@ -146,6 +146,12 @@ NOTES: dict[tuple[str, str], str] = {
 
 # Groups whose verification covers only some indices (decode bus 1, math F1): the same setting of bus 2 / F2-F4 was never sent.
 VERIFIED_INDEX: dict[str, set[int]] = {"decode.bus": {1}, "decode.uart": {1}, "function": {1}}
+# (group, key) -> indices, where a key was verified on more indices than its group (math F2-F4: operation ADD and source1 only)
+VERIFIED_INDEX_KEYS: dict[tuple[str, str], set[int]] = {}
+
+
+def index_set(gname: str, key: str) -> set[int] | None:
+    return VERIFIED_INDEX_KEYS.get((gname, key), VERIFIED_INDEX.get(gname))
 
 
 def same_value_only(gname: str, key: str) -> bool:
@@ -159,7 +165,8 @@ def setter_status(gname: str, key: str, n: int | None = None) -> str:
         return "known-hang"
     if key not in VERIFIED.get(gname, ()):
         return "unverified"
-    if gname in VERIFIED_INDEX and n is not None and n not in VERIFIED_INDEX[gname]:
+    idx = index_set(gname, key)
+    if idx is not None and n is not None and n not in idx:
         return "unverified"
     return "verified_same_value" if same_value_only(gname, key) else "verified"
 
@@ -171,8 +178,8 @@ def refusal(gname: str, key: str, n: int | None = None) -> str | None:
         return None
     if st == "known-hang":
         return f"{gname} {key}: {KNOWN_HANG[(gname, key)]}"
-    if key in VERIFIED.get(gname, ()) and gname in VERIFIED_INDEX:
-        return (f"{gname} {key}: verified on this unit for index {sorted(VERIFIED_INDEX[gname])} only; index {n} is "
+    if key in VERIFIED.get(gname, ()) and index_set(gname, key) is not None:
+        return (f"{gname} {key}: verified on this unit for index {sorted(index_set(gname, key))} only; index {n} is "
                 "unverified on this firmware (never sent): refused until it has been verified live")
     return (f"{gname} {key}: unverified on this firmware (implemented from the programming guide, never sent "
             "to the instrument): refused until it has been verified live")
@@ -200,10 +207,14 @@ def table() -> str:
         for f in g.fields:
             if not f.writable:
                 continue
-            st = setter_status(name, f.key, (sorted(VERIFIED_INDEX[name])[0] if name in VERIFIED_INDEX else None))
-            if name in VERIFIED_INDEX and st.startswith("verified"):
-                st += f" (index {','.join(map(str, sorted(VERIFIED_INDEX[name])))} only)"
-            rows.append(f"| {name} | {f.key} | {st} | {NOTES.get((name, f.key), '')} |")
+            idx = index_set(name, f.key)
+            st = setter_status(name, f.key, (sorted(idx)[0] if idx else None))
+            if idx is not None and st.startswith("verified"):
+                st += f" (index {','.join(map(str, sorted(idx)))} only)"
+            note = NOTES.get((name, f.key), "")
+            if (name, f.key) in OBSERVED_VALUES and st.startswith("verified"):
+                note += (" " if note else "") + "Allowed values: " + ", ".join(OBSERVED_VALUES[(name, f.key)]) + "."
+            rows.append(f"| {name} | {f.key} | {st} | {note} |")
     rows += ["", "| Command | Status | Note |", "|---|---|---|"]
     for cid, (st, note) in CMDS.items():
         rows.append(f"| {cid} | {st} | {note} |")
@@ -380,7 +391,399 @@ ADV_READ_TYPES = ADV_SET_TYPES + ("OVSP",)
 
 # The only math operations ever SET on this unit (ADD, FFT: 2026-12-09 13:57; FILTer: stage 4b, 2026-12-07 16:00). surface.math_config refuses the
 # other values through the math.operation.other_values row.
-MATH_SET_OPERATIONS = ("ADD", "FFT", "FILTer")
+MATH_SET_OPERATIONS = ("ADD", "SUBTract", "MULTiply", "DIVision", "INTegrate", "DIFF", "FFT", "SQRT", "ERES", "AVERage", "ABSolute", "SIGN",
+                       "IDENtity", "NEGation", "EXP", "TEN", "LN", "LOG", "INTErpolate", "MAXHold", "MINHold", "FILTer")  # all 22 were set
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# Sweep of 2026-12-09 15:10-15:48 (five probe runs, about 3,400 single commands, each followed by an error-queue read and a
+# liveness query; nothing hung; raw log kept outside the repo). Trigger types first.
+#
+# Rules used for every row below: a row gates a whole setter, so a row is marked only with an explicit narrowing wherever it
+# would unlock something never sent. Allowed by extension (stated in each note): channel sources C1-C4 that are on, where at
+# least two channels were set; numeric setters over the range the driver validates, where at least one new value was set and
+# read back; item numbers of the same kind where at least two were set. Enum-like setters are NOT generalised:
+# OBSERVED_VALUES lists exactly the values set and read back, and `_plan` refuses every other value before anything is sent.
+# ----------------------------------------------------------------------------------------------------------------------
+
+# (group, key) -> the only values set and read back on this unit (compared case-insensitively)
+OBSERVED_VALUES: dict[tuple[str, str], tuple[str, ...]] = {}
+
+# Time-limit fields that were seen APPLIED only under some limit modes (trigger types whose setter is gated on the limit mode
+# actually read, 2026-12-09): (group, key) -> limit modes under which the field was observed applied
+TIME_LIMIT_OBSERVED: dict[tuple[str, str], tuple[str, ...]] = {
+    ("trigger.qualified", "tlower"): ("GREATerthan",),  # 15:43:38 under LESSthan: accepted, read back 2.00E-09 (not applied); 15:43:49 under GREATerthan: 5.00E-07
+    ("trigger.qualified", "tupper"): ("LESSthan",),     # 15:43:38 1E-6 read back 1.00E-06 under LESSthan (the found limit)
+    ("trigger.pattern", "tlower"): ("GREATerthan",),    # 15:13:34 under GREATerthan: 5.00E-07
+    ("trigger.delay", "tupper"): ("LESSthan",),         # 15:44:25 under LESSthan: 1.00E-06
+    ("trigger.delay", "tlower"): ("GREATerthan",),      # 15:44:26 under GREATerthan: 5.00E-07
+}
+# Two-source triggers that silently ignore a source equal to the partner source (accepted, no error, read back unchanged)
+PARTNER_SOURCES: dict[str, tuple[str, str]] = {
+    "trigger.qualified": ("esource", "qsource"),  # 15:43:36 ESOURCE C1 with QSOURCE C1 read back C2
+    "trigger.shold": ("dsource", "csource"),      # 15:13:01 and 15:45:13 DSOURCE C1 with CSOURCE C1 read back C2
+}
+
+_SWEEP_TRIGGER = "the trigger type must be the SELECTED type (the unit answers -200 and changes nothing otherwise; sds_trigger_config selects it first)"
+
+
+def _sweep(gname: str, keys, note: str) -> None:
+    VERIFIED.setdefault(gname, set()).update(keys)
+    for k in keys:
+        NOTES[(gname, k)] = note
+
+
+def _observed(gname: str, key: str, *values: str) -> None:
+    OBSERVED_VALUES[(gname, key)] = tuple(values)
+
+
+# --- edge (through sds_trigger_config; sds_set_trigger is separate and not table-gated)
+_sweep("trigger.edge", {"coupling", "hldevent", "hldtime", "level", "nreject", "slope", "source"},
+       "verified (one unit, 2026-12-09 15:10:26-15:10:43, EDGE selected, each new value read back, error queue empty, unit alive): "
+       "coupling AC, LFREJect, HFREJect and DC; hold-off event count 3 and time 1e-6; level 1.2 then 1.5; slope FALLing, ALTernate, RISing; "
+       "nreject ON and OFF; source C1 and C2 (other channels that are on by extension)")
+_sweep("trigger.edge", {"holdoff"},
+       "verified, all three values (one unit, 2026-12-09 15:10:41): EVENts, TIME and OFF each set and read back, with HLDEVent 3 and 1 and "
+       "HLDTime 1e-6 and 2e-2")
+_sweep("trigger.edge", {"hstart"}, "verified, both values (one unit, 2026-12-09 15:10:28): LAST_TRIG and ACQ_START")
+# impedance (50 ohm) is not marked
+
+# --- pulse / slope / nedge hold-off group
+_hold = ("verified (one unit, 2026-12-09, error queue empty, unit alive): EVENts, TIME and OFF each set and read back with hldevent 3 and 1 "
+         "and hldtime 1e-6 and 8e-8, ONLY while this trigger type is the selected type (with EDGE selected every one of them answered -200 "
+         "and changed nothing: 15:11:08 pulse, 15:11:11-15:11:13 slope)")
+_sweep("trigger.pulse", {"hldevent", "hldtime", "holdoff"}, _hold.replace("2026-12-09,", "2026-12-09 15:11:32,"))
+_sweep("trigger.slope", {"hldevent", "hldtime", "holdoff"}, _hold.replace("2026-12-09,", "2026-12-09 15:11:34,"))
+_sweep("trigger.pulse", {"hstart"}, "verified, both values LAST_TRIG and ACQ_START (one unit, 2026-12-09 15:11:11; applied even with EDGE selected)")
+_sweep("trigger.slope", {"hstart", "nreject"}, "verified (one unit, 2026-12-09 15:11:20-15:11:21; applied even with EDGE selected): hstart LAST_TRIG and ACQ_START, "
+       "nreject ON and OFF")
+_sweep("trigger.slope", {"coupling"}, "verified, AC and DC only (one unit, 2026-12-09 15:11:37, SLOPe selected; with EDGE selected AC answered -200): "
+       "LFREJect and HFREJect were never set on the slope trigger and are refused")
+_observed("trigger.slope", "coupling", "AC", "DC")
+_sweep("trigger.nedge", {"hstart"}, "verified, both values LAST_TRIG and ACQ_START (one unit, 2026-12-09 15:11:23, applied even with EDGE selected)")
+_sweep("trigger.window", {"clevel", "dlevel"},
+       "verified (one unit, 2026-12-09 15:11:44-15:11:45) with WINDow selected, window type ABSolute and RELative: clevel 0.1 and dlevel 0.05 read back; "
+       "with EDGE selected both answered -200. The levels are coupled and quantised (1/60 V steps at 1 V/div, a 0.05 V minimum span between high and low)")
+
+# --- serial trigger sources and small enums
+_sweep("trigger.iic", {"alength", "sdasource"}, "verified (one unit, 2026-12-09 15:12:51, IIC selected): alength 10BIT and 7BIT; sdasource C1 and C2 "
+       "(other channels that are on by extension)")
+_sweep("trigger.spi", {"cssource", "misosource", "mosisource", "ncssource"},
+       "verified (one unit, 2026-12-09 15:13:01-15:13:14, SPI selected): C1 and C2 on misosource, C1 on the others and the found C3/C4 restored once the channel "
+       "was switched ON; the tool requires the channel to be on (an off channel answered -200 on cssource and mosisource, and was accepted but "
+       "not applied on ncssource). Other channels that are on by extension. `data` stays unverified (15:13:04 `DATA X` answered -200)")
+_sweep("trigger.uart", {"txsource"}, "verified (one unit, 2026-12-09 15:13:05, UART selected): C1 and C2 (other channels that are on by extension)")
+_sweep("trigger.can", {"idlength"}, "verified, both values (one unit, 2026-12-09 15:13:06, CAN selected): 29BITS and 11BITS")
+
+# --- pattern (the list setter `input` stays denied; `tupper` was accepted but not applied)
+_sweep("trigger.pattern", {"logic", "limit", "level", "hstart", "holdoff", "hldevent", "hldtime"},
+       "verified (one unit, 2026-12-09 15:13:31-15:13:43, PATTern selected, each value read back): logic AND, OR, NAND, NOR; limit LESSthan, INNer, OUTer, "
+       "GREATerthan; level per channel (`LEV C1,1.5` and `LEV C1,0`, read with `LEV? C1`); hstart both values; holdoff EVENts, TIME, OFF with hldevent 3 and 1 "
+       "and hldtime 1e-6 and 8e-8")
+_sweep("trigger.pattern", {"tlower"}, "verified under limit GREATerthan only (one unit, 2026-12-09 15:13:34: 5e-7 then 2e-9 read back); the tool reads the limit "
+       "first and refuses the setter under any other limit (trigger.time_limit.other_limit)")
+NOTES[("trigger.pattern", "level")] = ("verified for channel C1 ONLY (one unit, 2026-12-09 15:13:35: `LEV C1,1.5` and `LEV C1,0`, read with `LEV? C1`); every other channel is refused as "
+                                       "unverified before sending (trigger.level.other_channel): no other channel was ever set")
+NOTES[("trigger.pattern", "tupper")] = ("NOT verified: accepted under limit GREATerthan but NOT applied (15:13:34 `TUPP 1E-6` read back 2.00E-09); never tried under another limit")
+
+# --- delay (the list setter `source` stays denied)
+_sweep("trigger.delay", {"source2", "slope", "slope2", "level", "level2", "limit"},
+       "verified (one unit, 2026-12-09 15:44:22-15:44:27, DELay selected, each read back): source2 C1 and C2 (other channels that are on by extension); slope and slope2 "
+       "RISing and FALLing; level per channel (`LEV C1,1.0`, read with `LEV? C1`) and level2 1.0 and 0; limit GREATerthan and LESSthan only")
+_observed("trigger.delay", "limit", "GREATerthan", "LESSthan")
+NOTES[("trigger.delay", "level")] = ("verified for channel C1 ONLY (one unit, 2026-12-09 15:44:24: `LEV C1,1.0` and `LEV C1,0`, read with `LEV? C1`); every other channel is refused as "
+                                     "unverified before sending (trigger.level.other_channel): no other channel was ever set")
+_sweep("trigger.delay", {"tupper"},"verified under limit LESSthan only (one unit, 2026-12-09 15:44:25: 1e-6 then 2e-9 read back); refused under any other limit "
+       "(trigger.time_limit.other_limit)")
+_sweep("trigger.delay", {"tlower"}, "verified under limit GREATerthan only (one unit, 2026-12-09 15:44:26: 5e-7 then 2e-9 read back); refused under any other limit "
+       "(trigger.time_limit.other_limit)")
+
+# --- two-source triggers already marked: the partner rule and the limit gate
+NOTES[("trigger.qualified", "esource")] = ("verified with a same-value write only; C2 was set and read back at 15:43:36, but C1 with the partner source also C1 was accepted "
+                                           "and NOT applied (read back C2): the tool refuses a source equal to its partner before sending")
+NOTES[("trigger.qualified", "qsource")] = ("verified with a same-value write only; C2 and C1 set and read back (15:43:37); the tool refuses a source equal to its partner "
+                                           "before sending")
+NOTES[("trigger.qualified", "tlower")] = ("verified with a same-value write only; under limit LESSthan 5e-7 was accepted and NOT applied (15:43:38, read back 2.00E-09), "
+                                          "under GREATerthan it applied (15:43:49): refused under any other limit")
+NOTES[("trigger.shold", "csource")] = "verified with a same-value write only; C2 set and read back (15:45:13); the tool refuses a source equal to dsource before sending"
+_sweep("trigger.shold", {"dsource"}, "verified (one unit, 2026-12-09 15:45:13-15:45:14): C1 and C2 set and read back, but ONLY while different from csource "
+       "(15:13:01 and 15:45:13: C1 with csource C1 was accepted and read back C2); the tool refuses a source equal to its partner before sending. "
+       "Other channels that are on by extension")
+
+# --- FlexRay, CAN FD, I2S, SENT triggers (one unit, 2026-12-09 15:45-15:47, each type selected first). The enum-like and text fields allow only what was set.
+_sweep("trigger.flexray", {"baud", "condition", "frame_compare", "frame_cycle", "frame_id", "frame_repetition", "source", "threshold"},
+       "verified (one unit, 2026-12-09 15:45:44-15:45:56, FLEXray selected, each read back); only the observed values of the enum-like fields are allowed: "
+       "baud `5Mbps` and `10Mbps` (a unit token is required), condition TSS and FRAMe, frame_compare ANY and EQUal (the unit answers `EQUal`), frame_repetition 1 and 2; "
+       "frame_cycle 5, frame_id 5, threshold 1.0 and 4.10 numerically; source C1 and C2")
+_observed("trigger.flexray", "baud", "5Mbps", "10Mbps")
+_observed("trigger.flexray", "condition", "TSS", "FRAMe")
+_observed("trigger.flexray", "frame_compare", "ANY", "EQUal")
+_observed("trigger.flexray", "frame_repetition", "1", "2")
+_sweep("trigger.canfd", {"bauddata", "baudnominal", "condition", "dat2", "data", "ftype", "id", "idlength", "source", "threshold"},
+       "verified (one unit, 2026-12-09 15:46:01-15:46:14, CANFd selected, each read back); enum-like fields allow only what was set: bauddata `5Mbps` and `10Mbps`, "
+       "baudnominal `100kbps` ONLY (the found value written back; 500kbps was rejected with -224 at 15:46:09), condition ID and STARt, ftype CAN and BOTH, "
+       "idlength 11BITS and 29BITS; dat2/data 100, id 100, threshold 1.0 and 4.10 numerically; source C1 and C2")
+_observed("trigger.canfd", "bauddata", "5Mbps", "10Mbps")
+_observed("trigger.canfd", "baudnominal", "100kbps")
+_observed("trigger.canfd", "condition", "ID", "STARt")
+_observed("trigger.canfd", "ftype", "CAN", "BOTH")
+_sweep("trigger.iis", {"avariant", "bclksource", "bclkthreshold", "bitorder", "channel", "compare", "condition", "dlength", "dthreshold",
+                       "latchedge", "lch", "value", "wssource", "wsthreshold"},
+       "verified (one unit, 2026-12-09 15:46:42-15:46:57, IIS selected, each read back); enum-like fields allow only what was set: avariant LJ and I2S, condition MUTE and DATA; "
+       "bitorder, channel, compare (EQUal, GREaterthan), latchedge and lch both values; dlength 16 and 24, value 5, thresholds 1.0 and the found value; "
+       "sources C1 and C2. `dsource` stays unverified")
+_observed("trigger.iis", "avariant", "LJ", "I2S")
+_observed("trigger.iis", "condition", "MUTE", "DATA")
+_observed("trigger.iis", "compare", "GREaterthan", "EQUal")
+NOTES[("trigger.iis", "dsource")] = ("NOT verified: the found source was C3 (an OFF channel) and a write of C4 or of C3 itself answered -200 (15:46:47-15:46:48); "
+                                     "a source on an ON channel was never tried")
+_sweep("trigger.sent", {"source", "threshold"}, "verified (one unit, 2026-12-09 15:47:05-15:47:06, SENT selected): source C1 and C2; threshold 1.0 and 0")
+
+CMDS["trigger.time_limit.other_limit"] = ("unverified", "tlower/tupper of the qualified, pattern and delay triggers under a limit mode other than the one the field "
+                                          "was observed applied under (tlower: GREATerthan; tupper: LESSthan; the pattern trigger's tupper was never applied): never sent")
+
+
+# --- cursors (probe part 2, 2026-12-09 15:20:00-15:20:49, cursors ON; each step read back, error queue empty, unit alive except where noted)
+CMDS["cursor.config"] = ("verified", "mode `MANual` with axis X, Y and XY, `TRACk`, and `MEASure` (set with measurement OFF only), each set and read back (15:20:10, "
+                         ":13, :37, :44, :49); `:CURSor:SOURce1` C1 and C2 in MANual,XY (15:20:24) and TRACk (15:20:38); `:CURSor:SOURce2` C2 and C1 in TRACk only "
+                         "(15:20:38); `:CURSor:Y1`/`Y2` 1.0 and 0.5 then 1.77 and 1.35 in MANual,XY only (15:20:22). Each setter is allowed in exactly those "
+                         "modes (the cursor.*.other_mode rows); other channels that are on by extension")
+CMDS["cursor.positions"] = ("verified", "X positions: `MANual,X` (13:22:41, -2.00E-04 and 3.00E-04, XDELta 5.00E-04) and `MANual,XY` (15:20:23, X1 -1E-4 and X2 2E-4, "
+                            "restored) with x1 and x2, and `TRACk` with x1 only (15:20:39, -1E-4 then -3E-4); the tool sets them only in those modes")
+CMDS["cursor.mode.measure_with_measurement_on"] = ("unverified", "`:CURSor:MODE MEASure` with measurement ON: never sent (the one set, 15:20:44, was made with "
+                                                   "measurement OFF)")
+CMDS["cursor.source1.other_mode"] = ("unverified", "`:CURSor:SOURce1` in `MANual,X`, `MANual,Y` or `MEASure`: never set (observed in MANual,XY and TRACk)")
+CMDS["cursor.source2.other_mode"] = ("unverified", "`:CURSor:SOURce2` outside TRACk: in MANual,X/Y/XY the unit logs -200 and does nothing (15:20:25-15:20:32, "
+                                                   "alive); in MEASure it was never set")
+CMDS["cursor.y.other_mode"] = ("unverified", "`:CURSor:Y1`/`Y2` outside `MANual,XY`: never set (in MANual,X the Y values read `***`)")
+CMDS["cursor.positions.other_mode"] = ("unverified", "`:CURSor:X1`/`X2` in MANual,Y, MEASure, or x2 in TRACk: never set")
+CMDS["query.cursor_values"] = ("verified", "with cursors ON in each of the five modes `MANual,X`, `MANual,Y`, `MANual,XY`, `TRACk` and `MEASure` (one unit, 2026-12-09 "
+                               "15:20:00-15:20:49): MODE?, SOURce1?, X1?, X2?, XDELta?, IXDelta? answered; Y1?/Y2?/YDELta? answered `***` in MANual,X and numbers in "
+                               "the other four; SOURce2? answered in TRACk and MEASure and was silent (-200, alive) in the three MANual modes. In MEASure X1/X2 read 0 "
+                               "and XDELta has more digits. Every cursor value query is preceded by an automatic `:CURSor?` read and not sent unless it answers ON")
+CMDS["query.cursor_values.other_modes"] = ("unverified", "cursor value queries in a mode other than the five above, and `:CURSor:SOURce2?` in a MANual mode (no reply "
+                                           "and -200, alive, seven queries and two sets 2026-12-09): never sent. `:CURSor:MITem?` is not in this list: every send hung the unit and it is "
+                                           "never sent by any path, set form included")
+
+
+# --- math (probe parts 2 and 3, 2026-12-09, F1 ON unless stated; each step read back, error queue empty, unit alive)
+CMDS["math.operation.other_values"] = ("unverified", ":FUNCtion<x>:OPERation with a value that is not one of the 22 of the guide: never sent (all 22 were set on F1: "
+                                       "ADD, FFT, FILTer earlier; SUBTract 15:25:54; the 18 others 15:29:02-15:29:58; each read back equal)")
+CMDS["math.enable.other_function"] = ("verified", ":FUNCtion2, :FUNCtion3 and :FUNCtion4 ON and OFF (one unit, 2026-12-09 15:31:44-15:31:49), each read back")
+CMDS["math.function2to4.other_settings"] = ("unverified", "any setting of F2-F4 other than operation ADD written while the operation read ADD (a same-value write) and source1 C2 then C1 "
+                                            "under an operation read as ADD: never sent (observed with the function ON, 15:31:44-15:31:49; each read `OPER? ADD` before `OPER ADD`)")
+VERIFIED_INDEX_KEYS[("function", "operation")] = {1, 2, 3, 4}
+VERIFIED_INDEX_KEYS[("function", "source1")] = {1, 2, 3, 4}
+NOTES[("function", "operation")] = ("verified for all 22 values on F1 (one unit, 2026-12-09: ADD, FFT and FILTer earlier; SUBTract 15:25:54; MULTiply, DIVision, "
+                                    "INTegrate, DIFF, SQRT, ERES, AVERage, ABSolute, SIGN, IDENtity, NEGation, EXP, TEN, LN, LOG, INTErpolate, MAXHold, MINHold "
+                                    "15:29:02-15:29:58), each read back equal, only while the function is ON (ignored while it is off). On F2-F4 only ADD written while the "
+                                    "operation read ADD (a same-value write, 15:31:44-15:31:49): the tool reads the operation just before and refuses anything else there "
+                                    "(math.function2to4.other_settings), including ADD over another operation. Each operation keeps its own source1")
+NOTES[("function", "source1")] = ("verified on F1 under operation ADD (C2 then C1, 13:38:33) and FFT (C2 then C1, 13:57:06-13:57:07), and on F2, F3 and F4 under ADD "
+                                  "(C2 then C1 each, 15:31:44-15:31:49); channels C3 and C4 by extension (never sent). The tool reads the operation IN FORCE just before "
+                                  "and refuses the setter under any other operation (math.source1.other_operation) and while the function is off. Each operation keeps "
+                                  "its own source1 (C1 under ADD, C2 under FFT, C1 under FILTer)")
+for _k in ("fft_hcenter", "fft_mode", "fft_points", "fft_rlevel", "fft_scale", "fft_search_excursion", "fft_search_threshold", "fft_span"):
+    NOTES[("function", _k)] = ("verified with new values (one unit, 2026-12-09 15:30:40-15:30:50, F1 ON, operation FFT, each read back and the original restored); "
+                               "F1 only. fft_span moves the horizontal scale (span/10); the centre is limited by the span")
+VERIFIED["function"].update({"fft_unit", "fft_autoset", "filter_lfrequency", "filter_hfrequency"})
+NOTES[("function", "fft_unit")] = "verified, Vrms and DBVrms only (one unit, 2026-12-09 15:30:44; DBm was never set); F1, operation FFT, function ON"
+_observed("function", "fft_unit", "Vrms", "DBVrms")
+NOTES[("function", "fft_autoset")] = ("verified, NORMal only (one unit, 2026-12-09 15:30:50, write-only: no read-back; accepted without error and CHANGED span, centre and "
+                                      "reference level: span 5.00E+08, centre 9.54E+02, reference level +14); SPAN and PEAK were never sent. The tool says so in its result")
+_observed("function", "fft_autoset", "NORMal")
+NOTES[("function", "filter_lfrequency")] = ("verified under filter type LPASs ONLY (one unit, 2026-12-09 15:31:16-17: 1e7 then 2.5e7 read back); the query answers under every filter type, "
+                                             "but the setter was never sent under another type: the tool reads the filter type just before and refuses it elsewhere "
+                                             "(math.filter_frequency.other_type), and in a call that also changes the filter type, the operation or the function switch; F1 only")
+NOTES[("function", "filter_hfrequency")] = ("verified under filter type BPASs ONLY (one unit, 2026-12-09 15:31:42-43: 5e7 then 1e8 read back); the query answers only under BPASs and BREJect "
+                                             "(-200 and no reply under LPASs and HPASs): the tool reads it only under those two, and the setter only under BPASs, the type read "
+                                             "just before (math.filter_frequency.other_type), never in a call that also changes the filter type, the operation or the function switch; F1 only")
+_observed("function", "fft_mode", "MAXHold", "NORMal")      # 15:30:41
+_observed("function", "fft_points", "1M", "2M")             # 15:30:42
+NOTES[("function", "fft_search_mon")] = "NOT verified: accepted without error (HARMonics then PEAK, 15:30) but write-only, no read-back"
+NOTES[("function", "fft_load")] = "NOT verified: never sent (the 50 ohm reference load of the dBm unit)"
+NOTES[("function", "fft_reset")] = "NOT verified: never sent"
+
+
+
+# --- search (probe part 3, 2026-12-09 15:32:05-15:33:01, search ON; every field set to a new value, read back, the found value written back and read back)
+_search_note = ("verified with new values (one unit, 2026-12-09 15:32:25-15:32:46, search ON, this mode selected, each read back and the found value restored); "
+                "channel sources C1-C4 that are on by extension")
+_sweep("search.edge", {"source", "slope", "level"}, _search_note + ". slope: RISing and FALLing only (the EDGE slope reads back as written; ALTernate never sent)")
+_observed("search.edge", "slope", "RISing", "FALLing")
+for _g, _ks in (("search.slope", {"source", "hlevel", "llevel", "limit", "tupper", "tlower"}), ("search.pulse", {"source", "level", "limit", "tupper", "tlower"}),
+                ("search.interval", {"source", "level", "limit", "tupper", "tlower"}), ("search.runt", {"source", "hlevel", "llevel", "limit", "tupper", "tlower"})):
+    _sweep(_g, _ks, _search_note + ". limit: LESSthan and GREATerthan only; the time limits tupper and tlower were set and applied under limit LESSthan "
+           "only, and are refused under any other limit (search.time_limit.other_limit)")
+    _observed(_g, "limit", "LESSthan", "GREATerthan")
+for _g, _k in (("search.slope", "slope"), ("search.interval", "slope"), ("search.pulse", "polarity"), ("search.runt", "polarity")):
+    _sweep(_g, {_k}, "verified (one unit, 2026-12-09 15:32:25-15:33:01) but the unit READS BACK THE OPPOSITE of the value written (RISing reads FALLing, POSitive reads "
+                     "NEGative, and the reverse; checked repeatedly, not a toggle or a lag; the EDGE slope is not inverted; cause unknown): the tool maps the read-back "
+                     "for exactly these four fields, says so in the result and keeps the raw read-back (`raw_readback`)")
+CMDS["search.time_limit.other_limit"] = ("unverified", "search tlower/tupper under a limit mode other than LESSthan (INNer, OUTer, GREATerthan): never sent as a time field")
+CMDS["query.search_count.other_modes"] = ("unverified", ":SEARch:COUNt? in a mode other than EDGE: never sent (the probe runs did not read the count in the other modes)")
+NOTES[("search", "mode")] = "verified, all five values (one unit, 2026-12-09 15:32:05): EDGE, SLOPe, PULSE (reads PULSe), INTerval, RUNT, each read back, search ON"
+
+
+
+# --- decode (probe part 4, 2026-12-09 15:37:52-15:40:41; decode ON and bus 1 ON; each field set to a new value, read back, the found value written back and read back)
+BLOCKED_OPTION_ALLOWED: dict[tuple[str, str], set[str]] = {
+    # the decode protocol selection: these read back equal on this unit (no option gate was met); `blocked_option` still applies everywhere else
+    ("decode.bus", "protocol"): {"FLEXRAY", "CANFD", "IIS", "M1553", "SENT", "MANCHESTER", "A429"},
+    # the measurement top/base strategy value HISTogram was set and read back (2026-12-09 15:15:12)
+    ("measure", "astrategy_base"): {"HISTOGRAM"}, ("measure", "astrategy_top"): {"HISTOGRAM"},
+}
+_dec = ("verified (one unit, 2026-12-09 15:38:40-15:40:19, decode ON, bus 1 ON, this protocol selected, each new value read back and the found value written back); "
+        "BUS 1 ONLY (bus 2 fields were never set); channel sources C1-C4 that are on by extension; a threshold is quantised by the unit (0.41 reads 4.17E-01)")
+for _g, _ks in (("decode.iic", {"rwbit", "sclsource", "sclthreshold", "sdasource", "sdathreshold"}),
+                ("decode.spi", {"bitorder", "clksource", "clkthreshold", "cssource", "csthreshold", "cstype", "dlength", "latchedge", "misosource", "misothreshold",
+                                "mosisource", "mosithreshold", "ncssource", "ncsthreshold"}),
+                ("decode.can", {"baud", "source", "threshold"}), ("decode.lin", {"baud", "source", "threshold"}),
+                ("decode.flexray", {"baud", "source", "threshold"}), ("decode.canfd", {"bauddata", "baudnominal", "source", "threshold"}),
+                ("decode.iis", {"annotate", "avariant", "bclksource", "bclkthreshold", "bitorder", "dlength", "dsource", "dthreshold", "latchedge", "lch", "sbit",
+                                "wssource", "wsthreshold"}),
+                ("decode.m1553", {"lthreshold", "source", "uthreshold"}),
+                ("decode.sent", {"source", "threshold", "format", "clock", "tolerance", "idle", "length", "crc", "ppulse"}),
+                ("decode.manchester", {"source", "threshold", "baud", "polarity", "idle", "ibits", "start", "ssize", "hsize", "tsize", "wsize", "dsize", "display", "bitorder"})):
+    _sweep(_g, _ks, _dec)
+    VERIFIED_INDEX[_g] = {1}
+for _k in ("baud", "dlength", "rxsource", "stop", "txsource"):
+    NOTES[("decode.uart", _k)] = _dec
+_observed("decode.spi", "cstype", "CS", "NCS")
+_observed("decode.can", "baud", "100kbps", "50kbps")  # a bare number was rejected with -224 (15:39:43)
+_observed("decode.lin", "baud", "19200", "9600")
+_observed("decode.uart", "baud", "19200", "9600")  # 15:38:53 (read back `19200bps`, `9600bps`)
+_observed("decode.uart", "stop", "2", "1")         # 15:38:57-58
+_observed("decode.flexray", "baud", "10Mbps", "5Mbps")  # a bare number was rejected with -224
+_observed("decode.canfd", "bauddata", "5Mbps", "10Mbps")
+_observed("decode.canfd", "baudnominal", "100kbps")  # only the found value; 500kbps and the bare numbers were rejected with -224
+_observed("decode.iis", "annotate", "LEFT", "ALL")
+_observed("decode.iis", "avariant", "LJ", "I2S")
+_observed("decode.sent", "format", "FSIGnal", "NIBBles")
+NOTES[("decode.can", "baud")] = _dec + ". Needs the unit token (`100kbps`, `50kbps`): a bare number answered -224"
+NOTES[("decode.flexray", "baud")] = _dec + ". Needs the unit token (`10Mbps`, `5Mbps`): a bare number answered -224"
+NOTES[("decode.canfd", "bauddata")] = _dec + ". Needs the unit token (`5Mbps`, `10Mbps`): a bare number answered -224"
+NOTES[("decode.canfd", "baudnominal")] = _dec + ". Only the found value `100kbps` (written back, 15:40:39); `500kbps` and the bare numbers answered -224"
+NOTES[("decode.lin", "baud")] = _dec + ". 19200 and 9600 as bare numbers (read back `19200bps`)"
+NOTES[("decode.manchester", "baud")] = _dec + ". Bare numbers 250000 and 125000"
+# protocol selection: all but USB20 read back; MANchester reads back MANChester; bus 2 only IIC and SPI
+VERIFIED_INDEX_KEYS[("decode.bus", "protocol")] = {1, 2}
+_observed("decode.bus", "protocol", "IIC", "SPI", "UART", "CAN", "LIN", "FLEXray", "CANFd", "IIS", "M1553", "SENT", "MANchester", "A429")
+NOTES[("decode.bus", "protocol")] = ("verified (one unit, 2026-12-09 15:37:52-15:40:41): IIC, SPI, UART, CAN, LIN, FLEXray, CANFd, IIS, M1553, SENT, MANchester (the unit reads back "
+                                     "`MANChester`) and A429 each read back equal on bus 1; `USB20` was accepted without error and read back A429 (NOT applied: refused). Bus 2: "
+                                     "SPI and back to IIC only, with decode and bus 1 on (15:40:41)")
+CMDS["decode.protocol.other_values"] = ("unverified", ":DECode:BUS<n>:PROTocol USB20: accepted without error and read back A429 (15:37:56, not applied); never retried")
+CMDS["decode.protocol.bus2.other_values"] = ("unverified", ":DECode:BUS2:PROTocol with a value other than IIC and SPI: never sent")
+CMDS["decode.bus2.other_state"] = ("unverified", ":DECode:BUS2 ON|OFF or its protocol with decode or bus 1 off, read by the driver after this call's own switches: never sent (observed with both on, 15:40:40-15:40:41)")
+CMDS["decode.settings.other_state"] = ("unverified", "a decode protocol selection, number format or protocol setting with decode off or that bus off, read by the driver after this call's own "
+                                       "on/off writes and just before the setter (all 50 bus-1 protocol sets, both bus-2 protocol sets and all 266 field sets of the sweep were made with "
+                                       "decode ON and that bus ON; the unit ignores decode settings while decode is off): never sent in any other state")
+CMDS["trigger.level.other_channel"] = ("unverified", ":TRIGger:PATTern:LEVel and :TRIGger:DELay:LEVel for a channel other than C1: never sent (only `C1,<volts>` was set, 2026-12-09 15:13:35 and 15:44:24)")
+CMDS["counter.totalizer.other_state"] = ("unverified", "a counter totalizer setter (slope, gate, gate type, gate slope, gate level) or the totalizer reset with the counter off or the mode not TOTalizer, "
+                                         "read just before: never sent (all were sent with the counter ON in mode TOTalizer, 2026-12-09 15:16:10-15:16:18)")
+CMDS["counter.totalizer_reset"] = ("verified", "the bare `:COUNter:TOTalizer:RESet` (no argument), once, counter ON in mode TOTalizer (one unit, 2026-12-09 15:16:18.953): the reading went from 4.44E+03 to 0.00E+00. "
+                                   "Sent through the counter settings tool as `totalizer_reset: true` and in no other spelling (a form with an argument was never sent)")
+CMDS["measure.strategy.other_state"] = ("unverified", ":MEASure:ASTRategy:BASE or :TOP while the strategy is not MANual (read just before, or after the same call's own strategy write): never sent "
+                                        "(set at 15:15:12-15:15:13 after `ASTR MANual`, 15:15:12)")
+CMDS["measure.setup.other_state"] = ("unverified", "a measurement-setup setter (mode, strategy, strategy base and top, threshold triples, advanced style) with measurement ON, read just before: never sent "
+                                     "(all were set with measurement OFF, 15:15:05-15:15:16)")
+CMDS["math.filter_frequency.other_type"] = ("unverified", ":FUNCtion<n>:FILTer:HFRequency under a filter type other than BPASs, or :LFRequency under a type other than LPASs, read just before: never set "
+                                            "(HFRequency 5e7 and 1e8 under BPASs, 15:31:42-43; LFRequency 1e7 and 2.5e7 under LPASs, 15:31:16-17)")
+CMDS["search.mode_settings.other_state"] = ("unverified", "search mode settings or a search mode change with search off, read after this call's own switch, or with the mode not the one written "
+                                            "(read back after the mode write): never sent (every search field was set with search ON, 15:32:05-15:33:02)")
+CMDS["decode.enable.other_bus"] = ("verified", ":DECode:BUS2 ON then OFF (one unit, 2026-12-09 15:40:40-15:40:41, decode ON and bus 1 ON), each read back")
+CMDS["decode.list_view.d2"] = ("verified", ":DECode:LIST D2 then OFF (one unit, 2026-12-09 15:40:40, decode ON and bus 1 ON), each read back")
+
+
+# --- mask test and history (probe part 4, 2026-12-09 15:35:36-15:37:35; the mask test switched on by the probe, acquisition running)
+_mask = ("verified with new values (one unit, 2026-12-09 15:35:47-15:35:53, mask test ON, each value read back); with the mask test OFF the unit accepted these and "
+         "ignored them (part 1), so the tool refuses them in that state")
+for _k in ("idisplay", "function_buzzer", "function_sof"):
+    NOTES[("mtest", _k)] = _mask + " (ON and OFF both set)"
+NOTES[("mtest", "type")] = "verified, ANY_IN and ALL_IN only (one unit, 2026-12-09 15:35:47); ALL_OUT and ANY_OUT were never set"
+_observed("mtest", "type", "ANY_IN", "ALL_IN")
+NOTES[("mtest", "source")] = "verified, C2 then C1 (one unit, 2026-12-09 15:35:51-15:35:53, mask test ON)"
+NOTES[("mtest", "function_cof")] = "NOT verified: ON answered -200 (Execution error) even with the mask test ON (15:35:49), the read-back stayed OFF; OFF was accepted"
+NOTES[("mtest", "function_fth")] = "NOT verified: ON was accepted without error and read back OFF even with the mask test ON (15:35:49)"
+CMDS["mask_test.enable"] = ("verified", ":MTESt ON then OFF (one unit, 2026-12-09 15:35:36 and 15:35:54, acquisition running; ON from OFF over the remote), each read back")
+CMDS["mask_test.options.other_state"] = ("unverified", "mask test idisplay, buzzer and stop-on-fail with the mask test off (they were accepted and ignored, part 1): never retried")
+CMDS["mask_test.create"] = ("verified", ":MTESt:MASK:CREate 0.50,0.50 with the mask test ON, source C2 (one unit, 2026-12-09 15:35:52): accepted without error; NO read-back exists "
+                            "(no query shows the mask; the counts moved only after operate ON: 38 to 50). Only these margins: see mask_test.create.other_margins")
+CMDS["mask_test.create.other_margins"] = ("unverified", ":MTESt:MASK:CREate with margins other than 0.50,0.50: never sent (no read-back exists to extend a numeric range by)")
+CMDS["mask_test.operate.other_state"] = ("unverified", "\":MTESt:OPERate\" with the mask test off, with the mask test switched on in the same call, or together with other mask test settings in "
+                                         "the same call: never sent (observed alone, with the mask test already ON, 12:55:31 and 15:35:53)")
+VERIFIED["history"].add("play")
+NOTES[("history", "play")] = ("verified, FORWards, BACKWards and PAUSe (one unit, 2026-12-09 15:37:23-15:37:35, history ON): playback runs to the last or first frame within about 0.3 s and then "
+                              "stops, so the read-back may show PAUSe or the end frame; the result says so")
+NOTES[("history", "interval")] = "verified with a new value (one unit, 2026-12-09 15:37:33): 2e-6 then 1e-6 read back"
+CMDS["history.play.other_state"] = ("unverified", ":HISTory:PLAY with history off: never sent (observed with history ON)")
+
+
+# --- acquisition extras, display, measurement setup, counter (probe part 1, 2026-12-09 15:10-15:17; one unit)
+TOLERATED_ERRORS: dict[tuple[str, str], set[int]] = {
+    # the comma-list threshold setters log -108 (Parameter not allowed) and apply (15:15:14-15:15:15): the error is drained, the read-back reported
+    ("measure", "threshold_percent"): {-108}, ("measure", "threshold_absolute"): {-108},
+}
+VERIFIED["acquire"].update({"mode", "interpolation", "mdepth", "sequence", "sequence_count", "type"})
+NOTES[("acquire", "mode")] = ("verified, YT, XY and ROLL (one unit, 2026-12-09 15:14:18-15:14:23): XY read back with the status `Trig'd` and the timebase unchanged; ROLL read back with the "
+                              "status `Roll` and FORCED the timebase to 50 ms/div (2.00E-04 before), and going back to YT did NOT restore it (restored with `:TIMebase:SCALe`): the tool "
+                              "reports the timebase before and after")
+NOTES[("acquire", "interpolation")] = "verified ON and OFF (one unit, 2026-12-09 15:14:32); sds_set_acquisition sends it"
+NOTES[("acquire", "mdepth")] = ("verified for 10K, 100K, 1M and 10M with two channels on (one unit, 2026-12-09 15:14:02; the unit answers lower-case `100k`, `10k`); earlier sessions: 2M, 20M. "
+                                "sds_set_acquisition sends it after checking the depth against the channels that are on")
+NOTES[("acquire", "sequence")] = "verified ON and OFF (one unit, 2026-12-09 15:14:13); the acquisition stayed alive; sds_set_acquisition sends it"
+NOTES[("acquire", "sequence_count")] = "verified, 4, 3 and 2 (one unit, 2026-12-09 15:14:12); sds_set_acquisition sends it"
+NOTES[("acquire", "type")] = "verified, NORMal and PEAK (one unit, 2026-12-09 15:14:33); AVERage and ERES earlier; sds_set_acquisition sends it"
+NOTES[("acquire", "resolution")] = ("NOT verified: 8Bits and 10Bits were accepted without error and read back 16Bits (15:14:33-15:14:38, not applied); the unit reports `16Bits` "
+                                    "in this state and the reader accepts it")
+NOTES[("acquire", "srate")] = "NOT verified: 5E8 was accepted without error and read back 1.00E+09 (15:14:34, not applied)"
+VERIFIED["display"].add("backlight")
+NOTES[("display", "backlight")] = "verified (one unit, 2026-12-09 15:14:49): 80 then 100 read back"
+NOTES[("display", "persistence")] = ("verified, OFF, `1S`, `5S`, `30S` and `INFinite` only (one unit, 2026-12-09 15:14:46-15:15:05): the value needs the unit suffix S; `1`, `5`, `AUTO` and `1.0` "
+                                     "answered -224 and changed nothing")
+_observed("display", "persistence", "OFF", "1S", "5S", "30S", "INFinite")
+NOTES[("display", "graticule")] = "verified with a new value (one unit, 2026-12-09 15:14:48): 20 then 40 read back"
+NOTES[("display", "intensity")] = "verified with a new value (one unit, 2026-12-09 15:14:48): 60 then 50 read back"
+NOTES[("display", "clear")] = "NOT verified: `:DISPlay:CLEar` was accepted without error (15:14:50), no read-back exists"
+VERIFIED["measure"].update({"astrategy_base", "astrategy_top", "mode", "threshold_absolute", "threshold_percent"})
+_MOFF = "; only with measurement OFF, read just before (measure.setup.other_state)"
+NOTES[("measure", "astrategy_base")] = ("verified, MIN and HISTogram (one unit, 2026-12-09 15:15:12), strategy MANual, measurement OFF; sent only with the strategy read as MANual "
+                                        "just before, or read back as MANual after this call's own strategy write (measure.strategy.other_state)" + _MOFF)
+NOTES[("measure", "astrategy_top")] = ("verified, MAX and HISTogram (one unit, 2026-12-09 15:15:12), strategy MANual, measurement OFF; sent only with the strategy read as MANual "
+                                       "just before, or read back as MANual after this call's own strategy write (measure.strategy.other_state)" + _MOFF)
+NOTES[("measure", "astrategy")] = "verified, MANual and AUTO (one unit, 2026-12-09 15:15:12-15:15:13, measurement OFF)" + _MOFF
+NOTES[("measure", "mode")] = "verified, ADVanced and SIMPle (one unit, 2026-12-09 15:15:16, measurement OFF)" + _MOFF
+NOTES[("measure", "threshold_percent")] = ("verified (one unit, 2026-12-09 15:15:14): `80,50,20` and `90,50,10` read back (`8.00E+01,5.00E+01,2.00E+01`), BUT each set logged -108 (Parameter "
+                                           "not allowed) and applied: the tool drains the error, reports it and the read-back. Only while the threshold type is PERCent; the unit answers the "
+                                           "one stored triple of the active type to both queries" + _MOFF)
+NOTES[("measure", "threshold_absolute")] = ("verified (one unit, 2026-12-09 15:15:15): `2.0,1.0,0.5` read back (`2.00E+00,1.00E+00,5.00E-01`), BUT it logged -108 and applied: the tool drains "
+                                            "the error, reports it and the read-back. Only while the threshold type is ABSolute (set first)" + _MOFF)
+NOTES[("measure", "gate")] = "verified ON and OFF with measurement ON (one unit, 2026-12-09 15:15:50); ignored with measurement off (earlier)"
+NOTES[("measure", "gate_ga")] = "verified with new values (one unit, 2026-12-09 15:15:50, measurement ON, gate ON): -2e-4 then -4e-4 read back"
+VERIFIED["measure.adv"].add("style")
+NOTES[("measure.adv", "style")] = "verified, M2 then M1 (one unit, 2026-12-09 15:15:15, measurement OFF)" + _MOFF
+CMDS["measure.threshold.other_type"] = ("unverified", "a threshold triple while the other threshold type is in force: never sent (each triple was set with its own type active)")
+VERIFIED["counter"].update({"totalizer_gate", "totalizer_gate_level", "totalizer_gate_slope", "totalizer_gate_type", "totalizer_slope"})
+_TOT = "; only with the counter ON and mode TOTalizer, both read just before (counter.totalizer.other_state)"
+NOTES[("counter", "totalizer_slope")] = "verified, FALLing and RISing (one unit, 2026-12-09 15:16:11)" + _TOT
+NOTES[("counter", "totalizer_gate")] = "verified ON and OFF (one unit, 2026-12-09 15:16:11)" + _TOT
+NOTES[("counter", "totalizer_gate_type")] = "verified, AEDGe and LEVel (one unit, 2026-12-09 15:16:11)" + _TOT
+NOTES[("counter", "totalizer_gate_slope")] = "verified, FALLing and RISing (one unit, 2026-12-09 15:16:11)" + _TOT
+NOTES[("counter", "totalizer_gate_level")] = "verified, 0.5 and 0 (one unit, 2026-12-09 15:16:11)" + _TOT
+NOTES[("counter", "totalizer_reset")] = ("NOT verified as a field setter: the one send observed (2026-12-09 15:16:18.953) was the bare `:COUNter:TOTalizer:RESet` with no argument, and the group "
+                                         "engine can only send this header WITH an argument (never sent). The bare command is sent by the counter settings tool as `totalizer_reset: true` "
+                                         "(counter.totalizer_reset), in the state it was seen in" + _TOT)
+NOTES[("counter", "statistics_reset")] = "NOT verified: `:COUNter:STATistics:RESet` was accepted without error (15:16:19), no read-back exists"
+NOTES[("counter", "level")] = "verified with a new value (one unit, 2026-12-09 15:16:20): 1.0 then 0 read back"
+NOTES[("counter", "source")] = "verified, C2, C3 (on) and back (one unit, 2026-12-09 15:16:09-15:16:32); a source channel that is off stays refused"
+NOTES[("counter", "mode")] = ("verified, FREQuency, PERiod and TOTalizer (one unit, 2026-12-09 15:16:09): the reading lags a mode or source change by about 2 s, so the tool waits before reading")
+NOTES[("dvm", "source")] = "verified, C2, C3 (on) and C1 (one unit, 2026-12-09 15:15:57-15:16:32); a source channel that is off stays refused"
+NOTES[("dvm", "mode")] = ("verified, all five modes (one unit, 2026-12-09 15:15:57-15:15:59): DCRMs, ACRMs, PKPK, AMPLitude, DCavg; the reading lags a mode or source change by about 2 s, "
+                          "so the tool waits before reading")
+NOTES[("dvm", "alarm")] = "verified ON and OFF with the DVM on (one unit, 2026-12-09 15:16:00)"
+NOTES[("dvm", "arange")] = "verified ON and OFF with the DVM on (one unit, 2026-12-09 15:16:00; the status read `Ready` once)"
+NOTES[("dvm", "hold")] = "verified ON and OFF with the DVM on (one unit, 2026-12-09 15:16:01)"
+NOTES[("counter", "statistics")] = "verified ON and OFF (one unit, 2026-12-09 15:16:19)"
 
 
 if __name__ == "__main__":

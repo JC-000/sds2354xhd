@@ -49,8 +49,8 @@ def test_clipped_value_is_reported_in_notes():
     assert "settings" in r  # the fake keeps the value; the check only reports differences
 
 
-@pytest.mark.parametrize("gtype,settings", [("PULSe", {"hstart": "LAST_TRIG"}), ("VIDeo", {"fcnt": 2}),
-                                            ("NEDGe", {"hstart": "LAST_TRIG"}), ("EDGE", {"hstart": "LAST_TRIG"})])
+@pytest.mark.parametrize("gtype,settings", [("PATTern", {"tupper": 1e-6}), ("VIDeo", {"fcnt": 2}),
+                                            ("IIS", {"dsource": "C1"}), ("EDGE", {"impedance": "ONEMeg"})])
 def test_unverified_setters_are_refused_before_anything_is_sent(gtype, settings):
     fake, s = mk()
     with pytest.raises(NotAllowed, match="unverified on this firmware"):
@@ -113,7 +113,7 @@ def test_decode_changes_are_refused_while_unverified_and_the_result_is_gated():
     with pytest.raises(NotAllowed, match="unverified"):
         s.decode_config(1, list_view="D1")  # the event list view was never sent
     with pytest.raises(NotAllowed, match="unverified"):
-        s.decode_config(1, enabled=True, settings={"sclthreshold": 0.2})  # switching on is verified, this threshold is not
+        s.decode_config(2, enabled=True, settings={"sclthreshold": 0.2})  # bus 2 fields were never set
     assert fake.writes() == [] or all(":DEC" in c and "THR" not in c.upper() for c in fake.writes())
     with pytest.raises(NotAllowed, match="switched off"):
         s.decode_result(1)  # verified (2026-12-09), but only with decode and the bus on
@@ -179,7 +179,7 @@ def test_history_settings_are_not_read_while_history_is_off():
 def test_threshold_settings_have_the_arity_the_unit_answers():
     fake, s = mk()
     out = s.area_config("measure_setup")
-    assert out["settings"]["threshold_absolute"] == [90.0, 50.0, 10.0]
+    assert out["settings"]["threshold_percent"] == [90.0, 50.0, 10.0] and "threshold_absolute" not in out["settings"]  # type PERCent: its triple only
     s.allow_unverified = True
     with pytest.raises(ValueError, match="three numbers"):
         s.area_config("measure_setup", settings={"threshold_absolute": 80})
@@ -216,20 +216,16 @@ def test_a_setter_naming_a_blocked_option_is_refused_unsent_even_in_live_test_mo
     s.allow_unverified = True
     with pytest.raises(NotAllowed, match="50 ohm|hardware"):
         s.trigger_config(type="EDGE", settings={"impedance": "FIFTy"})
-    with pytest.raises(NotAllowed, match="hardware"):
-        s.decode_config(1, protocol="FLEXray")
     assert fake.writes() == []
 
 
 @pytest.mark.parametrize("value", ["EVENts", "EVEN", "events", "OFF", "TIME"])
-def test_trigger_config_refuses_the_edge_holdoff_mode_with_nothing_on_the_wire(value):
-    """The status table cannot limit a setter to some of its values and EVENts was never sent on the edge trigger, so the
-    typed setter stays refused; sds_set_trigger sends only TIME and OFF (holdoff=0)."""
+def test_trigger_config_sends_each_edge_holdoff_mode(value):
+    """EVENts, TIME and OFF were each set and read back on the edge trigger (2026-12-09 15:10:41): all three are allowed."""
     fake, s = mk()
-    with pytest.raises(NotAllowed):
-        s.trigger_config(type="EDGE", settings={"holdoff": value})
-    assert fake.writes() == [] and not fake.wedged
-    assert not any("HOLD" in c.upper() for c in fake.commands())
+    out = s.trigger_config(type="EDGE", settings={"holdoff": value})
+    assert any(c.upper().startswith(":TRIGGER:EDGE:HOLDOFF") for c in fake.writes()) and not fake.wedged
+    assert out["settings"]["holdoff"].upper().startswith(value.upper()[:4])
 
 
 def test_the_guides_lsm_typo_is_not_in_the_field_tables():

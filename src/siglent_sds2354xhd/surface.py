@@ -17,14 +17,15 @@ import re
 from typing import Any
 
 from .errors import NotAllowed, ScopeError
-from .groups import GroupMixin, coerce_bool, group
+from .groups import GroupMixin, coerce_bool, group, source_name
 from .scpi import canon_reply, choose, onoff
-from .status import MATH_SET_OPERATIONS
+from .status import MATH_SET_OPERATIONS, PARTNER_SOURCES, TIME_LIMIT_OBSERVED
 
 TRIGGER_TYPES = ("EDGE", "PULSe", "SLOPe", "INTerval", "PATTern", "RUNT", "WINDow", "DROPout", "VIDeo",
                  "QUALified", "NEDGe", "DELay", "SHOLd", "IIC", "SPI", "UART", "LIN", "CAN", "FLEXray",
                  "CANFd", "IIS", "SENT")
 MATH_GENERIC_FIELDS = frozenset({"invert", "label", "label_text", "position", "scale", "source2"})
+MATH_INVERT_OPS = ("ADD", "SUBTract", "MULTiply", "DIVision")  # the operations under which INVert? answers (the rest: -200, no reply)
 
 
 def _math_canon(op: str) -> str:
@@ -113,11 +114,60 @@ class SurfaceMixin(GroupMixin):
                 self._require_verified("trigger.pulse.tlower.other_limit")
             # `tupper` goes before `tlower` in one call (the spec order is the other way round)
             plan.sort(key=lambda p: p[0].key == "tlower")
-        if want != cur:
+        partner = PARTNER_SOURCES.get(gname)
+        if partner is not None and not (settings and set(partner) & set(settings)):
+            partner = None
+        if partner is not None and all(k in settings for k in partner) \
+                and source_name(settings[partner[0]]) == source_name(settings[partner[1]]):
+            raise ScopeError(f"{gname}: {partner[0]} and {partner[1]} cannot both be {source_name(settings[partner[0]])}: the unit accepts "
+                             "that without error and ignores it (observed 2026-12-09). Nothing was sent")
+        sent_type = want != cur
+        if sent_type:
             self.write(f":TRIG:TYPE {want}")
             now = canon_reply(self.query(":TRIG:TYPE?"), TRIGGER_TYPES)
             if now != want:
                 raise ScopeError(f"asked for trigger type {want}, the scope reports {now}")
+        pre_applied: dict[str, Any] = {}
+        pre_notes: list[str] = []
+        gsettings: dict[str, Any] = dict(settings or {})
+        sent_say = " The `:TRIG:TYPE` write WAS sent." if sent_type else " Nothing was sent."
+        if partner is not None:
+            # two-source triggers silently ignore a source equal to the partner source: refuse that before sending, and write the
+            # two in an order that never passes through an equal pair
+            pg = group(gname)
+            have = {k: source_name(self.query(pg.header(pg.field(k)) + "?").strip()) for k in partner}
+            final = {k: (source_name(gsettings[k]) if k in gsettings else have[k]) for k in partner}
+            a, b = partner
+            if final[a] == final[b]:
+                other = b if a in gsettings else a
+                raise ScopeError(f"{gname}: {a if a in gsettings else b} {final[a if a in gsettings else b]} equals the partner source {other} "
+                                 f"({final[other]}): the unit accepts that without error and ignores it, so it is refused. Move the other source "
+                                 f"first.{sent_say}")
+            if a in gsettings and b in gsettings:
+                if final[a] == have[b] and final[b] == have[a]:
+                    raise ScopeError(f"{gname}: swapping {a} and {b} would pass through an equal pair, which the unit ignores; use a third "
+                                     f"source in between.{sent_say}")
+                first = b if final[a] == have[b] else a
+                plan.sort(key=lambda p: p[0].key != first if p[0].key in partner else False)
+        tl_keys = [k for k in gsettings if (gname, k) in TIME_LIMIT_OBSERVED]
+        if tl_keys:
+            # a time limit applies only under some limit modes: judge it on the limit the unit reports after any limit write of this call
+            if "limit" in gsettings:
+                a_, n_ = self._gapply(gname, [p for p in plan if p[0].key == "limit"], {"limit": gsettings["limit"]})
+                pre_applied.update(a_)
+                pre_notes += n_
+                plan = [p for p in plan if p[0].key != "limit"]
+                del gsettings["limit"]
+                sent_say = " The limit write WAS sent." + (" So was the `:TRIG:TYPE` write." if sent_type else "")
+            lg = group(gname)
+            lim = canon_reply(self.query(lg.header(lg.field("limit")) + "?"), PULSE_LIMITS)
+            for k in tl_keys:
+                ok = TIME_LIMIT_OBSERVED[(gname, k)]
+                if lim not in ok:
+                    raise NotAllowed(f"{gname} {k}: unverified under limit {lim or '(unreadable)'} on this firmware: it was seen applied only under "
+                                     f"{', '.join(ok)} (the unit accepts it without error and ignores it under some other limits). Set the limit "
+                                     f"first.{sent_say} Nothing else of this call was sent.")
+            plan.sort(key=lambda p: p[0].key == "tlower")  # the upper limit before the lower one
         if gname == "trigger.pulse" and settings and "tlower" in settings and "limit" in settings:
             # R36-5: the limit alone first, read back, and `tlower` gated on the limit the unit actually reports (a limit write the unit
             # ignored would otherwise send TLOWer under the old limit, OUTer or LESSthan)
@@ -136,7 +186,12 @@ class SurfaceMixin(GroupMixin):
             applied.update(a2)
             anotes = anotes + n2
         else:
-            applied, anotes = self._gapply(gname, plan, settings or {}) if plan else ({}, [])
+            applied, anotes = self._gapply(gname, plan, gsettings) if plan else ({}, [])
+            applied = {**pre_applied, **applied}
+            anotes = pre_notes + anotes
+        if sent_type and settings:
+            anotes = anotes + [f"the trigger type was selected first ({want}): this unit answers -200 to a type's settings and changes nothing "
+                               "unless that type is the selected type (observed 2026-12-09); the previous type was not restored"]
         out: dict[str, Any] = {"type": want, "mode": self.query(":TRIG:MODE?").strip(),
                                "status": self.trigger_status(), "settings": self._gread(gname)}
         notes = self._gcheck(gname, settings or {}, out["settings"]) + anotes
@@ -174,19 +229,24 @@ class SurfaceMixin(GroupMixin):
                       format: str | None = None, settings: dict[str, Any] | None = None,
                       list_view: str | None = None, decode_enabled: bool | None = None) -> dict:
         """Configure one decode bus: on/off, protocol, number format and the protocol's settings. The
-        protocol of the settings is `protocol` if given, else the bus's current one; settings need the bus
-        on (it is switched on first when `enabled` is true). `list_view` selects the event list: OFF, D1, D2."""
+        protocol of the settings is `protocol` if given, else the bus's current one. The protocol, the number format and the settings
+        are sent ONLY with decode ON and that bus ON (every one of them was observed in that state only, and the unit ignores decode settings
+        while decode is off): the state is judged after this call's own on/off writes (`decode_enabled`, `enabled`) and read again once they were
+        applied; otherwise the call is refused before the setters are sent, and the message lists what was already written. `decode_enabled=false`
+        cannot be combined with any of them. Bus 2 also needs bus 1 ON. `list_view` selects the event list: OFF, D1, D2."""
         n = _bus(bus)
         cur_proto = canon_reply(self.query(f":DEC:BUS{n}:PROT?"), DECODE_PROTOCOLS)
-        proto = cur_proto if protocol is None else choose(protocol, DECODE_PROTOCOLS, "decode protocol")
+        proto = cur_proto if protocol is None else choose(protocol, DECODE_PROTOCOLS + ("A429", "USB20"), "decode protocol")
         bus_values: dict[str, Any] = {}
         if protocol is not None:
             bus_values["protocol"] = proto
         if format is not None:
             bus_values["format"] = format
-        if protocol is not None and proto not in ("UART", "IIC"):
-            self._require_verified("decode.protocol.other_values")  # UART and IIC (the restore) were exercised, nothing else
-        bus_plan = self._plan("decode.bus", bus_values, n)
+        if protocol is not None and n == 2 and proto not in ("IIC", "SPI"):
+            self._require_verified("decode.protocol.bus2.other_values")  # bus 2 was set to SPI and back to IIC only (15:40:41)
+        bus_plan = self._plan("decode.bus", bus_values, n)  # USB20 (accepted, read back A429) and any unobserved value are refused here
+        if settings and proto in ("A429", "USB20"):
+            raise ScopeError(f"{proto} has no settings in this driver")
         proto_plan = self._plan(f"decode.{proto.lower()}", settings, n) if settings else []
         if list_view is not None:
             lv = choose(list_view, ("OFF", "D1", "D2"), "list view")
@@ -194,23 +254,55 @@ class SurfaceMixin(GroupMixin):
         will_be_on = was_on if enabled is None else bool(coerce_bool(enabled))
         if proto_plan and not will_be_on:
             raise ScopeError(f"decode bus {n} is off: switch it on (enabled=true) before configuring its protocol")
+        # every protocol selection, number format and protocol setting of the sweep was made with decode ON and that bus ON (the unit ignores
+        # decode settings while decode is off): judged here on the state AFTER this call's own switches, and read again after they were written
+        decode_after = bool(coerce_bool(decode_enabled)) if decode_enabled is not None else self._b(":DEC?")
+        bus_work = bool(bus_plan or proto_plan)
+        if decode_enabled is not None and not decode_after and (bus_work or enabled is not None or list_view is not None):
+            raise NotAllowed("decode.settings.other_state: decode_enabled=false cannot be combined with a bus switch, protocol, format, settings or list view in the same call "
+                             "(decode settings were only ever sent with decode ON): nothing was sent")
+        if bus_work and not (decode_after and will_be_on):
+            self._require_verified("decode.settings.other_state")
+        if n == 2 and (enabled is not None or protocol is not None):
+            # bus 2 on, protocol SPI and IIC, off were observed with decode ON and bus 1 ON (2026-12-09 15:40:40-15:40:41)
+            if not (decode_after and self._b(":DEC:BUS1?")):
+                self._require_verified("decode.bus2.other_state")
         if enabled is not None:
             self._require_verified("decode.enable")
             if n != 1:
-                self._require_verified("decode.enable.other_bus")  # verified for bus 1 only
+                self._require_verified("decode.enable.other_bus")  # bus 2 on and off: 15:40:40-15:40:41
         if list_view is not None:
             self._require_verified("decode.list_view")
             if lv == "D2":
                 self._require_verified("decode.list_view.d2")  # D1 and OFF were set, D2 never
             # observed with decode ON and bus 1 ON; judged on the state AFTER this call's own switches
-            decode_after = bool(coerce_bool(decode_enabled)) if decode_enabled is not None else self._b(":DEC?")
             if not (decode_after and will_be_on and n == 1):
                 self._require_verified("decode.list_view.other_state")
+        written: list[str] = []
         if decode_enabled is not None:
             self._require_verified("decode.enable")
-            self.write(f":DEC {onoff(bool(coerce_bool(decode_enabled)))}")
+            written.append(f":DEC {onoff(bool(coerce_bool(decode_enabled)))}")
+            self.write(written[-1])
+        def reread_switches(with_bus: bool, unsent: str) -> None:
+            # the state is read back after this call's own switches: a switch the unit ignored must not let a dependent setter go out
+            dec_ok = self._b(":DEC?")
+            bus_ok = self._b(f":DEC:BUS{n}?") if with_bus else True
+            b1_ok = self._b(":DEC:BUS1?") if n == 2 else True
+            if not (dec_ok and bus_ok and b1_ok):
+                try:
+                    self._require_verified("decode.settings.other_state" if not (dec_ok and bus_ok) else "decode.bus2.other_state")
+                except NotAllowed as e:
+                    raise NotAllowed(f"{e} Read after this call's own switches: decode {'ON' if dec_ok else 'OFF'}"
+                                     f"{', bus ' + str(n) + (' ON' if bus_ok else ' OFF') if with_bus else ''}"
+                                     f"{'' if n == 1 else ', bus 1 ' + ('ON' if b1_ok else 'OFF')}. Already written by this call: "
+                                     f"{', '.join(written) or 'nothing'}; {unsent} not sent.") from e
         if enabled is not None and enabled and not was_on:
-            self.write(f":DEC:BUS{n} ON")
+            if n == 2:
+                reread_switches(False, "the bus 2 switch was")  # the bus 2 switch was observed with decode ON only
+            written.append(f":DEC:BUS{n} ON")
+            self.write(written[-1])
+        if bus_work:
+            reread_switches(True, "the protocol, format and settings were")
         applied: dict[str, Any] = {}
         anotes: list[str] = []
         for gname_, plan_, vals_ in (("decode.bus", bus_plan, bus_values), (f"decode.{proto.lower()}", proto_plan, settings or {})):
@@ -218,9 +310,17 @@ class SurfaceMixin(GroupMixin):
                 a_, n_ = self._gapply(gname_, plan_, vals_, n)
                 applied.update(a_)
                 anotes += n_
+                if gname_ == "decode.bus" and protocol is not None and proto_plan:
+                    # the protocol write is read back: the protocol's settings were observed only while the bus held that protocol
+                    now_proto = canon_reply(self.query(f":DEC:BUS{n}:PROT?"), DECODE_PROTOCOLS + ("A429", "USB20"))
+                    if now_proto != proto:
+                        raise ScopeError(f"decode bus {n} does not read {proto} after this call's protocol write (it reads {now_proto or 'unreadable'}): "
+                                         f"the {proto} settings were not sent. Already written by this call: {', '.join(written) or 'nothing'}"
+                                         f" and the protocol/format write ({', '.join(bus_values)})")
         if enabled is not None and not enabled and was_on:
             self.write(f":DEC:BUS{n} OFF")
         if list_view is not None:
+            reread_switches(True, "the list view was")  # the list view was observed with decode ON and bus 1 ON only
             self.write(f":DEC:LIST {lv}")
         st = self.decode_state()
         merge_applied(st, applied, anotes)
@@ -301,6 +401,17 @@ AREAS: dict[str, tuple[str, str | None, bool]] = {
     "dvm": ("dvm", ":DVM", True),
     "acquire_extra": ("acquire", None, False),
 }
+# Search fields whose read-back is the OPPOSITE of the value written (observed 2026-12-09 15:32:59-15:33:01; the EDGE slope is not inverted;
+# cause unknown): (group, key) -> pairs
+SEARCH_INVERTED: dict[tuple[str, str], dict[str, str]] = {
+    ("search.slope", "slope"): {"RISing": "FALLing", "FALLing": "RISing"},
+    ("search.interval", "slope"): {"RISing": "FALLing", "FALLing": "RISing"},
+    ("search.pulse", "polarity"): {"POSitive": "NEGative", "NEGative": "POSitive"},
+    ("search.runt", "polarity"): {"POSitive": "NEGative", "NEGative": "POSitive"},
+}
+SEARCH_MODES = ("EDGE", "SLOPe", "PULSe", "INTerval", "RUNT")
+# measurement-setup fields set with measurement OFF only (15:15:05-15:15:16); `gate` and `gate_ga` were set with it ON, the threshold type and source are older rows
+MEASURE_SETUP_OFF_ONLY = {"mode", "astrategy", "astrategy_base", "astrategy_top", "threshold_absolute", "threshold_percent"}
 AREA_ONLY: dict[str, set[str]] = {"acquire_extra": {"amode", "mmanagement", "mode", "resolution", "numacq", "srate"}}
 
 
@@ -313,6 +424,54 @@ class AreasMixin(SurfaceMixin):
         gname, on_cmd, needs_on = AREAS[area]
         if area in AREA_ONLY and settings and not set(settings) <= AREA_ONLY[area]:
             raise ValueError(f"{area}: settings are {sorted(AREA_ONLY[area])}; use sds_set_acquisition for the rest")
+        mode_vals: dict[str, Any] | None = None
+        mode_plan: list = []
+        mode_group = ""
+        want_mode = ""
+        if area == "search" and settings and "mode_settings" in settings:
+            settings = dict(settings)
+            mode_vals = dict(settings.pop("mode_settings") or {})
+            if mode_vals:
+                # the settings of the search mode in force after this call: judged before anything is sent
+                if enabled is not None and not bool(coerce_bool(enabled)):
+                    raise ScopeError("search is switched OFF in this call: its mode and mode settings are sent only with search ON (every search field "
+                                     "was set with search ON), so nothing was sent. Change the settings first, or in a later call with search on")
+                if enabled is None and not self._b(":SEAR?"):
+                    raise ScopeError("search is off: switch it on (enabled=true) before changing the settings of a search mode "
+                                     "(values read while search is off are not the ones in force when it is on); nothing was sent")
+                if "mode" in settings:
+                    want_mode = canon_reply(choose(settings["mode"], group("search").field("mode").options, "search mode"), SEARCH_MODES)
+                elif enabled is None:
+                    want_mode = canon_reply(self.query(":SEAR:MODE?"), SEARCH_MODES)
+                else:
+                    raise ValueError("give `mode` together with `mode_settings` when switching search on in the same call")
+                mode_group = f"search.{want_mode.lower()}"
+                mode_plan = self._plan(mode_group, mode_vals)
+                if "tlower" in mode_vals or "tupper" in mode_vals:
+                    # the time fields were seen applied under limit LESSthan only: judged BEFORE any write of this call, on the limit of the
+                    # call or, without one, the limit read now. With a mode change or switch-on and no limit in the call that limit is not
+                    # known yet: `_search_apply` judges it after those writes and its refusal lists what was already written
+                    lg = group(mode_group)
+                    if "limit" in mode_vals:
+                        lim = canon_reply(choose(mode_vals["limit"], lg.field("limit").options, "limit"), PULSE_LIMITS)
+                    elif enabled is None and "mode" not in settings:
+                        lim = canon_reply(self.query(lg.header(lg.field("limit")) + "?"), PULSE_LIMITS)
+                    else:
+                        lim = None  # a mode change or switch-on without a limit: not known before sending, judged after those writes, which the refusal lists
+                    if lim is not None and lim != "LESSthan":
+                        raise NotAllowed(f"{mode_group} time fields: unverified under limit {lim or '(unreadable)'} on this firmware: they were seen applied "
+                                         "under LESSthan only (2026-12-09 15:32-15:33). Nothing was sent")
+        if area == "search" and settings and not mode_vals:
+            if enabled is not None and not bool(coerce_bool(enabled)):
+                raise ScopeError("search is switched OFF in this call: its mode is sent only with search ON, so nothing was sent")
+            if enabled is None and not self._b(":SEAR?"):
+                raise ScopeError("search is off: switch it on (enabled=true) before changing its settings; nothing was sent")
+        reset_totalizer = False
+        if area == "counter" and settings and "totalizer_reset" in settings:
+            settings = dict(settings)
+            if coerce_bool(settings.pop("totalizer_reset")) is not True:
+                raise ValueError("totalizer_reset takes true (it sends the bare reset command); leave it out otherwise")
+            reset_totalizer = True
         plan = self._plan(gname, settings)
         if area == "mask_test" and settings and "operate" in settings:
             # :MTESt:OPERate was observed with the mask test already ON (a mask made at the panel); not with it off, not with it
@@ -320,17 +479,121 @@ class AreasMixin(SurfaceMixin):
             # and alone: with other mask test settings in the call the writes would go out in spec order, TYPE/SOURce after OPERate
             if enabled is not None or set(settings) != {"operate"} or not self._b(":MTES?"):
                 self._require_verified("mask_test.operate.other_state")
+        if area == "mask_test" and settings and {"idisplay", "function_buzzer", "function_sof"} & set(settings):
+            # observed with the mask test ON (15:35:47-15:35:50); with it OFF the unit accepted them and ignored them (part 1): refused in that state
+            if not (self._b(":MTES?") if enabled is None else bool(coerce_bool(enabled))):
+                self._require_verified("mask_test.options.other_state")
+        if area == "measure_setup" and settings and ({"threshold_absolute", "threshold_percent"} & set(settings)):
+            # the unit keeps ONE stored triple, the one of the active threshold type (PERC? and ABS? read the same numbers); each was set
+            # while its own type was active (15:15:14-15:15:15), so a triple is refused unless its type is the one in force after this call
+            if "threshold_type" in settings:
+                raise NotAllowed("measure.threshold.other_type: a threshold triple is sent only against the threshold type read just before: it cannot be "
+                                 "combined with a threshold_type change in the same call (set the type first); nothing was sent")
+            ttype = canon_reply(self.query(":MEAS:THR:TYPE?"), ("PERCent", "ABSolute"))
+            for key, need in (("threshold_absolute", "ABSolute"), ("threshold_percent", "PERCent")):
+                if key in settings and ttype != need:
+                    self._require_verified("measure.threshold.other_type")
+        if area == "measure_setup" and settings and (set(settings) & MEASURE_SETUP_OFF_ONLY):
+            # mode, strategy, strategy base/top and the threshold triples were set with measurement OFF only (15:15:05-15:15:16), read just before
+            if self._b(":MEAS?"):
+                self._require_verified("measure.setup.other_state")
+        staged_strategy = False
+        if area == "measure_setup" and settings and ({"astrategy_base", "astrategy_top"} & set(settings)):
+            # base and top were set after `ASTR MANual` only: with a strategy write in the same call it goes first, alone, and is read back
+            if "astrategy" in settings:
+                staged_strategy = True
+            elif canon_reply(self.query(":MEAS:ASTR?"), ("AUTO", "MANual")) != "MANual":
+                self._require_verified("measure.strategy.other_state")
+        if area == "counter" and (reset_totalizer or any(k.startswith("totalizer_") for k in (settings or {}))):
+            # every totalizer setter and the reset were sent with the counter ON in mode TOTalizer (15:16:10-15:16:18), both read just before
+            if enabled is not None or "mode" in (settings or {}):
+                raise NotAllowed("the counter totalizer settings and the reset are sent only with the counter ON and mode TOTalizer, read just before "
+                                 "this call: a counter switch or mode change in the same call is not allowed with them; nothing was sent")
+            if not (self._b(":COUN?") and self.query(":COUN:MODE?").strip().upper().startswith("TOT")):
+                self._require_verified("counter.totalizer.other_state")
+        acq_tb: str | None = None
+        if area == "acquire_extra" and settings and "mode" in settings:
+            acq_tb = self.query(":TIM:SCAL?").strip()  # entering ROLL forces 50 ms/div and leaving it does not restore it (15:14:19)
+        if area == "history" and settings and "play" in settings:
+            # observed with history ON (15:37:12 onward); never with it off
+            if not (self._b(":HISTory?") if enabled is None else bool(coerce_bool(enabled))):
+                self._require_verified("history.play.other_state")
         if enabled is not None:
             if on_cmd is None:
                 raise ValueError(f"{area} has no on/off switch")
             self._require_verified(f"{area}.enable")
             self.write(f"{on_cmd} {onoff(bool(coerce_bool(enabled)))}")
-        applied, anotes = self._gapply(gname, plan, settings or {}) if plan else ({}, [])
+        written = [f"{on_cmd} {onoff(bool(coerce_bool(enabled)))}"] if enabled is not None else []
+        if enabled is not None and bool(coerce_bool(enabled)) and settings and (
+                (area == "mask_test" and {"idisplay", "function_buzzer", "function_sof"} & set(settings))
+                or (area == "history" and "play" in settings)):
+            # the gate above took the state from `enabled`: read the switch back before the dependent settings go out
+            if not self._b(f"{on_cmd}?"):
+                key = "mask_test.options.other_state" if area == "mask_test" else "history.play.other_state"
+                try:
+                    self._require_verified(key)
+                except NotAllowed as e:
+                    raise NotAllowed(f"{e} Read after this call's own switch: {area} OFF. Already written by this call: {', '.join(written)}; "
+                                     "the settings were not sent.") from e
+        if area == "search" and (settings or mode_vals) and enabled is not None and not self._b(":SEAR?"):
+            # search is judged ON after this call's own switch, read back before any mode or mode setting is sent
+            raise NotAllowed("search does not read ON after this call's switch: its mode and settings were not sent (every search field was set with "
+                             "search ON; search.mode_settings.other_state). Already written by this call: " + ", ".join(written))
+        if staged_strategy:
+            # the strategy goes first, alone, and is read back: base and top are sent only against the strategy then in force
+            applied, anotes = self._gapply(gname, [p for p in plan if p[0].key == "astrategy"], settings or {})
+            strat = canon_reply(self.query(":MEAS:ASTR?"), ("AUTO", "MANual"))
+            if strat != "MANual":
+                try:
+                    self._require_verified("measure.strategy.other_state")
+                except NotAllowed as e:
+                    raise NotAllowed(f"{e} The strategy write WAS sent (the strategy now reads {strat or 'unreadable'}); the base, top and other settings "
+                                     "of this call were not sent.") from e
+            a2, n2 = self._gapply(gname, [p for p in plan if p[0].key != "astrategy"], settings or {})
+            applied.update(a2)
+            anotes += n2
+        else:
+            applied, anotes = self._gapply(gname, plan, settings or {}) if plan else ({}, [])
+        written += [f"{k}" for k in (settings or {})]
+        if reset_totalizer:
+            self.write(":COUNter:TOTalizer:RESet")  # exactly the bare command observed (15:16:18.953), nothing after it
+        if mode_plan:
+            # the mode write is read back: the mode settings are sent only against the mode the unit reports (R39-8), with search still ON
+            now_on = self._b(":SEAR?")
+            now_mode = canon_reply(self.query(":SEAR:MODE?"), SEARCH_MODES)
+            if not now_on or now_mode != want_mode:
+                try:
+                    self._require_verified("search.mode_settings.other_state")
+                except NotAllowed as e:
+                    raise NotAllowed(f"{e} Read after the mode write: search {'ON' if now_on else 'OFF'}, mode {now_mode or 'unreadable'} (wanted "
+                                     f"{want_mode}). Already written by this call: {', '.join(written) or 'nothing'}; the mode settings were not sent.") from e
+            a2, n2 = self._search_apply(mode_group, mode_plan, mode_vals or {}, settings or {}, already=", ".join(written))
+            applied.update({f"{mode_group}.{k}": v for k, v in a2.items()})
+            anotes += n2
         on = self._b(f"{on_cmd}?") if on_cmd else None
         out: dict[str, Any] = {"area": area}
         merge_applied(out, applied, anotes)
+        if reset_totalizer:
+            out["totalizer_reset_sent"] = True
+            out.setdefault("notes", []).append(
+                "the bare `:COUNter:TOTalizer:RESet` was sent (no argument; observed once, 2026-12-09 15:16:18, counter ON, mode TOTalizer: the reading went "
+                "from 4.44E+03 to 0.00E+00); no read-back of it exists, read the counter to see the result")
         if on is not None:
             out["enabled"] = on
+        if acq_tb is not None:
+            tb_now = self.query(":TIM:SCAL?").strip()
+            out["timebase_before"], out["timebase_after"] = acq_tb, tb_now
+            if tb_now != acq_tb:
+                out.setdefault("notes", []).append(
+                    f"the timebase changed from {acq_tb} to {tb_now} s/div: entering ROLL mode forces 50 ms/div and leaving it does not restore the "
+                    "previous timebase (observed 2026-12-09 15:14:19-15:14:23): set it back with sds_set_timebase if you want it")
+        if area == "history" and settings and "play" in settings:
+            out.setdefault("notes", []).append(
+                "history play runs to the last (FORWards) or first (BACKWards) frame within about 0.3 s and then stops (observed 2026-12-09 15:37:23-15:37:35): "
+                "the read-back may already show PAUSe, or the direction while the frame reads the end frame; read the frame with sds_history_frames")
+            if out.get("applied_detail", {}).get("play") is False:
+                out["applied_detail"]["play"] = None  # a read-back of PAUSe after FORWards/BACKWards is the playback having finished
+                out["applied"] = False if any(v is False for v in out["applied_detail"].values()) else True
         if area == "history" and enabled is not None:
             out.setdefault("notes", []).append(
                 "switching history ON stops the acquisition and switching it OFF resumes it (observed: ON once, OFF twice, one unit, "
@@ -345,6 +608,9 @@ class AreasMixin(SurfaceMixin):
             out["mode"] = mode
             if self._b(":MEAS:GATE?") is False:
                 skip |= {"gate_ga", "gate_gb"}
+            ttype = canon_reply(self.query(":MEAS:THR:TYPE?"), ("PERCent", "ABSolute"))
+            skip.add("threshold_percent" if ttype == "ABSolute" else "threshold_absolute")  # both queries answer the one stored triple of the active type
+            out.setdefault("notes", []).append(f"the threshold type is {ttype}: only its triple is read (the unit answers the same stored triple to both queries)")
             out["settings"] = self._gread(gname, skip=skip)
             if mode.upper().startswith("ADV"):
                 out["advanced"] = self._gread("measure.adv")
@@ -359,9 +625,80 @@ class AreasMixin(SurfaceMixin):
                                                "settings are not read while it is off")
         if area == "search" and on:
             mode = canon_reply(out["settings"].get("mode", ""), ("EDGE", "SLOPe", "PULSe", "INTerval", "RUNT"))
-            if mode in ("EDGE", "SLOPe", "PULSe", "INTerval", "RUNT"):
-                out["mode_settings"] = self._gread(f"search.{mode.lower()}")
+            if mode in SEARCH_MODES:
+                raw = self._gread(f"search.{mode.lower()}")
+                out["mode_settings"], inv = self._search_map(f"search.{mode.lower()}", raw)
+                if inv:
+                    out["raw_readback"] = inv
+                    out.setdefault("notes", []).append(
+                        "the unit reports the OPPOSITE value for " + ", ".join(sorted(inv)) + " in this search mode (observed 2026-12-09 15:32:59-15:33:01: "
+                        "writing RISing reads FALLing and the reverse, POSitive reads NEGative and the reverse; the EDGE slope is not inverted; cause "
+                        "unknown): `mode_settings` shows the value as written, `raw_readback` what the unit answered")
         return out
+
+    @staticmethod
+    def _search_map(gname: str, raw: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Map the read-back of the search fields that the unit reports inverted; returns (mapped, {key: raw value})."""
+        mapped = dict(raw)
+        inv: dict[str, Any] = {}
+        for (g_, key), pairs in SEARCH_INVERTED.items():
+            if g_ == gname and key in raw:
+                inv[key] = raw[key]
+                mapped[key] = pairs.get(raw[key], raw[key])
+        return mapped, inv
+
+    def _search_apply(self, mode_group: str, plan: list, vals: dict[str, Any], area_vals: dict[str, Any],
+                      already: str = "") -> tuple[dict[str, Any], list[str]]:
+        """Write the settings of one search mode. The fields the unit reads back inverted are judged against the opposite value; the
+        time limits only under the limit modes they were observed applied under (LESSthan); a limit write of the same call goes first.
+        `area_vals` and the limit are judged before any write by `area_config`; the read here is the last check, after the limit write, and its
+        refusal lists everything already written (`already` is what the caller wrote, the limit write is added)."""
+        notes: list[str] = []
+        applied: dict[str, Any] = {}
+        timed = [p for p in plan if p[0].key in ("tlower", "tupper")]
+        if timed:
+            written = already
+            if "limit" in vals:
+                a_, n_ = self._gapply(mode_group, [p for p in plan if p[0].key == "limit"], {"limit": vals["limit"]})
+                applied.update(a_)
+                notes += n_
+                written = (written + ", " if written else "") + f"{mode_group} limit"
+                plan = [p for p in plan if p[0].key != "limit"]
+                vals = {k: v for k, v in vals.items() if k != "limit"}
+            lg = group(mode_group)
+            lim = canon_reply(self.query(lg.header(lg.field("limit")) + "?"), PULSE_LIMITS)
+            if lim != "LESSthan":
+                raise NotAllowed(f"{mode_group} {', '.join(p[0].key for p in timed)}: unverified under limit {lim or '(unreadable)'} on this firmware: the time "
+                                 "fields were seen applied under LESSthan only (2026-12-09 15:32-15:33). Nothing of the time fields was sent. "
+                                 f"Already written by this call: {written or 'nothing'}")
+        inverted = [p for p in plan if (mode_group, p[0].key) in SEARCH_INVERTED]
+        normal = [p for p in plan if p not in inverted]
+        if normal:
+            a_, n_ = self._gapply(mode_group, normal, {p[0].key: vals[p[0].key] for p in normal})
+            applied.update(a_)
+            notes += n_
+        for f, _cmd, _arg in inverted:
+            pairs = SEARCH_INVERTED[(mode_group, f.key)]
+            before = self._gread(mode_group, only={f.key})[f.key]
+            self._gwrite([(f, _cmd, _arg)])
+            after = self._gread(mode_group, only={f.key})[f.key]
+            want = choose(vals[f.key], f.options, f.key)
+            # the raw read-back is interpreted through the inversion (what the unit holds), then the driver's usual rule applies: the value
+            # in force equals the request means applied, changed or not; unchanged and different means NOT applied
+            ma = pairs.get(after, after)  # what the unit holds now, by the observed inversion
+            if ma == want:
+                applied[f.key] = True
+                if before == after:
+                    notes.append(f"{f.key}: {want} was already in force (raw read-back {after!r}, the inverted form, before and after the write)")
+            elif before == after:
+                applied[f.key] = False
+                notes.append(f"{f.key}: NOT applied: the raw read-back {after!r} is unchanged and, read inverted, means {ma!r}, not {want!r}")
+            else:
+                applied[f.key] = None  # moved to the literal value written: the inversion seen on 2026-12-09 did not show; cannot tell
+                notes.append(f"{f.key}: the raw read-back changed from {before!r} to {after!r}, the value as written: the inversion did not show, cannot tell")
+            notes.append(f"{f.key}: the unit reports the OPPOSITE value for this field in this search mode (read back {after!r} after writing {want!r}; "
+                         "observed 2026-12-09, cause unknown); the result shows the value as written and the raw read-back")
+        return applied, notes
 
     # ----------------------------------------------------------------- math
     def math_config(self, function: int, settings: dict[str, Any] | None = None,
@@ -388,6 +725,14 @@ class AreasMixin(SurfaceMixin):
         check_fields(settings, op)
         if want_op is not None and op.upper() not in {o.upper() for o in MATH_SET_OPERATIONS}:
             self._require_verified("math.operation.other_values")  # only ADD, FFT and FILTer were ever set
+        if n != 1 and settings:
+            # F2-F4 were observed with the function ON: operation ADD (a same-value write) and source1 C2 then C1 under ADD, nothing else
+            # (2026-12-09 15:31:44-15:31:49); every other setting of F2-F4 was never sent
+            other = set(settings) - {"operation", "source1"}
+            # the operation is written only as ADD over an operation that already READS ADD (each of F2-F4 read `OPER? ADD` before `OPER ADD`)
+            if other or (want_op is not None and (_math_canon(op) != "ADD" or _math_canon(cur_op) != "ADD")) or \
+                    ("source1" in settings and _math_canon(op if want_op is not None else cur_op) != "ADD"):
+                self._require_verified("math.function2to4.other_settings")
         plan = self._plan("function", settings, n)
         # an operation change together with any other field: the operation goes alone first, is read back, and the rest is
         # sent only against the operation then in force (an operation-specific field is never written under the old operation)
@@ -403,11 +748,22 @@ class AreasMixin(SurfaceMixin):
             gate_op = op if want_op is not None else cur_op
             if "source1" in settings and _math_canon(gate_op) not in ("ADD", "FFT"):
                 self._require_verified("math.source1.other_operation")
+            fgate = {"filter_lfrequency": "LPASs", "filter_hfrequency": "BPASs"}  # the filter type each frequency setter was set under
+            if any(k in settings for k in fgate):
+                if enabled is not None or want_op is not None or "filter_type" in settings:
+                    raise NotAllowed("a filter frequency is sent only against the filter type read just before: it cannot be combined with a function "
+                                     "switch, an operation change or a filter type change in the same call (set those first); nothing was sent")
+                ftype_now = canon_reply(self.query(f":FUNC{n}:FILT:TYP?"), tuple(g.field("filter_type").options))
+                if any(k in settings and ftype_now != need for k, need in fgate.items()):
+                    self._require_verified("math.filter_frequency.other_type")
         if enabled is not None:
             self._require_verified("math.enable")
-            if n != 1:
-                self._require_verified("math.enable.other_function")  # verified for F1 only
+            self._require_verified("math.enable.other_function")  # F2-F4 on and off: 2026-12-09 15:31:44-15:31:49
             self.write(f":FUNC{n} {onoff(bool(coerce_bool(enabled)))}")
+            if plan and bool(coerce_bool(enabled)) and not self._b(f":FUNC{n}?"):
+                # the settings were judged on `enabled`; the unit ignores them while the function is off: read the switch back first
+                raise ScopeError(f"math function {n} does not read ON after this call's switch: its settings were not sent (the unit ignores them while "
+                                 f"the function is off). Already written by this call: :FUNC{n} ON")
         if split:
             # operation alone first, read it back, then the rest against the operation the unit reports
             applied, anotes = self._gapply("function", [p for p in plan if p[0].key == "operation"],
@@ -415,7 +771,7 @@ class AreasMixin(SurfaceMixin):
             now_op = self.query(f":FUNC{n}:OPER?").strip()
             rest = {k: v for k, v in settings.items() if k != "operation"}
             check_fields(rest, now_op)
-            if "source1" in rest and _math_canon(now_op) not in ("ADD", "FFT"):
+            if "source1" in rest and _math_canon(now_op) not in (("ADD", "FFT") if n == 1 else ("ADD",)):  # F2-F4: ADD only was observed
                 try:
                     self._require_verified("math.source1.other_operation")
                 except NotAllowed as e:
@@ -430,29 +786,43 @@ class AreasMixin(SurfaceMixin):
             applied, anotes = self._gapply("function", plan, settings, n) if plan else ({}, [])
         on = self._b(f":FUNC{n}?")
         op_now = self.query(f":FUNC{n}:OPER?").strip()
-        # What is read follows the operation IN FORCE (on or off alike) and only what was observed under it:
-        #   ADD: the generic fields (all answered, many times); FFT: operation, source1, label, label text (13:57:06) and, with the
-        #   function on, the fft_* fields; INVert? under FFT got no reply and -200 (2026-12-09 13:27:37), position, scale and source2
-        #   were never asked under FFT (TODO-VERIFY); FILTer: operation and, with the function on, filter_*; any other operation: operation.
+        # What is read follows the operation IN FORCE and only what was observed under it (one unit, 2026-12-09, F1 ON):
+        #   every operation: operation, source1, source2, position, scale, label, label text (each operation keeps its own source1);
+        #   `invert` only under ADD, SUBTract, MULTiply and DIVision (silent, -200 and no reply, under the other 18 operations);
+        #   FFT with the function on: the fft_* fields; FILTer with the function on: filter_type, filter_lfrequency, and filter_hfrequency
+        #   only under BPASs and BREJect. With the function OFF only ADD was observed answering the generic fields: any other operation
+        #   reads the operation alone. Operation-specific fields of the other operations were never read (TODO-VERIFY).
         canon = _math_canon(op_now)
         keep = {"operation"}
-        if canon == "ADD":
-            keep |= MATH_GENERIC_FIELDS | {"source1", "label", "label_text"}
-        elif canon == "FFT" and on:
-            keep |= {"source1", "label", "label_text"}
+        if canon == "ADD" or on:
+            keep |= (MATH_GENERIC_FIELDS - {"invert"}) | {"source1", "label", "label_text"}
+            if canon in MATH_INVERT_OPS:
+                keep.add("invert")
         prefix_ok = {"FFT": "fft_", "FILTer": "filter_"}.get(canon) if on else None
         skip = {f.key for f in g.fields if f.key not in keep and not (prefix_ok and f.key.startswith(prefix_ok))}
+        if canon == "FILTer" and on:
+            skip.discard("filter_hfrequency")
+            ftype = self.query(f":FUNC{n}:FILT:TYP?").strip()
+            if canon_reply(ftype, tuple(g.field("filter_type").options)) not in ("BPASs", "BREJect"):
+                skip.add("filter_hfrequency")  # answers under BPASs and BREJect only (-200 and no reply under LPASs and HPASs)
         out = {"function": n, "enabled": on, "operation": op_now,
                "settings": self._gread("function", n, skip=skip)}
         if skip:
             out["not_read"] = sorted(skip)
-        if canon == "FFT":
-            out["notes"] = ["under FFT only the operation, source1, label and label text (and the fft_* fields, with the function on) are "
-                            "read: `:FUNCtion1:INVert?` got no reply and -200 under FFT (one unit, 2026-12-09, the unit stayed alive); "
-                            "position, scale and source2 are not read because nothing shows they exist under FFT (TODO-VERIFY)"
-                            + ("" if on else "; with the function off only the operation is read (the rest was observed with it on)")]
-        elif canon != "ADD":
-            out["notes"] = [f"under {op_now or 'this operation'} only the operation" + (" and the filter_* fields" if prefix_ok == "filter_" else "")
-                            + " are read: the other fields were observed under operation ADD only (TODO-VERIFY)"]
+        notes_m: list[str] = []
+        if on and canon not in MATH_INVERT_OPS and canon:
+            notes_m.append(f"invert is not read under {op_now}: the unit answers no reply and -200 under every operation except ADD, SUBTract, "
+                           "MULTiply and DIVision (the unit stayed alive, 2026-12-09)")
+        if not on and canon != "ADD":
+            notes_m.append(f"with the function off only the operation is read under {op_now or 'this operation'} (the other fields were observed with "
+                           "the function on)")
+        if on and canon not in ("ADD", "FFT", "FILTer") and canon:
+            notes_m.append("the operation-specific fields of this operation were never read on this unit (TODO-VERIFY)")
+        if "fft_autoset" in settings:
+            notes_m.append("fft_autoset changes the span, the centre frequency and the reference level (observed 2026-12-09 15:30:50: span 5.00E+08, "
+                           "centre 9.54E+02, reference level +14 after an autoset that found span 5.00E+06, centre 2.00E+06, level -13): read them "
+                           "in `settings` and restore span before centre")
+        if notes_m:
+            out["notes"] = notes_m
         merge_applied(out, applied, anotes)
         return out

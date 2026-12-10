@@ -173,6 +173,14 @@ def test_cli_self_cal_quiet_period_is_left_alone_by_a_signal(child, monkeypatch,
     (every later session is refused until `self-cal-finish`), nothing is written to the scope after the start command."""
     c = child("cli", "self-cal", "--confirm", "--inputs-disconnected", "--quiet-s", "300")
     c.wait_ready()
+    # the child writes the ready file inside the transport write of the start command, BEFORE the driver records phase `sent`: a signal sent
+    # right after wait_ready() can land between the two. Poll for the record, then signal.
+    deadline = time.monotonic() + 10.0
+    while time.monotonic() < deadline:
+        status, rec = selfcal.read_record()
+        if status == selfcal.OK and rec["phase"] == selfcal.SENT:
+            break
+        time.sleep(0.01)
     c.proc.send_signal(sig)
     assert c.finish() == 128 + sig
     wires = c.wires()

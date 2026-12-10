@@ -29,8 +29,9 @@ belong in `CLAUDE.local.md`, which is not committed.
   any step of the follow-up (`_no_reply` latches then, and sends nothing more); an error queue not empty after
   the 32-entry cap is latched too. `Scope.query` reads `:CURSor?` itself before
   every cursor value query and refuses unless exactly ON (it saves a timeout and an error in the queue):
-  automatic, no flag; never add a bypass. `:CURSor:SOURce2?` is never sent, in any mode, and the cursor
-  state read sends nothing but the mode in any mode other than `MANual,X` (unverified there). The raw path has
+  automatic, no flag; never add a bypass. `:CURSor:SOURce2?` is sent only in the TRACk and MEASure modes
+  (silent, -200 and no reply, in all three MANual axes, seven queries and two sets, the unit alive), and the cursor state and value reads were observed in all five
+  modes (MANual X, Y, XY, TRACk, MEASure; 2026-12-09 15:20): a mode that is none of the five sends nothing but the mode. The raw path has
   no cursor value query (only `:CURSor?`, `TAGStyle?`, `XREFerence?`, `YREFerence?`);
   `query`, `_query_bytes` and `_send` refuse text that is not one printable-ASCII line,
   and `_send` refuses a `?` anywhere, quoted or not (one named exemption: the self-cal
