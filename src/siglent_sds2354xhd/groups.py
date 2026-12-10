@@ -73,7 +73,7 @@ def describe(name: str) -> str:
         if not f.writable:
             continue
         what = {"b": "on/off", "i": "integer", "f": "number", "s": "channel C1-C4 (must be on)", "t": "text",
-                "pat": "list of X/L/H", "f3": "three numbers upper,middle,lower", "i3": "three whole numbers upper,middle,lower", "srcval": "'C1,<volts>'"}.get(f.kind, "")
+                "pat": "list of X/L/H", "bits": "list of 0/1/X, one per bit (comma separated)", "f3": "three numbers upper,middle,lower", "i3": "three whole numbers upper,middle,lower", "srcval": "'C1,<volts>'"}.get(f.kind, "")
         if f.kind == "e":
             what = "|".join(f.options)
         parts.append(f"{f.key}={what}")
@@ -171,6 +171,27 @@ class GroupMixin:
                 raise ScopeError(f"channel {src} is off: switch it on before using it as {gname} {f.key} "
                                  "(an off channel is refused or switched on by side effect)")
             return src
+        if k == "bits":
+            from .status import BIT_LISTS_OBSERVED
+
+            if isinstance(value, str):
+                raw = value.split(",") if "," in value else list(value.strip())
+            elif isinstance(value, (list, tuple)):
+                raw = list(value)
+            else:
+                raw = [value]
+            if any(isinstance(x, bool) for x in raw):
+                raise ValueError(f"{f.key} is a list of 0, 1 or X, one per bit")
+            items = [str(x).strip().upper() for x in raw]
+            if not items or any(x not in ("0", "1", "X") for x in items):
+                raise ValueError(f"{f.key} is a list of 0, 1 or X, one per bit (for example 1,0,1,0,0,1,0,1)")
+            canon = ",".join(items)
+            ok = BIT_LISTS_OBSERVED.get((gname, f.key), ())
+            if canon not in ok:
+                raise NotAllowed(f"{gname} {f.key}: the list {canon!r} is unverified on this firmware (never sent): only these lists were sent and accepted, one value per bit, "
+                                 f"comma separated: {'; '.join(ok)} (there is no read-back, so no other list is generalised from them; a single value answered -200 and a "
+                                 "number or hex string -224). Nothing was sent")
+            return ",".join(items)
         if k == "pat":
             if isinstance(value, str):
                 raw = value.split(",") if "," in value else list(value)

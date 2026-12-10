@@ -397,7 +397,7 @@ def test_decode_result_uart_is_parsed_and_the_raw_text_kept():
     assert any(c.upper().startswith(":DEC:BUS1:RES?") for c in fake.commands()) and not fake.wedged
 
 
-@pytest.mark.parametrize("kw,why", [({"proto": "IIC"}, "other_protocol"), ({"fmt": "HEX"}, "other_format"),
+@pytest.mark.parametrize("kw,why", [({"proto": "FLEXray"}, "other_protocol"), ({"fmt": "HEX"}, "other_format"),
                                     ({"stopped": False}, "running")])
 def test_decode_result_unobserved_state_is_refused_before_the_result_query(kw, why):
     fake, s = mk()
@@ -448,7 +448,7 @@ def test_parse_uart_result_returns_none_for_any_other_shape(text):
 def test_parse_uart_result_accepts_empty_channels_and_the_observed_text():
     assert parse_uart_result(UART_TEXT)["rx_text"] == "SDS2"
     assert parse_uart_result(UART_TEXT + "\n")["tx"] == ["S", "D", "S", "2"]
-    assert parse_uart_result("uart,rx,rx_err;\nuart,tx,tx_err;") == {"rx": [], "tx": [], "rx_text": "", "tx_text": ""}
+    assert parse_uart_result("uart,rx,rx_err;\nuart,tx,tx_err;") is None  # empty blocks were never seen (round 41)
 
 
 def test_uart_thresholds_verified_for_bus_1_only_with_the_coupling_note():

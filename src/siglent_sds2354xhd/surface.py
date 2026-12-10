@@ -16,10 +16,11 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from .decode_results import PARSERS, PROTOCOL_NOTES, can_wrong_signal_shape, cut_warnings, parse_uart_result  # noqa: F401  (parse_uart_result is re-exported)
 from .errors import NotAllowed, ScopeError
 from .groups import GroupMixin, coerce_bool, group, source_name
-from .scpi import canon_reply, choose, onoff
-from .status import MATH_SET_OPERATIONS, PARTNER_SOURCES, TIME_LIMIT_OBSERVED
+from .scpi import canon_reply, choose, onoff, parse_int
+from .status import DECODE_RESULT_FORMATS, MATH_SET_OPERATIONS, PARTNER_SOURCES, TIME_LIMIT_OBSERVED
 
 TRIGGER_TYPES = ("EDGE", "PULSe", "SLOPe", "INTerval", "PATTern", "RUNT", "WINDow", "DROPout", "VIDeo",
                  "QUALified", "NEDGe", "DELay", "SHOLd", "IIC", "SPI", "UART", "LIN", "CAN", "FLEXray",
@@ -42,39 +43,6 @@ def _bus(bus: int) -> int:
     if bus not in (1, 2) or isinstance(bus, bool):
         raise ValueError(f"decode bus must be 1 or 2, not {bus!r}")
     return bus
-
-
-_UART_HEADER = re.compile(r"uart,(rx|tx),(rx|tx)_err")
-_UART_CHAR = re.compile(r"([^,;\s]),")
-
-
-def parse_uart_result(text: str) -> dict[str, Any] | None:
-    """The UART decode result in the one shape observed (one unit, 2026-12-09, "SDS2" at 9600 8N1):
-    `uart,rx,rx_err;\\nS,;\\nD,;...\\nuart,tx,tx_err;\\n...`, one `<char>,;` record per character (empty error field). Returns
-    `{"rx": [chars], "tx": [chars], "rx_text": str, "tx_text": str}` or None for anything else (another shape, a longer token, a
-    non-empty error field, a missing channel): the caller then returns the raw text."""
-    records = text.split(";")
-    if not records or records[-1].strip():
-        return None  # the observed text ends with `;`: a last record without it is cut off or another shape
-    records.pop()
-    chans: dict[str, list[str]] = {}
-    cur: str | None = None
-    for rec in records:
-        rec = rec.lstrip("\r\n")
-        h = _UART_HEADER.fullmatch(rec)
-        if h:
-            if h.group(1) != h.group(2) or h.group(1) in chans or (h.group(1) == "tx" and "rx" not in chans):
-                return None
-            cur = h.group(1)
-            chans[cur] = []
-            continue
-        c = _UART_CHAR.fullmatch(rec)
-        if cur is None or not c:
-            return None
-        chans[cur].append(c.group(1))
-    if list(chans) != ["rx", "tx"]:
-        return None
-    return {"rx": chans["rx"], "tx": chans["tx"], "rx_text": "".join(chans["rx"]), "tx_text": "".join(chans["tx"])}
 
 
 def merge_applied(out: dict, applied: dict, notes: list[str]) -> None:
@@ -100,6 +68,35 @@ class SurfaceMixin(GroupMixin):
         want = cur if type is None else choose(type, TRIGGER_TYPES, "trigger type")
         gname = f"trigger.{want.lower()}"
         plan = self._plan(gname, settings)  # validates everything (sources on, enums) before sending
+        data_plan = [p for p in plan if p[0].key == "data"] if gname == "trigger.spi" else []
+        spi_dlen = group("trigger.spi").header(group("trigger.spi").field("dlength")) + "?"  # `:TRIGger:SPI:DLENgth?`, the spelling that was sent
+        if data_plan:
+            # The SPI data trigger was observed with the SPI type selected and DLENgth 8 only. Everything is judged BEFORE any write of this call: a dlength of the
+            # call, the unit's own DLENgth when the type is already SPI (read here), and the type selected by this call (its stored DLENgth was never read under
+            # another type, so the call must set dlength 8 itself). The unit's state is read again right before the data is sent.
+            plan = [p for p in plan if p[0].key != "data"]
+            dl_req = None
+            if settings and "dlength" in settings:
+                try:
+                    dl_req = int(float(settings["dlength"]))
+                except (TypeError, ValueError):
+                    dl_req = None
+                if dl_req != 8:
+                    self._require_verified("trigger.spi.data.other_state")
+            if dl_req != 8:
+                if want != cur:
+                    try:
+                        self._require_verified("trigger.spi.data.other_state")
+                    except NotAllowed as ex:
+                        raise NotAllowed(f"{ex} The call would select the SPI type without setting dlength 8, and the stored DLENgth was never read under another type: "
+                                         "select the type first (a call with `type` only), or give dlength 8 in this call. Nothing was sent.") from None
+                else:
+                    dl_pre = parse_int(self.query(spi_dlen))
+                    if dl_pre != 8:
+                        try:
+                            self._require_verified("trigger.spi.data.other_state")
+                        except NotAllowed as ex:
+                            raise NotAllowed(f"{ex} The unit reads DLENgth {dl_pre} before any write of this call. Nothing was sent.") from None
         if gname == "trigger.pulse" and settings and "tlower" in settings:
             # the lower limit was applied under limit INNer and GREATerthan, and under OUTer when the upper limit was set first
             # (15:22:06; at 13:57:04 it was accepted but NOT applied when it had not been), and never sent under LESSthan: judged on
@@ -192,6 +189,24 @@ class SurfaceMixin(GroupMixin):
         if sent_type and settings:
             anotes = anotes + [f"the trigger type was selected first ({want}): this unit answers -200 to a type's settings and changes nothing "
                                "unless that type is the selected type (observed 2026-12-09); the previous type was not restored"]
+        if data_plan:
+            cur_now = canon_reply(self.query(":TRIG:TYPE?"), TRIGGER_TYPES)
+            try:
+                dl_now = parse_int(self.query(spi_dlen)) if cur_now == "SPI" else None
+            except ValueError:
+                dl_now = None
+            if cur_now != "SPI" or dl_now != 8:
+                try:
+                    self._require_verified("trigger.spi.data.other_state")
+                except NotAllowed as ex:
+                    raise NotAllowed(f"{ex} The unit reads trigger type {cur_now}, DLENgth {dl_now} just before the data would be sent; the data was "
+                                     f"NOT sent. Already sent by this call: {'the trigger type, ' if sent_type else ''}"
+                                     f"{'the other settings' if plan else 'nothing else'}.") from None
+            a_, n_ = self._gapply(gname, data_plan, {"data": settings["data"]})
+            applied.update(a_)
+            anotes = anotes + n_ + ["data: sent as a list of eight 0/1/X values; the unit has no read-back for it (`:TRIGger:SPI:DATA?` gets no reply and "
+                                    "no error), so the value is NOT confirmed. Observed 2026-12-09: it fires on that value of the selected line (TTYPe) "
+                                    "and not on another"]
         out: dict[str, Any] = {"type": want, "mode": self.query(":TRIG:MODE?").strip(),
                                "status": self.trigger_status(), "settings": self._gread(gname)}
         notes = self._gcheck(gname, settings or {}, out["settings"]) + anotes
@@ -221,7 +236,9 @@ class SurfaceMixin(GroupMixin):
                                    **self._gread("decode.bus", n)}
             proto = bus.get("protocol")
             if bus["enabled"] and proto in DECODE_PROTOCOLS:
-                bus["settings"] = self._gread(f"decode.{proto.lower()}", n)
+                # the CAN signal type was read only on bus 1 with decode on
+                skip = {"signal"} if proto == "CAN" and (n != 1 or not out["enabled"]) else None
+                bus["settings"] = self._gread(f"decode.{proto.lower()}", n, skip=skip)
             out["buses"].append(bus)
         return out
 
@@ -336,9 +353,20 @@ class SurfaceMixin(GroupMixin):
         return st
 
     def decode_result(self, bus: int, max_chars: int = 4000) -> dict:
-        """The decoded frames of a bus. Asked for only while decode is on, the bus is on, it has a
-        protocol and every analog source of its protocol is a channel that is on (with decode off the unit answered an empty table,
-        `i2c,address,data;`, 2026-12-09 15:08:07: meaningless, so the tool reports decode as off instead)."""
+        """The decoded frames of a bus: the raw reply in `result` and, when it has the shape observed, the parsed records under a key named
+        for the protocol (`uart`, `iic`, `spi`, `lin`, `can`, `iis`, `manchester`, `sent`; see `decode_results.py` for each shape).
+
+        Asked for only in the state the result was observed in (2026-12-09, one unit, real frames): bus 1, decode on, the bus on, the
+        protocol UART (number format ASCii) or IIC, SPI, LIN, CAN, I2S, Manchester or SENT (HEX), every analog source of the protocol a
+        channel that is on, and the acquisition STOPPED (this method does not stop it). Each of those is read from the unit right before the
+        query. With decode off the unit answered an empty table, `i2c,address,data;` (2026-12-09 15:08:07): meaningless, so the tool reports
+        decode as off instead. For CAN the signal type (`CANH` or `CANL`) is read too and returned as `can_signal`.
+
+        CUT RESULTS: a frame that runs past the right edge of the screen is not returned whole. Where the evidence shows how that looks the
+        result carries `frame_cut_suspected` and a `warnings` entry for IIC only (the reply has no closing `;`; the cut reply was the address only).
+        For CAN, UART, SPI and I2S no cut reply was ever seen (the `1,0x7F` after a complete CAN record, returned as `trailing_text`, is not shown to
+        be a cut frame), and the LIN, Manchester and SENT replies end without a `;` even when complete: for those a cut result CANNOT be detected from
+        the reply, so put the whole frame on the screen (a slower timebase) before trusting a short result."""
         n = _bus(bus)
         self._require_verified("query.decode_result")
         if n != 1:
@@ -351,30 +379,50 @@ class SurfaceMixin(GroupMixin):
         proto = canon_reply(self.query(f":DEC:BUS{n}:PROT?"), DECODE_PROTOCOLS)
         if proto not in DECODE_PROTOCOLS:
             raise ScopeError(f"decode bus {n} has protocol {proto!r}")
-        if proto != "UART":
-            self._require_verified("query.decode_result.other_protocol")  # only UART was queried
+        if proto not in DECODE_RESULT_FORMATS:
+            self._require_verified("query.decode_result.other_protocol")  # FlexRay, CAN FD and MIL-STD-1553 were never queried
         fmt = canon_reply(self.query(f":DEC:BUS{n}:FORM?"), DECODE_FORMATS)
-        if fmt != "ASCii":
-            self._require_verified("query.decode_result.other_format")  # only ASCii was queried
+        if fmt != DECODE_RESULT_FORMATS.get(proto):
+            self._require_verified("query.decode_result.other_format")  # each protocol was queried in one number format only
         g = group(f"decode.{proto.lower()}")
         for f in g.fields:
             if f.kind == "s" and f.readable:
                 src = self.query(g.header(f, n) + "?").strip()
                 if src.upper().startswith("C") and not self._source_on(src):
                     raise NotAllowed(f"decode bus {n} reads {src} ({f.key}), which is off: switch it on first")
+        can_signal = None
+        if proto == "CAN":
+            can_signal = canon_reply(self.query(g.header(g.field("signal"), n) + "?"), ("CANH", "CANL"))
+            if can_signal not in ("CANH", "CANL"):
+                self._require_verified("query.decode_result.can_signal")
         if self.trigger_status().strip().lower() not in ("stop", "fstop"):
             # observed with the acquisition stopped only; this method does not stop it
             self._require_verified("query.decode_result.running")
         text = self.query(f":DEC:BUS{n}:RES?", timeout=10.0)
-        out: dict[str, Any] = {"bus": n, "protocol": proto, "result": text[:max_chars], "truncated": len(text) > max_chars,
+        out: dict[str, Any] = {"bus": n, "protocol": proto, "format": fmt, "result": text[:max_chars], "truncated": len(text) > max_chars,
                                "length": len(text)}
-        parsed = parse_uart_result(text) if len(text) <= max_chars else None
+        if can_signal is not None:
+            out["can_signal"] = can_signal
+        key, parser = PARSERS[proto] if proto in PARSERS else (proto.lower(), lambda _t: None)
+        parsed = parser(text) if len(text) <= max_chars else None
+        notes: list[str] = []
         if parsed is not None:
-            out["uart"] = parsed
+            out[key] = parsed
         else:
-            out["notes"] = ["`uart` is absent: the reply is not (or is too long to be checked as) the shape observed once, one unit, "
-                            "2026-12-09 (`uart,rx,rx_err;` and `uart,tx,tx_err;` blocks, one `<char>,;` record per character); "
-                            "the raw text is in `result`"]
+            notes.append(f"`{key}` is absent: the reply is not (or is too long to be checked as) a shape observed on one unit on 2026-12-09 "
+                         f"for {proto}; the raw text is in `result`")
+            if proto == "CAN" and can_wrong_signal_shape(text):
+                notes.append(f"this reply has the shape the unit gave on 2026-12-09 when the CAN signal type did not match the wire (id 0x000, length 0, no data, "
+                             f"ack `no`): the signal type reads {can_signal}; if the dominant level on the wire is the other one, set the signal type "
+                             "(CANH = dominant HIGH, CANL = dominant LOW) and read again. It is NOT returned as a decoded record")
+        warnings = cut_warnings(proto, text)
+        if warnings:
+            out["frame_cut_suspected"] = True
+            out["warnings"] = warnings
+        if proto in PROTOCOL_NOTES:
+            notes.append(PROTOCOL_NOTES[proto])
+        if notes:
+            out["notes"] = notes
         return out
 
 

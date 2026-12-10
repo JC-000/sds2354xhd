@@ -518,7 +518,12 @@ async def sds_trigger_config(
     The enum-like settings of the slope coupling, FlexRay, CAN FD and I2S triggers take only the values that were set and read back (baud values
     need their unit token: `5Mbps`, `10Mbps`, CAN FD nominal `100kbps` only). Only settings verified on this unit can be changed; the
     list-valued pattern input setter hung the instrument; the delay source setter takes the same list, was
-    never sent, and is denied by analogy. Neither is ever sent."""
+    never sent, and is denied by analogy. Neither is ever sent. SPI trigger `data` (2026-12-09, one unit): exactly THREE lists were sent and accepted, one value per bit in wire
+    order, comma separated: `1,0,1,0,0,1,0,1` (fired on MOSI 0xA5, not with `ttype` MISO), `1,1,1,1,1,1,1,1` (did not fire) and `X,X,X,X,X,X,X,X`
+    (accepted, not fire-tested). Any other list is refused with a message naming these three (there is no read-back, so nothing is generalised);
+    a list or a string such as `10100101` is converted to the comma list and then judged. Only with the SPI type selected and DLENgth 8: the tool refuses before any write when the call gives a dlength other than 8, selects the SPI type without dlength 8, or (type already SPI, no dlength in the call) the unit reads DLENgth other than 8; it reads the type and DLENgth again just before the data, and a refusal at that point says what the call already sent. There is no read-back (`DATA?` gets no reply and no
+    error): `applied` for `data` is null, and the value is not confirmed. A single value answered -200 and a number or hex string -224. The I2S trigger value was offset by one bit
+    from the decode's word and the SENT trigger did not fire on a signal that decodes: both open (docs/protocol-notes.md)."""
     return await _run(lambda s: s.trigger_config(type=type, settings=settings, frequency=frequency))
 
 
@@ -560,7 +565,10 @@ async def sds_decode(
     takes `19200` or `9600` and stop `2` or `1` (the values set). Baud values need their unit token for CAN (`100kbps`, `50kbps`), FlexRay
     (`10Mbps`, `5Mbps`) and CAN FD (`5Mbps`, `10Mbps`; nominal `100kbps` only): a bare number answered -224; LIN takes `19200` or `9600`.
     Enum-like values that were not set (SPI cstype other than CS/NCS, I2S annotate RIGHt and avariant RJ, SENT format SSERial/ESERial) are refused. The unit
-    quantises thresholds (0.41 reads back 4.17E-01). The decode RESULT is verified for UART on bus 1 only."""
+    quantises thresholds (0.41 reads back 4.17E-01). The decode RESULT is read by `sds_decode_result` (bus 1, the protocols and formats listed there). The CAN
+    `signal` setting (`CANH` = dominant level HIGH on the wire, the found value; `CANL` = dominant LOW) was set and read back on bus 1 (2026-12-09), with
+    decode and the bus on and CAN selected: with the wrong one the unit decodes a CAN frame as garbage of the same shape; RX, TX and differential
+    values answered -224 and are refused. The CAN trigger has no such setting."""
     return await _run(lambda s: s.decode_config(bus, enabled=enabled, protocol=protocol, format=format,
                                                 settings=settings, list_view=list_view,
                                                 decode_enabled=decode_enabled))
@@ -572,11 +580,21 @@ mcp.tool(annotations=SAFE_CHANGE)(sds_decode)
 
 @mcp.tool(annotations=ACTION)
 async def sds_decode_result(bus: Literal[1, 2], max_chars: int = Field(default=4000, ge=100, le=20000)) -> dict[str, Any]:
-    """The decoded frames of a bus, as text (cut at max_chars) and, for UART in the shape observed once (one unit, 2026-12-09),
-    `uart`: the rx and tx characters as lists plus their text; any other shape comes back raw with a note. Verified for bus 1,
-    protocol UART, number format ASCii and a STOPPED acquisition (this tool does not stop it): anything else is refused as
-    unverified. Also refused unless decode is on, the bus is on and every channel the protocol reads is on (with decode off the
-    unit answers an empty table, `i2c,address,data;`, 2026-12-09 15:08:07, which says nothing: the tool reports decode as off)."""
+    """The decoded frames of a bus: the raw reply in `result` (cut at max_chars) and, when it has the shape observed, the parsed records under a
+    key named for the protocol (`uart`, `iic`, `spi`, `lin`, `can`, `iis`, `manchester`, `sent`); any other shape comes back raw with a note.
+    Verified on one unit (2026-12-09, real frames from an ESP32) for bus 1, decode on, the bus on, that protocol selected, and a STOPPED
+    acquisition (this tool does not stop it), in these number formats: UART in ASCii (an error shows as `Parity Err`), IIC, SPI, LIN, CAN, I2S,
+    Manchester and SENT in HEX. Anything else (bus 2, other formats, FlexRay, CAN FD, MIL-STD-1553, a running acquisition) is refused as
+    unverified, and so is a state with decode, the bus or a source channel off (with decode off the unit answers an empty table, `i2c,address,data;`,
+    2026-12-09 15:08:07, which says nothing: the tool reports decode as off). CAN: the signal type (`CANH` or `CANL`) is read and returned as
+    `can_signal`; with the wrong one the unit returns garbage of the same shape: a reply with that shape (id 0x000, length 0, no data, ack `no`), or whose length does not match its data, is returned raw with a note, not as a record. Fields whose meaning was not worked out come back by position
+    (`unexplained_fields` of a CAN record; the text after a CAN record, `trailing_text`), never named by a guess; the LIN `parity`, SENT `sync` columns keep their header names with the text seen and an unknown meaning.
+
+    TRUNCATION: the whole frame must be inside the acquired screen. A frame running past the right edge comes back cut: where the evidence shows
+    how that looks the result has `frame_cut_suspected: true` and a `warnings` entry (IIC only: no closing `;`, the cut reply was the address only).
+    It CANNOT be detected from the reply for CAN (the `1,0x7F` after a complete record is not shown to be a cut frame), UART, SPI and I2S (no cut reply was seen) or LIN,
+    Manchester and SENT (their complete replies end without `;`): for those, put the whole frame on the screen (a slower timebase) before trusting
+    a short result (the IIC frame came back cut at 500 us/div and whole at 1 ms/div)."""
     return await _run(lambda s: s.decode_result(bus, max_chars=max_chars))
 
 

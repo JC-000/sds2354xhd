@@ -110,11 +110,12 @@ CMDS: dict[str, tuple[str, str]] = {
     "query.search_event.running": ("unverified", ":SEARch:EVENt? with the acquisition running: never sent (the guide defines it with the acquisition stopped)"),
     "query.history_frame": ("verified", ":HISTory:FRAMe? answered an integer with history on and the acquisition stopped"),
     "query.history_time": ("verified", ":HISTory:TIME? answered `HH: MM: SS. uuuuuu` WITH spaces after the colons; the driver strips them"),
-    "query.decode_result": ("verified", ":DECode:BUS1:RESult? (one unit, 2026-12-09 13:06): UART on bus 1, format ASCii, 9600 baud, source C1, decode ON, bus ON, acquisition stopped, a real signal sending \"SDS2\"; answered `uart,rx,rx_err;` and `uart,tx,tx_err;` blocks with one `<char>,;` record per character. The code allows exactly that state (see the query.decode_result.* rows)"),
+    "query.decode_result": ("verified", ":DECode:BUS1:RESult? (one unit, 2026-12-09, real frames from an ESP32, decode ON, bus 1 ON, that protocol selected, the acquisition stopped, every source channel on): UART in ASCii (13:06 \"SDS2\" at 9600 baud, and 16:18-16:25 \"Ab#7\" at 19200 8E1, with `Parity Err` once under parity ODD); IIC, SPI, LIN, CAN in HEX (16:18-16:25); I2S (IIS), Manchester (MANChester) and SENT in HEX (16:27-16:38). Each answered a `<protocol>,...;` header line and the records parsed in decode_results.py. The code checks exactly this state: those protocol and format pairs, decode and the bus on, the protocol selected, the source channels on, the CAN signal type read, the trigger status stop or fstop (every read followed `:TRIG:STOP`); it does not check settings that were in force and shape the reply (IIC RWBit, SENT LENGth, Manchester STARt and BITorder), and FStop was never the status of an observation (see the query.decode_result.* rows)"),
     "query.decode_result.other_bus": ("unverified", ":DECode:BUS2:RESult?: never sent"),
-    "query.decode_result.other_protocol": ("unverified", ":DECode:BUS<n>:RESult? for a protocol other than UART: never sent"),
-    "query.decode_result.other_format": ("unverified", ":DECode:BUS<n>:RESult? with a number format other than ASCii: never sent"),
-    "query.decode_result.running": ("unverified", ":DECode:BUS<n>:RESult? with the acquisition running: never sent (the observed query was made with it stopped)"),
+    "query.decode_result.other_protocol": ("unverified", ":DECode:BUS<n>:RESult? for FlexRay, CAN FD or MIL-STD-1553: never sent (not tried: no frame could be generated with confidence)"),
+    "query.decode_result.other_format": ("unverified", ":DECode:BUS<n>:RESult? with a number format other than the one seen for the protocol: never sent (UART only in ASCii; IIC, SPI, LIN, CAN, I2S, Manchester and SENT only in HEX; IIC also answered with DECimal and ASCii, but only the cut address `160(W) A` and `0xA0(W) A`, no complete frame)"),
+    "query.decode_result.running": ("unverified", ":DECode:BUS<n>:RESult? with the acquisition running: never sent (the observed queries were made with it stopped)"),
+    "query.decode_result.can_signal": ("unverified", ":DECode:BUS<n>:RESult? for CAN with a signal type other than CANH or CANL: never seen (the unit accepted only those two)"),
 }
 
 NOTES: dict[tuple[str, str], str] = {
@@ -471,7 +472,7 @@ _sweep("trigger.iic", {"alength", "sdasource"}, "verified (one unit, 2026-12-09 
 _sweep("trigger.spi", {"cssource", "misosource", "mosisource", "ncssource"},
        "verified (one unit, 2026-12-09 15:13:01-15:13:14, SPI selected): C1 and C2 on misosource, C1 on the others and the found C3/C4 restored once the channel "
        "was switched ON; the tool requires the channel to be on (an off channel answered -200 on cssource and mosisource, and was accepted but "
-       "not applied on ncssource). Other channels that are on by extension. `data` stays unverified (15:13:04 `DATA X` answered -200)")
+       "not applied on ncssource). Other channels that are on by extension. `data` has its own row")
 _sweep("trigger.uart", {"txsource"}, "verified (one unit, 2026-12-09 15:13:05, UART selected): C1 and C2 (other channels that are on by extension)")
 _sweep("trigger.can", {"idlength"}, "verified, both values (one unit, 2026-12-09 15:13:06, CAN selected): 29BITS and 11BITS")
 
@@ -784,6 +785,39 @@ NOTES[("dvm", "alarm")] = "verified ON and OFF with the DVM on (one unit, 2026-1
 NOTES[("dvm", "arange")] = "verified ON and OFF with the DVM on (one unit, 2026-12-09 15:16:00; the status read `Ready` once)"
 NOTES[("dvm", "hold")] = "verified ON and OFF with the DVM on (one unit, 2026-12-09 15:16:01)"
 NOTES[("counter", "statistics")] = "verified ON and OFF (one unit, 2026-12-09 15:16:19)"
+
+
+# --- serial decode results, CAN signal type and the SPI data trigger (live decode runs, 2026-12-09 16:18-16:38, one unit, real frames from an ESP32)
+# The decode result reads that were seen, as protocol (canonical spelling of the driver) -> the number format it was read in. Bus 1, decode ON,
+# bus ON, that protocol selected, every source channel on, the acquisition stopped: the code allows no other state (query.decode_result.* rows).
+DECODE_RESULT_FORMATS: dict[str, str] = {"UART": "ASCii", "IIC": "HEX", "SPI": "HEX", "LIN": "HEX", "CAN": "HEX", "IIS": "HEX",
+                                         "MANChester": "HEX", "SENT": "HEX"}
+
+# CAN signal type (`:DECode:BUS1:CAN:SIGNal`, 16:27-16:38, decode ON, bus 1 ON, CAN selected): CANH was the found value; CANH and CANL were each
+# set and read back equal; RX, TX, DIFFerential, DIFF, TXRX and CAN_L answered -224 (unit alive). CANH decoded a dominant-HIGH frame, CANL a
+# dominant-LOW frame; the wrong one gave a garbage result. Bus 1 only (VERIFIED_INDEX decode.can).
+VERIFIED["decode.can"].add("signal")
+_observed("decode.can", "signal", "CANH", "CANL")
+NOTES[("decode.can", "signal")] = ("verified, CANH and CANL (one unit, 2026-12-09 16:27-16:38, decode ON, bus 1 ON, CAN selected, each read back equal; RX, TX, "
+                                   "DIFFerential, DIFF, TXRX and CAN_L answered -224). CANH = dominant HIGH on the wire (the found value), CANL = dominant LOW: "
+                                   "with the wrong one the same frame decoded as garbage. BUS 1 ONLY. The CAN TRIGGER has no such setting (`:TRIGger:CAN:SIGNal` is an "
+                                   "undefined header)")
+
+# SPI data trigger (`:TRIGger:SPI:DATA`, 16:27-16:38, trigger type SPI selected, DLENgth 8, TTYPe MOSI/MISO, 10 kbit/s mode 0 MSB first, MOSI 0xA5):
+# the unit takes one 0, 1 or X per bit, comma separated, in wire order (MSB first for 0xA5). Exactly three lists were accepted (the probe log): `1,0,1,0,0,1,0,1`
+# (fired on MOSI 0xA5, not with TTYPe MISO), `1,1,1,1,1,1,1,1` (did not fire) and `X,X,X,X,X,X,X,X` (accepted, not fire-tested). Refused by the unit: `1`, `X`,
+# `0,1`, `1,1`, `1,X` (-200), `10100101`, `165`, `0xA5`, `A5`, `7,1`, `8,1`, `2,0` (-224). There is no read-back (`DATA?` gets no reply and no error), so a numeric or
+# per-bit range cannot be extended from it (the same rule as the mask margins): ONLY these three lists are sent; the owner widens it from a live run.
+VERIFIED["trigger.spi"].add("data")
+CMDS["trigger.spi.data.other_state"] = ("unverified", ":TRIGger:SPI:DATA with the trigger type not SPI, or DLENgth not 8, read before any write of the call and again just before the "
+                                        "data is sent (and a dlength of the same call other than 8, or a type selected in the same call without dlength 8): never sent (the three "
+                                        "lists were observed with the SPI type selected and DLENgth 8; with another type every setter of the type answered -200)")
+BIT_LISTS_OBSERVED: dict[tuple[str, str], tuple[str, ...]] = {("trigger.spi", "data"): ("1,0,1,0,0,1,0,1", "1,1,1,1,1,1,1,1", "X,X,X,X,X,X,X,X")}
+NOTES[("trigger.spi", "data")] = ("verified for exactly three lists, each sent as comma separated values in wire order: `1,0,1,0,0,1,0,1`, `1,1,1,1,1,1,1,1` and `X,X,X,X,X,X,X,X`, with the "
+                                  "trigger type SPI selected and DLENgth 8 (one unit, 2026-12-09 16:27-16:38): the first fired on MOSI 0xA5 and not on TTYPe MISO, the second did not "
+                                  "fire, the third was accepted (not fire-tested). Any other list is refused (the unit refused a single value, `0,1`, `1,1`, `1,X`, and the forms "
+                                  "`10100101`, `165`, `0xA5`, `A5`, `7,1`, `8,1`, `2,0`; no other length was accepted). There is NO read-back (`DATA?` gets no reply and no "
+                                  "error), so `applied` is None. Gate: the tool refuses before any write when the call gives a dlength other than 8, selects the SPI type without dlength 8, or (type already SPI, no dlength in the call) the unit reads DLENgth other than 8; it reads the type and DLENgth again just before the data, and a refusal at that point says what the call already sent")
 
 
 if __name__ == "__main__":

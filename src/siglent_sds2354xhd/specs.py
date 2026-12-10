@@ -197,7 +197,7 @@ SPECS: dict[str, tuple[str, tuple[tuple[str, str, str, str, str], ...]]] = {
         ('cssource', 'CSSource', 's', '', ''),
         ('csthreshold', 'CSThreshold', 'f', '', ''),
         ('cstype', 'CSTYpe', 't', '', ''),
-        ('data', 'DATA', 'e', '0|1|X', 'w'),
+        ('data', 'DATA', 'bits', '', 'w'),
         ('dlength', 'DLENgth', 'i', '', ''),
         ('latchedge', 'LATChedge', 'e', 'RISing|FALLing', ''),
         ('misosource', 'MISOSource', 's', '', ''),
@@ -329,6 +329,7 @@ SPECS: dict[str, tuple[str, tuple[tuple[str, str, str, str, str], ...]]] = {
     )),
     'decode.can': ('DECode:BUS{n}:CAN', (
         ('baud', 'BAUD', 't', '', ''),
+        ('signal', 'SIGNal', 'e', 'CANH|CANL', ''),
         ('source', 'SOURce', 's', '', ''),
         ('threshold', 'THReshold', 'f', '', ''),
     )),

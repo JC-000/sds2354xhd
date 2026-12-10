@@ -589,7 +589,7 @@ allows only what was observed and refuses the rest as unverified (named in each 
   `1.65` then read back rx 1.65, tx 1.65. With the acquisition stopped, `:DEC:BUS1:RES?` (13:06:02) answered
   `uart,rx,rx_err;\nS,;\nD,;\nS,;\n2,;\nuart,tx,tx_err;\nS,;\nD,;\nS,;\n2,;` (63 characters, the line feeds inside the reply). Marked:
   `decode.uart` `rxthreshold` and `txthreshold` (bus 1 only, as the table already limits that group); `query.decode_result` for bus 1, UART, number
-  format ASCii and a stopped acquisition (rows `query.decode_result.other_bus|other_protocol|other_format|running` refuse the rest). `sds_decode_result` keeps the
+  format ASCii and a stopped acquisition (rows `query.decode_result.other_bus|other_protocol|other_format|running` refuse the rest; widened to the other protocols on 2026-12-09 16:18-16:38, see "The 2026-12-09 serial decode runs"). `sds_decode_result` keeps the
   raw text and adds `uart` (the rx and tx characters as lists, and their text) only when the reply has exactly that shape; anything else is returned raw with a
   note. Not sent: the results of other protocols, bus 2, the result with decode or the bus OFF (the tool still refuses it).
 - **Cursor setters (13:22:40, `MANual,X`).** `:CURSor OFF` (13:22:40.384) read OFF; `:CURSor ON` (13:22:40.702) read ON and the mode still read `MANual,X`;
@@ -1283,10 +1283,71 @@ Each setter is sent only in the state it was observed in, read by the driver imm
 - Filter frequencies: `HFRequency` under BPASs (15:31:42-43), `LFRequency` under LPASs (15:31:16-17); `HFRequency?` answers under BPASs and BREJect only, `LFRequency?` under all four types.
 - Math functions 2-4: operation ADD written while the operation read ADD (15:31:44-49).
 - Pattern and delay per-channel levels: channel C1 only (15:13:35, 15:44:24).
+- Decode result reads (2026-12-09 16:18-16:38): bus 1, decode ON, bus ON, the protocol selected, every source channel on, the acquisition stopped, and the number format seen for that protocol (UART ASCii; IIC, SPI, LIN, CAN, I2S, Manchester, SENT HEX). CAN: the signal type read just before (CANH or CANL).
+- CAN signal type setter: decode ON, bus 1 ON, CAN selected (16:27-16:38). SPI data trigger: the SPI type selected and DLENgth 8 (judged before any write, and type and DLENgth read again just before the data); only the three lists `1,0,1,0,0,1,0,1`, `1,1,1,1,1,1,1,1`, `X,X,X,X,X,X,X,X`.
 - Mask creation: margins 0.50,0.50 only. The command has no read-back (no query shows the mask; the counts moved only after operate ON), so no numeric range can be extended from it.
 
 ### Not reached by any of the five runs
 
-Reference scale, position and label setters; advanced-measurement `source2` and other item types; the search count in modes other than EDGE; decode results for protocols other than UART and for bus 2; `FFT:LOAD`
+Reference scale, position and label setters; advanced-measurement `source2` and other item types; the search count in modes other than EDGE; decode results for FlexRay, CAN FD and MIL-STD-1553 and for bus 2 (the other protocols were read on 2026-12-09 16:18-16:38, see "The 2026-12-09 serial decode runs"); `FFT:LOAD`
 and `FFT:RESET`; operation-specific math fields (`diff_dx`, `eres_bits`, `average_num`, `integrate_gate`, `integrate_offset`, `interpolate_coef`, `maxhold_sweeps`, `minhold_sweeps`); display `hidemenu`; memory depths above
 10M; `:TRIGger:PATTern:INPut` and `:TRIGger:DELay:SOURce` (denied, never sent).
+
+
+## The 2026-12-09 serial decode runs (two runs, 16:18 to 16:38, one unit)
+
+Real frames from an ESP32 (MicroPython) on the four probes, a few hundred probe items per run; each result was read with the acquisition stopped
+(`:TRIG:STOP`, the query, `:TRIG:RUN`), decode ON, bus 1 ON, the protocol selected, the frame start as an EDGE trigger. Nothing hung. This section is what
+`decode_results.py`, the `query.decode_result` rows, `decode.can` `signal` and `trigger.spi` `data` rest on.
+
+### Result replies (verbatim, the line feeds inside the reply written as `\n`)
+
+| Protocol (format) | Reply | Notes |
+|---|---|---|
+| UART (ASCii), 19200 8E1, "Ab#7" | `uart,rx,rx_err;\nA,;\nb,;\n#,;\n7,;\nuart,tx,tx_err;\nA,;\nb,;\n#,;\n7,;` | Both blocks repeat the data with rx and tx on the same channel. With parity ODD against the even signal each record read `A,Parity Err;` (rx and tx). Earlier, 9600 8N1 "SDS2": same shape |
+| IIC (HEX), 10 kbit/s, 0xA0 (write) 0x12 0x34 | `i2c,address,data;\n0xA0(W) A,0x12 A 0x34 A ;` | At 1 ms/div. Format DECimal and ASCii were read only on the cut frame (below): `160(W) A`, `0xA0(W) A` |
+| SPI (HEX), MOSI 0xA5 0x3C, MISO 0x5A 0xC3 | `spi,miso;\n0x5A;\n0xC3;\nspi,mosi;\n0xA5;\n0x3C;` | MISO block first. Read twice, same text |
+| LIN (HEX), PID 0x50, data 0x11 0x22, checksum 0xCC | `lin,sync,id,parity,data,checksum;\n0x55,0x10,1,0x11 0x22,0xCC` | No closing `;`. The `parity` column read `1` (the PID's parity bit P0 is 1; what the column means was not established, no error frame was made) |
+| CAN (HEX), id 0x123, DLC 2, A5 5A, CRC 0x495C | `can,id,length,data,crc,ack;\n0x123,0,,0,0x02,0xA5 0x5A,0x495C,1,yes;\n1,0x7F` | Nine fields in a row, five in the header. The trailing `1,0x7F` (no `;`) came after the complete record both at 1 ms/div (frames every 50 ms, a 10 ms screen) and at 500 us/div: what it is was not established (it is not shown to be the next frame or a cut frame) |
+| I2S (HEX), words 0xA5C3 (WS low) and 0x3C5A (WS high) | `i2s,type,data;\nRight CH,0x3C5A;\nLeft CH,0xA5C3;\n...` (12 lines in all, same alternation) | With LCH LOW the WS-low word is labelled `Left CH`; the capture began at a WS rising edge, so the first line is the WS-high word |
+| Manchester (HEX), words 0xB4 0x69, BITorder MSB | `manchester,header,data,trailer,error;\nB4,69,` | BITorder LSB gave `2D,96,` (bit-reversed). A frame with a leading `1` bit before 0xA5 0x3C gave `4B,79,` (LSB) and `D2,9E,` (MSB): the leading bit is counted as data. Trailing comma, no `;`, the header/data/trailer/error columns are not separated (header and trailer sizes at their found values 0). `STARt 2` gave `err,err,` |
+| SENT (HEX), status 0x2, data 1 2 3 4 5 A, CRC 7 | `sent,sync,state,id,data,crc,pause;\n0000,0010,,1 2 3 4 5 A,7` | LENGth 8. With LENGth 6: `0000,0010,,1 2 3 4,5` (the fifth nibble taken as the CRC): LENGth counts all nibbles after the calibration pulse. Five fields, no `pause` value, no `;`. `sync` read `0000` (not understood) |
+
+The CAN decode reads the signal type `:DECode:BUS1:CAN:SIGNal` (header `SIGNal`, not `SIGType`): `CANH` was the found value and decoded a frame whose dominant level is
+HIGH on the wire; the same frame with the dominant level LOW decoded as garbage of the same shape (`can,id,length,data,crc,ack;\n0x000,0,,0,0x00,,0x76E7,1,no;\n0`), and
+decoded correctly with `SIGNal CANL`. `CANH` and `CANL` were accepted and read back; `RX`, `TX`, `DIFFerential`, `DIFF`, `TXRX` and `CAN_L` answered -224 (unit alive);
+`SIGType`, `STYPe`, `TYPE`, `POLarity`, `LEVel`, `DOMinant` under `DEC:BUS1:CAN:` and `TRIG:CAN:SIGType`, `STYPe`, `SIGNal` were undefined headers (-113). The CAN
+trigger fired on both polarities and has no such setting. `ack` `no` was seen only on garbage replies: with the wrong signal type (`0x000,0,,0,0x00,,0x76E7,1,no;`) and once, at 16:32:18, with `CANL` set on the dominant-low wire (the same setting decoded the frame correctly at 16:32:27), the cause not established: `can,id,length,data,crc,ack;\n0x15555555,,1,0,0x0A,0xAA 0xAA 0xAA 0xAA 0xAA 0xAA 0xAA 0xAA 0xAA 0xAA,0x5555,0,no;\n0`. The driver returns such replies raw.
+
+### Truncation
+
+At 500 us/div the IIC frame came back as `i2c,address,data;\n0xA0(W) A` (the address only: no comma, no data, no `;`); at 1 ms/div the whole frame came back. Rule seen: the whole
+frame must be inside the acquired screen. The report that came with the observation said the frame started at the trigger point (centre) with 3.5 ms to the right edge and the
+frame took 3.3 ms; those two numbers do not by themselves explain the cut (the frame length was computed, not measured), so the cause of the cut is stated here as "the frame
+ran past the edge, as judged by the observer", not as an arithmetic fact. How a cut shows in a reply is known for ONE case: IIC (no closing `;`). For CAN, UART, SPI and I2S no cut reply was seen (the CAN `1,0x7F` is not shown to be one), and complete LIN, Manchester and SENT replies already end without `;`: a cut result cannot be
+detected from the reply for them, and the tool says so.
+
+### SPI data trigger
+
+`:TRIGger:SPI:DATA` takes a list of one value per bit, DLENgth values, comma separated, wire order (MSB first for 0xA5): `1,0,1,0,0,1,0,1` was accepted and fired on MOSI 0xA5
+(TTYPe MOSI; not with TTYPe MISO); `1,1,1,1,1,1,1,1` did not fire; `X,X,X,X,X,X,X,X` was accepted. With the type SPI selected and DLENgth 8 `1`, `0,1`, `1,1`, `1,X` and
+`X` answered -200 (the lone `X` was sent once, DLENgth not recorded) and `10100101`, `165`, `0xA5`, `A5`, `7,1`, `8,1`, `2,0` answered -224. `DATA?` gets no reply and no error, so the value cannot be read back. Exactly three lists were accepted
+(`1,0,1,0,0,1,0,1`, `1,1,1,1,1,1,1,1`, `X,X,X,X,X,X,X,X`; no other length was accepted); the driver sends those three only, because there is no read-back to extend them from. The driver's earlier single-value enum (`0|1|X`) was wrong. Serial trigger results of the same runs (fires on the matching value or condition and does
+not fire on another): IIC (START; 7-bit address 80 write vs 81), SPI (see above), UART (data 98 vs 99), LIN (break; ID 16 vs 17), CAN (ID 291 vs 292), I2S (a value, see below).
+
+### Open observations (not explained, not resolved)
+
+- **I2S trigger value offset by one bit.** The I2S trigger did not fire on the decode's words (0xA5C3 = 42435, 0x3C5A = 15450) with CHANnel LEFT or RIGHT and COMPare EQUal.
+  It fired with CHANnel RIGHT on 19334 (0x4B86, the WS-low word 0xA5C3 shifted left by one bit with the next bit 0) and not on 19335; a GREaterthan bisection put the word between 19000
+  and 19500. With CHANnel LEFT 19334 and 30900 (0x78B4, the 0x3C5A word shifted the same way) did not fire; AVARiant LJ with the unshifted words did not fire either. So the
+  trigger reads the word one clock later than the decode does (as if the one-bit delay were counted twice) and its Right/Left labelling is swapped relative to the decode's. RJ and the DLENgth, LCH and
+  LATChedge variants were not tried. The cause is open; the mechanism (fires on a matching value, not on another) works. The tool does not correct the value.
+- **SENT trigger did not fire** on a signal that decodes (LENGth 8, CRC correct): status `Ready` after 4 s and 6 s with source C1, threshold 1.65 and 1.2, and with source C2 (no signal).
+  The SENT trigger has only `SOURce` and `THReshold` (`TRIG:SENT:CLOCk`, `TOLerance`, `FORMat`, `LENGth` and `CONDition` are undefined headers). Possible causes (untested): the trigger takes its
+  tick time from somewhere that was not set, or needs the pause pulse or another frame length. Open.
+- **CAN FD, FlexRay and MIL-STD-1553 were not tried** (no frame could be generated with confidence: CAN FD needs the bit-rate switch and the FD CRC, FlexRay a segmented frame with CRC-11 and CRC-24,
+  1553 a 1 Mbit/s Manchester word at +-1 V). Their results stay refused (`query.decode_result.other_protocol`). There is no Manchester trigger type in the driver (not tried).
+- **Not explained in the CAN row**: fields 2, 3, 4 and 8 of a record (read `0`, empty, `0` and `1`); the observer's guesses (remote-frame bit, extended-id bit, a CRC-ok flag) are not evidence and are not used.
+- **Not explained elsewhere**: the LIN `parity` column (above), the SENT `sync` field `0000`, the Manchester STARt and IBITs settings (`STARt 0` is not applied and reads 1; `STARt 2` gave `err,err,`; DSIZe 2 changed nothing).
+  A bad SENT CRC, a bad LIN checksum or parity, a NACK or a read transaction on IIC, and IIC with other number formats were never decoded.
+- The status after a change that stops a trigger from firing stays `Trig'd` for up to about a second; the verdicts above were read 4 s or more after the change.

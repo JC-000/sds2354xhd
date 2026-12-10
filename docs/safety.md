@@ -263,7 +263,7 @@ self-calibration status query `:SYSTem:SELFCal?` were never exercised on this un
   that can only come after some writes says exactly what was already written. The states: decode ON and that bus ON for decode protocol, format and
   settings; search ON for the search mode and its settings; counter ON in mode TOTalizer for the totalizer fields and the bare reset; measurement OFF for
   the measurement-setup rows; strategy MANual for base and top; filter type LPASs for `LFRequency` and BPASs for `HFRequency`; operation already ADD for
-  the F2-F4 operation write; channel C1 for pattern and delay levels. docs/protocol-notes.md, "States the setters were observed in", lists the evidence.
+  the F2-F4 operation write; channel C1 for pattern and delay levels; the SPI type selected and DLENgth 8 for the SPI data trigger (read before any write and again before the data; three lists only); decode ON, bus 1 ON and CAN selected for the CAN signal type. docs/protocol-notes.md, "States the setters were observed in", lists the evidence.
 - **Second event (measured):** setting a 20-value X/L/H list, `:TRIGger:PATTern:INPut`, on a unit with four
   channels and no logic probe was followed by USB bulk-OUT write timeouts on every later command for a long period,
   while the front panel stayed responsive (see docs/protocol-notes.md; not a confirmed total hang). Only `:TRIGger:PATTern:INPut` was sent in that event;
@@ -286,7 +286,7 @@ self-calibration status query `:SYSTem:SELFCal?` were never exercised on this un
   on, mode, item on, source channel on) still apply once verified; the cursor guard applies whether verified or not.
   A verified row gates a whole query or setter, so where only part of it was observed the code allows exactly the observed part and
   refuses the rest through further unverified rows (docs/surface-status.md, "Command" table, the `.other_*`, `.running`, `.when_off`
-  rows), with nothing sent: for example the decode result is allowed for bus 1, UART, ASCii and a stopped acquisition only.
+  rows), with nothing sent: for example the decode result is allowed for bus 1, the protocols and number formats read on 2026-12-09 (UART in ASCii; IIC, SPI, LIN, CAN, I2S, Manchester and SENT in HEX) and a stopped acquisition only; a result cut by the screen edge is flagged only where the evidence shows how it looks (IIC only).
 - **USB write timeouts are a hang.** A bulk-OUT write timeout (the second hang class) latches the driver at once and the
   server after two in a row, including failures inside the session sync; the message says to check whether the display
   is frozen and to power-cycle. Cleared by `sds_health_check` once the scope answers.

@@ -112,7 +112,30 @@ _GENERIC, _OPTIONS = _load_generic()
 _GENERIC[(("FUNCTION", "1"), ("FILTER", ""), ("LFREQUENCY", ""))] = (["FUNCtion1", "FILTer", "LFRequency"], "2.50E+07")
 _GENERIC[(("FUNCTION", "1"), ("FILTER", ""), ("HFREQUENCY", ""))] = (["FUNCtion1", "FILTer", "HFRequency"], "1.00E+08")
 _GENERIC[(("FUNCTION", "1"), ("FFT", ""), ("AUTOSET", ""))] = (["FUNCtion1", "FFT", "AUToset"], "NORMal")
+# observed 2026-12-09 16:27-16:38 (CAN selected, decode ON): `:DECode:BUS1:CAN:SIGNal?` answers CANH (the found value); CANH and CANL are accepted
+# (the options come from the spec table, anything else answers -224)
+_GENERIC[(("DECODE", ""), ("BUS", "1"), ("CAN", ""), ("SIGNAL", ""))] = (["DECode", "BUS1", "CAN", "SIGNal"], "CANH")
 _OPTIONS[("DECODE", "LIST")] = ("OFF", "D1", "D2")  # the list view reads back `D1` (observed 2026-12-09 13:38:34), not just ON/OFF
+
+
+# The decode result replies observed on 2026-12-09 (real frames from an ESP32, bus 1, decode ON, acquisition stopped), verbatim (the I2S entry is the first four of the twelve lines observed); the key is the
+# upper-cased protocol the unit reports. `can_wrong_signal`: the same CAN frame read with the wrong signal type (garbage of the same shape).
+# `iic_cut`: the IIC frame running past the right edge of the screen (the address only, no comma, no `;`).
+OBSERVED_RESULTS = {
+    "UART": "uart,rx,rx_err;\nS,;\nD,;\nS,;\n2,;\nuart,tx,tx_err;\nS,;\nD,;\nS,;\n2,;",
+    "IIC": "i2c,address,data;\n0xA0(W) A,0x12 A 0x34 A ;",
+    "SPI": "spi,miso;\n0x5A;\n0xC3;\nspi,mosi;\n0xA5;\n0x3C;",
+    "LIN": "lin,sync,id,parity,data,checksum;\n0x55,0x10,1,0x11 0x22,0xCC",
+    "CAN": "can,id,length,data,crc,ack;\n0x123,0,,0,0x02,0xA5 0x5A,0x495C,1,yes;\n1,0x7F",
+    "IIS": "i2s,type,data;\nRight CH,0x3C5A;\nLeft CH,0xA5C3;\nRight CH,0x3C5A;\nLeft CH,0xA5C3;",
+    "MANCHESTER": "manchester,header,data,trailer,error;\nB4,69,",
+    "SENT": "sent,sync,state,id,data,crc,pause;\n0000,0010,,1 2 3 4 5 A,7",
+}
+OBSERVED_RESULT_VARIANTS = {
+    "iic_cut": "i2c,address,data;\n0xA0(W) A",
+    "can_wrong_signal": "can,id,length,data,crc,ack;\n0x000,0,,0,0x00,,0x76E7,1,no;\n0",
+    "uart_parity_err": "uart,rx,rx_err;\nA,Parity Err;\nb,Parity Err;\n#,Parity Err;\n7,Parity Err;\nuart,tx,tx_err;\nA,Parity Err;\nb,Parity Err;\n#,Parity Err;\n7,Parity Err;",
+}
 
 
 def _f(v: float) -> str:
@@ -304,6 +327,13 @@ class FakeScope(Transport):
         self.wave_output = False
         self.generic: dict[tuple, str] = {}  # values written to queries that only the defaults fixture knows
         self.levels: dict[str, float] = {}  # source,level style settings (PATTern/DELay LEVel)
+        # decode result model: the reply text per upper-cased protocol (tests can replace an entry), `iic_cut` returns the cut IIC reply, and the CAN
+        # result is the garbage reply unless the unit's CAN signal type equals `can_dominant` (the wire: CANH = dominant HIGH, observed)
+        self.decode_results: dict[str, str] = dict(OBSERVED_RESULTS)
+        self.iic_cut = False
+        self.can_dominant = "CANH"
+        self.spi_data: list[str] | None = None  # the last accepted `:TRIGger:SPI:DATA` list
+        self.spi_data_sent: list[str] = []      # every argument text received by `:TRIGger:SPI:DATA`, accepted or not
 
     def now(self) -> float:
         return self._vt
@@ -704,6 +734,12 @@ class FakeScope(Transport):
         TIME? gets no reply and -200) and the one-off commands of the surface tools."""
         n = tuple(a for a, _ in _norm(mnemonics))
         digits = [d for _, d in _norm(mnemonics)]
+        up = [m.upper() for m in mnemonics]
+        if len(up) == 4 and up[0].startswith("DEC") and up[2] == "CAN" and up[3] == "SIGN" or \
+                len(up) == 3 and up[0].startswith("TRIG") and up[1] == "SPI" and up[2] == "DLEN":
+            # TEST FIXTURE, NOT OBSERVED: these short forms were never sent; the rule keeps the driver on the logged long forms (the decode subsystem did
+            # answer `DEC:BUS1:SPI:DLEN?`)
+            return self._undefined(command, is_query)
         if is_query and len(n) == 4 and n[0].startswith("MEAS") \
                 and n[1].startswith("ADV") and re.fullmatch(r"P", n[2]) and n[3].startswith(("VAL", "STAT", "SHI")):
             k = digits[2]
@@ -754,10 +790,34 @@ class FakeScope(Transport):
             if not self._on("DECode") or not self._on(f"DECode:BUS{digits[1]}"):
                 # observed 2026-12-09 15:08:07 (decode OFF): an empty table, `i2c,address,data;`, no hang
                 return b"i2c,address,data;\n"
-            if self._gq(f":DECode:BUS{digits[1]}:PROTocol?").upper().startswith("UART"):
-                # observed 2026-12-09 13:06 (UART, bus 1, "SDS2" at 9600 baud): both channels, one `<char>,;` record per character
-                return (b"uart,rx,rx_err;\nS,;\nD,;\nS,;\n2,;\nuart,tx,tx_err;\nS,;\nD,;\nS,;\n2,;\n")
-            return b"\n"
+            proto = self._gq(f":DECode:BUS{digits[1]}:PROTocol?").upper()
+            text = self.decode_results.get(proto)
+            if text is None:
+                return b"\n"
+            if proto == "IIC" and self.iic_cut:
+                text = OBSERVED_RESULT_VARIANTS["iic_cut"]
+            if proto == "CAN" and self._gq(f":DECode:BUS{digits[1]}:CAN:SIGNal?").upper() != self.can_dominant:
+                text = OBSERVED_RESULT_VARIANTS["can_wrong_signal"]
+            return text.encode() + b"\n"
+        if len(n) == 3 and n[0].startswith("TRIG") and n[1] == "SPI" and n[2] == "DATA":
+            # observed 2026-12-09 16:27-16:38 (type SPI, DLENgth 8): DATA? gets no reply and no error; the set takes one 0, 1 or X per bit, comma
+            # separated, DLENgth values (`1,0,1,0,0,1,0,1` accepted); `1`, `0,1`, `1,1`, `1,X` answered -200, `10100101`, `165`, `0xA5`, `A5`,
+            # `7,1`, `8,1`, `2,0` answered -224; with another trigger type every setter of the type answers -200
+            if is_query:
+                return None
+            self.spi_data_sent.append(args.strip())
+            if str(self.state["TRIGger:TYPE"]).upper() != "SPI":
+                self.push_error(-200, "Execution error")
+                return None
+            items = [x.strip().upper() for x in args.split(",")]
+            if any(x not in ("0", "1", "X") for x in items):
+                self.push_error(-224, "Illegal parameter value")
+                return None
+            if len(items) != int(parse_float(self._gen_value("TRIGGER", "SPI", "DLENGTH") or "8")):
+                self.push_error(-200, "Execution error")
+                return None
+            self.spi_data = items
+            return None
         if is_query and len(n) == 2 and n[0].startswith("FUNC") and n[1].startswith("INV") \
                 and not str(self.state.get(f"FUNCtion{digits[0]}:OPERation", "ADD")).upper().startswith(("ADD", "SUBT", "MULT", "DIV")):
             # observed 2026-12-09 13:27:37 (FFT) and 15:29:03-15:29:58 (16 more operations and FILTer): `:FUNCtion1:INVert?` got no reply
