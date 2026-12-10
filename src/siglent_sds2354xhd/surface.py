@@ -16,8 +16,8 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from .decode_results import (PARSERS, PROTOCOL_NOTES, UART_HEX_NOTE, can_wrong_signal_shape, cut_warnings, parse_uart_hex_result,  # noqa: F401
-                             parse_uart_result)  # (parse_uart_result is re-exported)
+from .decode_results import (CANFD_GARBAGE_NOTE, HEADER_ONLY_NOTES, PARSERS, PARTIAL_ROW_NOTES, header_only_shape, PROTOCOL_NOTES, UART_HEX_NOTE, can_wrong_signal_shape,  # noqa: F401
+                             canfd_brs_garbage_shape, cut_warnings, parse_uart_hex_result, parse_uart_result, partial_row_shape)  # (parse_uart_result is re-exported)
 from .errors import NotAllowed, ScopeError
 from .groups import PER_SOURCE_LEVEL_GROUPS, GroupMixin, coerce_bool, group, source_name
 from .scpi import canon_reply, choose, onoff, parse_int
@@ -536,13 +536,18 @@ class SurfaceMixin(GroupMixin):
 
     def decode_result(self, bus: int, max_chars: int = 4000) -> dict:
         """The decoded frames of a bus: the raw reply in `result` and, when it has the shape observed, the parsed records under a key named
-        for the protocol (`uart`, `iic`, `spi`, `lin`, `can`, `iis`, `manchester`, `sent`; see `decode_results.py` for each shape).
+        for the protocol (`uart`, `iic`, `spi`, `lin`, `can`, `iis`, `manchester`, `sent`, `canfd`, `flexray`; see `decode_results.py` for each shape).
 
-        Asked for only in the state the result was observed in (2026-12-09, one unit, real frames): bus 1, decode on, the bus on, the
-        protocol UART (number format ASCii) or IIC, SPI, LIN, CAN, I2S, Manchester or SENT (HEX), every analog source of the protocol a
+        Asked for only in the state the result was observed in (2026-12-09 and 2026-12-10, one unit, real frames): bus 1, decode on, the bus on, the
+        protocol UART (number format ASCii) or IIC, SPI, LIN, CAN, CAN FD, FlexRay, I2S, Manchester or SENT (HEX), every analog source of the protocol a
         channel that is on, and the acquisition STOPPED (this method does not stop it). Each of those is read from the unit right before the
         query. With decode off the unit answered an empty table, `i2c,address,data;` (2026-12-09 15:08:07): meaningless, so the tool reports
         decode as off instead. For CAN the signal type (`CANH` or `CANL`) is read too and returned as `can_signal`.
+
+        CAN FD and FlexRay (bus 1 only, HEX, 2026-12-10, one unit, frames from an ESP32 generator): read in the same state (decode on, bus 1 on, protocol selected,
+        source on, acquisition stopped). The CRC cells are the values received, NOT a CRC check (a wrong CRC was shown as received and not marked). Replies that are not
+        the full row (blank or missing cells at 500 us/div, a frame cut by the screen edge, the constant record of bit-rate-switched CAN FD frames that did not decode)
+        come back raw with a note; a missing `;` sets `frame_cut_suspected`. Bus 2 for these two is refused.
 
         Bus 2 (2026-12-10, one unit): UART in HEX with parity NONE (read right before), IIC, SPI and CAN in HEX, in the same state with bus 2 on. The IIC, SPI and CAN
         replies were the same text as bus 1 on the same capture. Bus 1 UART in HEX stays refused. Two observations on bus 2, with no cause claimed: a read with the
@@ -550,7 +555,8 @@ class SurfaceMixin(GroupMixin):
         full UART table (UART, once): that reply is stale, not live, so the tool refuses with the bus off.
 
         CUT RESULTS: a frame that runs past the right edge of the screen is not returned whole. Where the evidence shows how that looks the
-        result carries `frame_cut_suspected` and a `warnings` entry for IIC only (the reply has no closing `;`; the cut reply was the address only).
+        result carries `frame_cut_suspected` and a `warnings` entry for IIC, CAN FD and FlexRay only (the reply has no closing `;`; the cut IIC reply was the
+        address only, the cut CAN FD and FlexRay replies ended inside the data cells).
         For CAN, UART, SPI and I2S no cut reply was ever seen (the `1,0x7F` after a complete CAN record, returned as `trailing_text`, is not shown to
         be a cut frame), and the LIN, Manchester and SENT replies end without a `;` even when complete: for those a cut result CANNOT be detected from
         the reply, so put the whole frame on the screen (a slower timebase) before trusting a short result."""
@@ -565,7 +571,7 @@ class SurfaceMixin(GroupMixin):
         if proto not in DECODE_PROTOCOLS:
             raise ScopeError(f"decode bus {n} has protocol {proto!r}")
         if proto not in DECODE_RESULT_FORMATS:
-            self._require_verified("query.decode_result.other_protocol")  # FlexRay, CAN FD and MIL-STD-1553 were never queried
+            self._require_verified("query.decode_result.other_protocol")  # MIL-STD-1553 was never queried (CAN FD and FlexRay: bus 1, HEX, 2026-12-10)
         fmt = canon_reply(self.query(f":DEC:BUS{n}:FORM?"), DECODE_FORMATS)
         if n == 1 and fmt != DECODE_RESULT_FORMATS.get(proto):
             self._require_verified("query.decode_result.other_format")  # each protocol was queried in one number format only
@@ -610,12 +616,18 @@ class SurfaceMixin(GroupMixin):
         if parsed is not None:
             out[key] = parsed
         else:
-            notes.append(f"`{key}` is absent: the reply is not (or is too long to be checked as) a shape observed on one unit on 2026-12-09 "
+            notes.append(f"`{key}` is absent: the reply is not (or is too long to be checked as) a shape observed on one unit "
                          f"for {proto}; the raw text is in `result`")
             if proto == "CAN" and can_wrong_signal_shape(text):
                 notes.append(f"this reply has the shape the unit gave on 2026-12-09 when the CAN signal type did not match the wire (id 0x000, length 0, no data, "
                              f"ack `no`): the signal type reads {can_signal}; if the dominant level on the wire is the other one, set the signal type "
                              "(CANH = dominant HIGH, CANL = dominant LOW) and read again. It is NOT returned as a decoded record")
+            if header_only_shape(proto, text):
+                notes.append(HEADER_ONLY_NOTES[proto])
+            elif proto == "CANFd" and canfd_brs_garbage_shape(text):
+                notes.append(CANFD_GARBAGE_NOTE)
+            elif proto in PARTIAL_ROW_NOTES and len(text) <= max_chars and partial_row_shape(proto, text):
+                notes.append(PARTIAL_ROW_NOTES[proto])
         warnings = cut_warnings(proto, text)
         if warnings:
             out["frame_cut_suspected"] = True

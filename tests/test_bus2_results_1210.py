@@ -147,11 +147,18 @@ def test_bus_2_other_number_formats_are_refused(proto, fmt):
     refused(fake, s, "other_bus")
 
 
-@pytest.mark.parametrize("proto", ["FLEXray", "CANFd", "M1553"])
+@pytest.mark.parametrize("proto", ["M1553"])
 def test_bus_2_protocols_never_read_anywhere_are_refused(proto):
     fake, s = mk()
     ready(fake, proto, "HEX")
     refused(fake, s, "other_protocol")
+
+
+@pytest.mark.parametrize("proto", ["FLEXray", "CANFd"])
+def test_bus_2_flexray_and_can_fd_were_read_on_bus_1_only_and_are_refused_on_bus_2(proto):
+    fake, s = mk()
+    ready(fake, proto, "HEX")
+    refused(fake, s, "other_bus")
 
 
 @pytest.mark.parametrize("proto,parity", [("UART", "NONE"), ("IIC", None), ("SPI", None), ("CAN", None)])

@@ -116,7 +116,7 @@ def test_sent_observed_replies():
 
 # ---------------------------------------------------------------------------------------------------------- the tool result
 KEYS = {"UART": ("uart", "ASCii"), "IIC": ("iic", "HEX"), "SPI": ("spi", "HEX"), "LIN": ("lin", "HEX"), "CAN": ("can", "HEX"), "IIS": ("iis", "HEX"),
-        "MANChester": ("manchester", "HEX"), "SENT": ("sent", "HEX")}
+        "MANChester": ("manchester", "HEX"), "SENT": ("sent", "HEX"), "CANFd": ("canfd", "HEX"), "FLEXray": ("flexray", "HEX")}
 
 
 @pytest.mark.parametrize("proto", list(KEYS))
@@ -144,7 +144,7 @@ def test_other_number_formats_are_refused_with_the_result_not_queried(proto, wro
     assert res_queries(fake) == []
 
 
-@pytest.mark.parametrize("proto", ["FLEXray", "CANFd", "M1553"])
+@pytest.mark.parametrize("proto", ["M1553"])  # FlexRay and CAN FD were read on bus 1 on 2026-12-10 (tests/test_fd_flexray_1210.py)
 def test_protocols_never_tried_are_refused_with_the_result_not_queried(proto):
     fake, s = mk()
     ready(fake, proto, "HEX")

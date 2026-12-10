@@ -114,10 +114,17 @@ CMDS: dict[str, tuple[str, str]] = {
     "query.history_time": ("verified", ":HISTory:TIME? answered `HH: MM: SS. uuuuuu` WITH spaces after the colons; the driver strips them"),
     "query.decode_result": ("verified", ":DECode:BUS1:RESult? (one unit, 2026-12-09, real frames from an ESP32, decode ON, bus 1 ON, that protocol selected, the acquisition stopped, every source channel on): UART in ASCii (13:06 \"SDS2\" at 9600 baud, and 16:18-16:25 \"Ab#7\" at 19200 8E1, with `Parity Err` once under parity ODD); IIC, SPI, LIN, CAN in HEX (16:18-16:25); I2S (IIS), Manchester (MANChester) and SENT in HEX (16:27-16:38). Each answered a `<protocol>,...;` header line and the records parsed in decode_results.py. The code checks exactly this state: those protocol and format pairs, decode and the bus on, the protocol selected, the source channels on, the CAN signal type read, the trigger status stop or fstop (every read followed `:TRIG:STOP`); it does not check settings that were in force and shape the reply (IIC RWBit, SENT LENGth, Manchester STARt and BITorder), and FStop was never the status of an observation (see the query.decode_result.* rows). "
                                "BUS 2 (2026-12-10 13:01-13:03, one unit, `:DECode:BUS2:RESult?`, same state with bus 2 ON): UART in HEX with parity NONE (19200 8N1, `uart,rx,rx_err;\\n0x41,;\\n0x62,;\\n0x23,;\\n0x37,;\\nuart,tx,tx_err;` and the same four on tx), "
-                               "IIC, SPI and CAN in HEX (the same text as bus 1 on the same capture); the tool allows exactly those pairs on bus 2, UART only with parity NONE read right before. Bus 1 UART HEX stays refused"),
-    "query.decode_result.other_bus": ("unverified", ":DECode:BUS2:RESult? for a protocol and number format pair other than UART, IIC, SPI and CAN in HEX (UART with parity NONE): never sent"),
-    "query.decode_result.other_protocol": ("unverified", ":DECode:BUS<n>:RESult? for FlexRay, CAN FD or MIL-STD-1553: never sent (not tried: no frame could be generated with confidence)"),
-    "query.decode_result.other_format": ("unverified", ":DECode:BUS<n>:RESult? with a number format other than the one seen for the protocol: never sent (UART only in ASCii; IIC, SPI, LIN, CAN, I2S, Manchester and SENT only in HEX; IIC also answered with DECimal and ASCii, but only the cut address `160(W) A` and `0xA0(W) A`, no complete frame)"),
+                               "IIC, SPI and CAN in HEX (the same text as bus 1 on the same capture); the tool allows exactly those pairs on bus 2, UART only with parity NONE read right before. Bus 1 UART HEX stays refused. "
+                               "CAN FD AND FLEXRAY, BUS 1 ONLY, HEX (2026-12-10 14:39-15:08, one unit, `:DECode:BUS1:RESult?` through a one-query probe, not through this tool, the same state: decode ON, bus 1 ON, "
+                               "that protocol selected, source C1 on, acquisition stopped, every reply read with `*IDN?` answering and the error queue empty; frames from a bit-banged ESP32 generator checked offline, no "
+                               "external reference vector): CAN FD answered `canfd,id,brs,esi,length,data,crc,ack;` and a row of ten cells and `1,0x7F` (frames 1 to 20 bytes, with and without bit-rate switching, "
+                               "decoded as sent at nominal 100 kbit/s without switching, and with switching at nominal 1 Mbit/s with data 2 Mbit/s and with 5 Mbit/s); FlexRay answered "
+                               "`flx,symbol,tss,indicator(sync),id,pl,hcrc,cyc,data,fcrc;` and a row of nine cells (5 Mbit/s, 2 to 8 payload bytes decoded in full, a 240-byte frame came back cut, other ids and cycles, a null frame, sync and startup bits). A wrong CRC "
+                               "(CAN FD, FlexRay header, FlexRay frame) was shown as received and not marked. Parsed only for the full rows seen; partial rows, the CAN FD constant garbage record and cut rows come back "
+                               "raw with a note. Bus 2 for these two was NEVER read and is refused (query.decode_result.other_bus)"),
+    "query.decode_result.other_bus": ("unverified", ":DECode:BUS2:RESult? for a protocol and number format pair other than UART, IIC, SPI and CAN in HEX (UART with parity NONE): never sent (FlexRay and CAN FD were read on bus 1 only)"),
+    "query.decode_result.other_protocol": ("unverified", ":DECode:BUS<n>:RESult? for MIL-STD-1553: never sent (not tried: no frame could be generated with confidence). FlexRay and CAN FD were read on bus 1 on 2026-12-10"),
+    "query.decode_result.other_format": ("unverified", ":DECode:BUS<n>:RESult? with a number format other than the one seen for the protocol: never sent (UART only in ASCii; IIC, SPI, LIN, CAN, CAN FD, FlexRay, I2S, Manchester and SENT only in HEX; IIC also answered with DECimal and ASCii, but only the cut address `160(W) A` and `0xA0(W) A`, no complete frame)"),
     "query.decode_result.running": ("unverified", ":DECode:BUS<n>:RESult? with the acquisition running: the tool does not send it (the bus 1 queries were made with it stopped). The one read made with it running (bus 2 UART, by probe, not by the tool, 2026-12-10 13:00:52, `Trig'd`) gave the same text as the read after the stop; no cause is claimed, the gate stays"),
     "query.decode_result.can_signal": ("unverified", ":DECode:BUS<n>:RESult? for CAN with a signal type other than CANH or CANL: never seen (the unit accepted only those two)"),
 }
@@ -526,7 +533,7 @@ _observed("trigger.flexray", "frame_compare", "ANY", "EQUAL")  # the text sent w
 _observed("trigger.flexray", "frame_repetition", "1", "2")
 _sweep("trigger.canfd", {"bauddata", "baudnominal", "condition", "dat2", "data", "ftype", "id", "idlength", "source", "threshold"},
        "verified (one unit, 2026-12-09 15:46:01-15:46:14, CANFd selected, each read back); enum-like fields allow only what was set: bauddata `5Mbps` and `10Mbps`, "
-       "baudnominal `100kbps` ONLY (the found value written back; 500kbps was rejected with -224 at 15:46:09), condition ID and STARt, ftype CAN and BOTH, "
+       "baudnominal `100kbps` (the only value written on the TRIGGER: the found value written back; 500kbps was rejected with -224 at 15:46:09; the decode setter took more values on 2026-12-10, see decode.canfd), condition ID and STARt, ftype CAN and BOTH, "
        "idlength 11BITS and 29BITS; dat2/data 100, id 100, threshold 1.0 and 4.10 numerically; source C1 and C2")
 _observed("trigger.canfd", "bauddata", "5Mbps", "10Mbps")
 _observed("trigger.canfd", "baudnominal", "100kbps")
@@ -659,15 +666,25 @@ _observed("decode.lin", "baud", "19200", "9600")
 _observed("decode.uart", "baud", "19200", "9600")  # 15:38:53 (read back `19200bps`, `9600bps`)
 _observed("decode.uart", "stop", "2", "1")         # 15:38:57-58
 _observed("decode.flexray", "baud", "10Mbps", "5Mbps")  # a bare number was rejected with -224
-_observed("decode.canfd", "bauddata", "5Mbps", "10Mbps")
-_observed("decode.canfd", "baudnominal", "100kbps")  # only the found value; 500kbps and the bare numbers were rejected with -224
+# bus 1, 2026-12-09 15:39-15:40: bauddata 5Mbps and 10Mbps, baudnominal 100kbps (the found value); 2026-12-10 14:54-15:02 (live-fd-flexray-1210-part2.md, Part A, long header spelling
+# `:DECode:BUS1:CANFd:BAUDNominal <v>` / `:DECode:BUS1:CANFd:BAUDData <v>`, decode ON, bus 1 ON, CAN FD selected, each value read back equal): nominal 1Mbps, 250kbps, 50kbps, 25kbps, 10kbps,
+# 100kbps; data 2Mbps, 500kbps, 1Mbps, 8Mbps, 5Mbps (10Mbps read back equal in the run of 14:46). The nominal 500kbps answered -224 (`Illegal parameter value`) and the value stayed 50kbps: refused.
+# Bus 2 (2026-12-10) took bauddata 5Mbps (found 10Mbps) only, see OBSERVED_VALUES_INDEX below; the nominal baud was never tried on bus 2.
+_observed("decode.canfd", "bauddata", "5Mbps", "10Mbps", "2Mbps", "500kbps", "1Mbps", "8Mbps")
+_observed("decode.canfd", "baudnominal", "100kbps", "1Mbps", "250kbps", "50kbps", "25kbps", "10kbps")
 _observed("decode.iis", "annotate", "LEFT", "ALL")
 _observed("decode.iis", "avariant", "LJ", "I2S")
 _observed("decode.sent", "format", "FSIGnal", "NIBBles")
 NOTES[("decode.can", "baud")] = _dec + ". Needs the unit token (`100kbps`, `50kbps`): a bare number answered -224"
 NOTES[("decode.flexray", "baud")] = _dec + ". Needs the unit token (`10Mbps`, `5Mbps`): a bare number answered -224"
-NOTES[("decode.canfd", "bauddata")] = _dec + ". Needs the unit token (`5Mbps`, `10Mbps`): a bare number answered -224"
-NOTES[("decode.canfd", "baudnominal")] = _dec + ". Only the found value `100kbps` (written back, 15:40:39); `500kbps` and the bare numbers answered -224"
+_FD_BAUD = ("; bus 1 on 2026-12-10 14:54-15:03 (decode ON, bus 1 ON, CAN FD selected, each value set and read back equal, error queue empty, unit alive; values sent in the spelling shown, "
+            "long header spelling `:DECode:BUS1:CANFd:BAUD...`)")
+NOTES[("decode.canfd", "bauddata")] = (_dec + ". Needs the unit token: a bare number answered -224. Bus 1 values set and read back: `5Mbps`, `10Mbps` (2026-12-09), `2Mbps`, `500kbps`, `1Mbps`, `8Mbps` and "
+                                       "`5Mbps` again (2026-12-10 14:54:24-14:57:40)" + _FD_BAUD + ". Bus 2: `5Mbps` and the found `10Mbps` only")
+NOTES[("decode.canfd", "baudnominal")] = (_dec + ". Needs the unit token: a bare number answered -224. Values set and read back: `100kbps` (the found value, 2026-12-09), `1Mbps`, `250kbps`, `50kbps`, "
+                                          "`25kbps`, `10kbps` and `100kbps` again (2026-12-10 14:54:32-14:57:40)" + _FD_BAUD + ". REFUSED BY THE UNIT: `500kbps` answered -224 `Illegal parameter value` "
+                                          "(14:54:33) and the value stayed `50kbps`; it is not in the guide's nominal list (10k, 25k, 50k, 100k, 250k, 1M) and the tool never sends it. "
+                                          "The earlier note that only `100kbps` works was wrong: the earlier runs had written only the found value and `500kbps`")
 NOTES[("decode.lin", "baud")] = _dec + ". 19200 and 9600 as bare numbers (read back `19200bps`)"
 NOTES[("decode.manchester", "baud")] = _dec + ". Bare numbers 250000 and 125000"
 # protocol selection: all but USB20 read back; MANchester reads back MANChester; bus 2 only IIC and SPI
@@ -794,7 +811,10 @@ NOTES[("counter", "statistics")] = "verified ON and OFF (one unit, 2026-12-09 15
 # The decode result reads that were seen, as protocol (canonical spelling of the driver) -> the number format it was read in. Bus 1, decode ON,
 # bus ON, that protocol selected, every source channel on, the acquisition stopped: the code allows no other state (query.decode_result.* rows).
 DECODE_RESULT_FORMATS: dict[str, str] = {"UART": "ASCii", "IIC": "HEX", "SPI": "HEX", "LIN": "HEX", "CAN": "HEX", "IIS": "HEX",
-                                         "MANChester": "HEX", "SENT": "HEX"}
+                                         "MANChester": "HEX", "SENT": "HEX",
+                                         # 2026-12-10 14:39-15:08 (live-fd-flexray-1210.md and -part2.md, `:DECode:BUS1:RESult?`, decode ON, bus 1 ON, that protocol selected, source C1
+                                         # on, acquisition stopped, format HEX): CAN FD and FlexRay, bus 1 only
+                                         "CANFd": "HEX", "FLEXray": "HEX"}
 # Bus 2 (2026-12-10 13:00-13:03, live-probe-results-1210b, `:DECode:BUS2:RESult?` through probe.py, decode ON, bus 2 ON, that protocol selected, acquisition stopped, every
 # source channel on): UART in HEX with parity NONE (19200 8N1), IIC, SPI and CAN in HEX. The replies of IIC, SPI and CAN were identical to the bus 1 replies; the UART reply is
 # the same layout with `0xNN` tokens. Bus 1 is NOT widened: UART HEX on bus 1 is still refused (query.decode_result.other_format).
@@ -981,7 +1001,7 @@ VERIFIED_INDEX_KEYS[("decode.canfd", "baudnominal")] = {1}
 NOTES[("decode.canfd", "baudnominal")] = (NOTES[("decode.canfd", "baudnominal")].split("; BUS 2 (")[0]
                                            .replace("BUS 1 ONLY (bus 2 fields were never set)", "bus 1 only here")
                                            .replace("a threshold is quantised by the unit (0.41 reads 4.17E-01)", "thresholds were stored in steps of about 1/60 V")
-                                           + "; BUS 1 ONLY: on bus 2 it was NOT tried (the 2026-12-10 run skipped it because only the found value was accepted on 2026-12-09)")
+                                           + "; BUS 1 ONLY: on bus 2 it was NOT tried (the 2026-12-10 bus 2 run skipped it because only the found value had been seen accepted on 2026-12-09)")
 NOTES[("decode.uart", "rxthreshold")] = ("verified on bus 1 UART with 1.65 V (one unit, 2026-12-09 13:05, decode and bus ON, both sources C1): setting the rx threshold ALSO changed "
                                          "the tx threshold (both read 1.65). Bus 2 (2026-12-10, UART selected on bus 2, bus 1 OFF, decode ON, bus 2 ON): rx 0.5 V read back 0.5 and the "
                                          "found 0.2 was written back; whether the tx threshold moved with it on bus 2 was not read")
@@ -1005,6 +1025,13 @@ _observed("decode.lin", "baud", "19200", "9600", "19200bps", "9600bps")  # the u
 # bus 1 took the bare numbers (2026-12-09 15:39), bus 2 only the form with the unit token (2026-12-10): the spelling of the other bus was never sent there
 OBSERVED_VALUES_INDEX[("decode.lin", "baud", 1)] = ("19200", "9600")
 OBSERVED_VALUES_INDEX[("decode.lin", "baud", 2)] = ("19200bps", "9600bps")
+# CAN FD data baud: bus 1 took six values (2026-12-09/10), bus 2 only `5Mbps` (found `10Mbps`, 2026-12-10): the other bus's values were never sent there. The nominal baud is bus 1 only (VERIFIED_INDEX_KEYS)
+OBSERVED_VALUES_INDEX[("decode.canfd", "bauddata", 1)] = ("5Mbps", "10Mbps", "2Mbps", "500kbps", "1Mbps", "8Mbps")
+OBSERVED_VALUES_INDEX[("decode.canfd", "bauddata", 2)] = ("5Mbps", "10Mbps")
+# Values that WERE sent and that the unit refused: the refusal text of the tool says so instead of "never sent" ((group, key) -> lower-case value -> what happened)
+REFUSED_BY_UNIT: dict[tuple[str, str], dict[str, str]] = {
+    ("decode.canfd", "baudnominal"): {"500kbps": "it was sent on 2026-12-10 and the unit refused it with -224 `Illegal parameter value` (the value stayed 50kbps); the tool does not send it again"},
+}
 CMDS.pop("decode.protocol.bus2.other_values", None)
 CMDS["decode.protocol.usb20"] = ("unverified", ":DECode:BUS<n>:PROTocol USB20: accepted without error and read back A429 (bus 1, 15:37:56, not applied); never retried and never sent on bus 2")
 CMDS["decode.bus2.other_state"] = ("unverified", ":DECode:BUS2 ON|OFF or its protocol with decode OFF, read by the driver after this call's own switches: never sent (observed with decode ON, "
@@ -1013,7 +1040,7 @@ CMDS["decode.settings.other_state"] = ("unverified", "a decode protocol selectio
                                        "on/off writes and just before the setter (all 50 bus-1 protocol sets, the twelve bus-2 protocol sets and all field sets of the sweeps were made with "
                                        "decode ON and that bus ON; the unit ignores decode settings while decode is off): never sent in any other state")
 CMDS["query.decode_result.other_bus"] = ("unverified", ":DECode:BUS2:RESult? for a protocol and number format pair other than UART, IIC, SPI and CAN in HEX (UART with parity NONE): never sent "
-                                         "(bus 2 was read in the 2026-12-10 run for exactly those four: see DECODE_RESULT_FORMATS_BUS2)")
+                                         "(bus 2 was read in the 2026-12-10 run for exactly those four: see DECODE_RESULT_FORMATS_BUS2; FlexRay and CAN FD were read on bus 1 only)")
 
 
 # ----------------------------------------------------------------------------------------------------------------------

@@ -68,7 +68,7 @@ def test_observed_protocol_fields_are_set_on_bus_1(proto, settings):
 
 REFUSED = [
     ("SPI", {"cstype": "XYZ"}), ("CAN", {"baud": "100000"}), ("CAN", {"baud": "500kbps"}), ("LIN", {"baud": "115200"}),
-    ("FLEXray", {"baud": "10000000"}), ("FLEXray", {"baud": "2.5Mbps"}), ("CANFd", {"baudnominal": "500kbps"}), ("CANFd", {"bauddata": "1Mbps"}),
+    ("FLEXray", {"baud": "10000000"}), ("FLEXray", {"baud": "2.5Mbps"}), ("CANFd", {"baudnominal": "500kbps"}), ("CANFd", {"bauddata": "3Mbps"}),
     ("IIS", {"annotate": "RIGHt"}), ("IIS", {"avariant": "RJ"}), ("SENT", {"format": "SSERial"}), ("SENT", {"format": "ESERial"}),
 ]
 

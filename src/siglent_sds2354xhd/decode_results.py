@@ -20,8 +20,11 @@ Observed shapes (HEX number format except UART, which was ASCii):
 - I2S: `i2s,type,data;` then `Left CH,0xA5C3;` / `Right CH,0x3C5A;` lines.
 - Manchester: `manchester,header,data,trailer,error;` then the words as `B4,69,` (a trailing comma, no `;`).
 - SENT: `sent,sync,state,id,data,crc,pause;` then `0000,0010,,1 2 3 4 5 A,7` (five fields, the header names six, no `;`).
+- CAN FD (bus 1, HEX, 2026-12-10): `canfd,id,brs,esi,length,data,crc,ack;` then ONE row of ten cells and a line `1,0x7F` (see `parse_canfd_result`).
+- FlexRay (bus 1, HEX, 5 Mbit/s, 2026-12-10): `flx,symbol,tss,indicator(sync),id,pl,hcrc,cyc,data,fcrc;` then one row of nine cells ending with `;` (see `parse_flexray_result`).
+  For both, the CRC cells are the values received: the unit marked no wrong CRC. Replies of other shapes (partial rows, the CAN FD constant garbage record) come back raw.
 
-A result cut short by the screen edge is recognisable in the reply for IIC only (`cut_warnings`).
+A result cut short by the screen edge is recognisable in the reply for IIC, CAN FD and FlexRay only (`cut_warnings`).
 """
 
 from __future__ import annotations
@@ -242,15 +245,97 @@ def parse_sent_result(text: str) -> dict[str, Any] | None:
                         "crc": m.group(5)}]}
 
 
+# CAN FD and FlexRay, bus 1, HEX (2026-12-10, one unit, frames from a bit-banged ESP32 generator checked offline, no external reference vector). The row is
+# split on its commas; only the cell forms seen are accepted, everything else (fewer or more cells, another cell form, a length that differs from the data,
+# a last cell other than `yes`, other trailing text) returns None and the caller keeps the raw text.
+_CANFD_HEADER = "canfd,id,brs,esi,length,data,crc,ack;\n"
+_CANFD_BODY = re.compile(
+    r"(0x[0-9A-F]{3}),(0),(1?),([01]),(0?),(0x[0-9A-F]{2}),(0x[0-9A-F]{2}(?: 0x[0-9A-F]{2})*),(0x[0-9A-F]{6}),(0x01|0x03|),(yes);\n(1,0x7F)")
+
+
+def parse_canfd_result(text: str) -> dict[str, Any] | None:
+    """`canfd,id,brs,esi,length,data,crc,ack;\\n0x123,0,1,0,0,0x08,0x12 0x34 ...,0x004BCF,0x01,yes;\\n1,0x7F` (HEX, bus 1): one row of TEN cells for the eight header
+    names (the header's first word is the protocol), then a line `1,0x7F`. Cell 1 is the id (three hex digits); cells 2 to 5 (each one of the forms seen in a full row: `0`,
+    blank or `1`, `0` or `1`, blank or `0`; a blank cell 2 occurred only in partial rows) and cell 9 (`0x01`, `0x03` or blank) are returned by POSITION under `unexplained_fields`, their meaning is not established
+    (the notes say what was seen); cell 6 is the length as `0xNN` and must equal the number of data bytes; cell 7 the data bytes (one or more `0xNN` separated by a
+    space); cell 8 the CRC as six hex digits, shown as received; cell 10 the text `yes`. The line after the row (`1,0x7F`) is returned as `trailing_text`. Anything else
+    returns None: a row of other length (the partial rows of a slow timebase), the constant garbage record of the frames with bit-rate switching that did not decode,
+    a length that differs from the data, any other trailing line (`0` and `1` were seen with rows that are not this shape)."""
+    if not text.startswith(_CANFD_HEADER):
+        return None
+    m = _CANFD_BODY.fullmatch(text[len(_CANFD_HEADER):])
+    if not m:
+        return None
+    data = m.group(7).split(" ")
+    if int(m.group(6), 16) != len(data):
+        return None
+    return {"records": [{"id": m.group(1), "length": len(data), "length_field": m.group(6), "data": data, "crc": m.group(8), "ack": m.group(10),
+                         "unexplained_fields": {"2": m.group(2), "3": m.group(3), "4": m.group(4), "5": m.group(5), "9": m.group(9)}}],
+            "trailing_text": m.group(11)}
+
+
+_CANFD_BRS_RECORD = re.compile(r"0x[0-9A-F]{3},0,1,1,1,0x40(?:,0xFF)?(?=,|$)")
+
+
+def canfd_brs_garbage_shape(text: str) -> bool:
+    """True for the constant record the unit answered for CAN FD frames with bit-rate switching that did not decode (2026-12-10, every payload and many timings at
+    nominal 100 kbit/s with data 5 Mbit/s): `0x123,0,1,1,1,0x40,0xFF` (only the id changed with the frame, also seen cut after `0x40`). The reply starts with that record
+    and is not a decoded frame: it holds a length cell `0x40`, a `1` in cell 5 and the data `0xFF`, and did not vary with the payload sent."""
+    return text.startswith(_CANFD_HEADER) and _CANFD_BRS_RECORD.match(text, len(_CANFD_HEADER)) is not None
+
+
+_FLEXRAY_HEADER = "flx,symbol,tss,indicator(sync),id,pl,hcrc,cyc,data,fcrc;\n"
+_FLEXRAY_BODY = re.compile(r",TSS,([01]{5}),(0x[0-9A-F]{3}),(0x[0-9A-F]{2}),(0x[0-9A-F]{3}),(0x[0-9A-F]{2}),(0x[0-9A-F]{2}(?: 0x[0-9A-F]{2})*),(0x[0-9A-F]{6});")
+
+
+def parse_flexray_result(text: str) -> dict[str, Any] | None:
+    """`flx,symbol,tss,indicator(sync),id,pl,hcrc,cyc,data,fcrc;\\n,TSS,00100,0x123,0x04,0x3B4,0x05,0x12 0x34 ...,0x6E2112;` (HEX, bus 1, 5 Mbit/s): one row of NINE cells
+    ending with `;`: a blank `symbol`, the text `TSS`, `indicator` as five binary digits, `id` (three hex digits), `pl` (two hex digits, the payload length in words: the
+    data must have twice that many bytes, at least two), `hcrc` (three hex digits) and `fcrc` (six) shown as received, `cyc` (two) and the data bytes. The cell
+    names are the header's own; `indicator` is returned as the text seen, its five positions are not named here (the notes say what was seen). Anything else returns None:
+    a shorter row (the partial rows of a slow timebase), a row without its closing `;` (a frame cut by the screen edge), a payload length that differs from the data,
+    any other cell form, a header with no row."""
+    if not text.startswith(_FLEXRAY_HEADER):
+        return None
+    m = _FLEXRAY_BODY.fullmatch(text[len(_FLEXRAY_HEADER):])
+    if not m:
+        return None
+    data = m.group(6).split(" ")
+    words = int(m.group(3), 16)
+    if words < 1 or len(data) != 2 * words:
+        return None
+    return {"frames": [{"indicator": m.group(1), "id": m.group(2), "pl": m.group(3), "payload_words": words, "hcrc": m.group(4), "cyc": m.group(5),
+                        "data": data, "fcrc": m.group(7)}]}
+
+
+def partial_row_shape(proto: str, text: str) -> bool:
+    """True for a CAN FD or FlexRay reply that has its header and a row but is not the full row of its protocol and not the bit-rate-switching garbage record: the
+    partial or blank-cell rows seen at 500 us/div (2026-12-10), and the other unparsed rows (a frame cut by the screen edge, bit-rate-switching frames that did not decode)."""
+    header = {"CANFd": _CANFD_HEADER, "FLEXray": _FLEXRAY_HEADER}.get(proto)
+    if header is None or not text.startswith(header) or len(text) == len(header):
+        return False
+    if proto == "CANFd" and canfd_brs_garbage_shape(text):
+        return False
+    parsed = parse_canfd_result(text) if proto == "CANFd" else parse_flexray_result(text)
+    return parsed is None
+
+
 # protocol (canonical spelling of the driver) -> (result key, parser)
 PARSERS = {"UART": ("uart", parse_uart_result), "IIC": ("iic", parse_iic_result), "SPI": ("spi", parse_spi_result),
            "LIN": ("lin", parse_lin_result), "CAN": ("can", parse_can_result), "IIS": ("iis", parse_iis_result),
-           "MANChester": ("manchester", parse_manchester_result), "SENT": ("sent", parse_sent_result)}
+           "MANChester": ("manchester", parse_manchester_result), "SENT": ("sent", parse_sent_result),
+           "CANFd": ("canfd", parse_canfd_result), "FLEXray": ("flexray", parse_flexray_result)}
+
+
+# What decoded whole at which timebase (2026-12-10; each timebase was a new capture): said as an observation, not as an instruction
+TIMEBASE_OBSERVED = ("Observed: full rows came back at 10 us/div for FlexRay 5 Mbit/s frames of 24 to 35 us, at 50 us/div for CAN FD at nominal 1 Mbit/s, and at 500 us/div for "
+                     "CAN FD at nominal 100 kbit/s without bit-rate switching; at 500 us/div the faster frames came back partial")
 
 
 def cut_warnings(proto: str, text: str) -> list[str]:
-    """Warnings for a reply that looks cut short. Only ONE appearance was observed, so only that is detected: IIC, a reply with its header and a record that
-    does not end with `;` (complete replies ended with ` ;`; the cut one was the address only).
+    """Warnings for a reply that looks cut short. Detected where a cut reply was seen: IIC (a reply with its header and a record that does not end with `;`;
+    complete replies ended with ` ;`; the cut one was the address only), CAN FD and FlexRay (2026-12-10: a frame cut by the screen edge came back with its data
+    cells and no `;`, no CRC and, for CAN FD, no `1,0x7F` line; the CAN FD constant garbage record is not reported as cut).
     A cut result CANNOT be detected from the reply for the others: no cut CAN, UART, SPI or I2S reply was ever seen (the `1,0x7F` after a complete CAN record
     came at two timebases and is not shown to be a cut frame), and the complete LIN, Manchester and SENT replies already end without a `;`."""
     out: list[str] = []
@@ -258,6 +343,13 @@ def cut_warnings(proto: str, text: str) -> list[str]:
         out.append("the IIC result has no closing `;`: on 2026-12-09 a frame running past the right edge of the screen came back like this "
                    "(the address only, with no data and no `;`). Fields may be missing: put the whole frame on the screen (a slower "
                    "timebase, or the trigger point earlier) and read again")
+    header = {"CANFd": _CANFD_HEADER, "FLEXray": _FLEXRAY_HEADER}.get(proto)
+    if header is not None and text.startswith(header) and len(text) > len(header) and ";" not in text[len(header):]:
+        if not (proto == "CANFd" and canfd_brs_garbage_shape(text)):
+            out.append(f"the {'CAN FD' if proto == 'CANFd' else 'FlexRay'} reply has no `;`: on 2026-12-10 a frame running past the right edge of the screen came back like this "
+                       "(its data cells and then nothing: no CRC, no closing `;`). Rows with no `;` were also seen with a frame that was fully on the screen "
+                       "(partial rows at 500 us/div, CAN FD frames with bit-rate switching that did not decode), so this says the reply is incomplete, not why. "
+                       "Put the whole frame on the screen (for a frame cut at the right edge: a slower timebase or the trigger earlier) and read again. " + TIMEBASE_OBSERVED)
     return out
 
 
@@ -282,4 +374,44 @@ PROTOCOL_NOTES = {
                   "counted as data",
     "SENT": "SENT: `sync` (read 0000) is not understood; LENGth counts all nibbles after the calibration pulse (status, data and CRC); how a bad "
             "CRC appears was not seen (the CRC was correct); there is no `pause` value in the row",
+    "CANFd": "CAN FD (bus 1, HEX; read on 2026-12-10 from frames of a bit-banged ESP32 generator checked offline, no external reference vector, so neither the generator "
+             "nor the decoder is established as right where they differ). A CRC in this result is NOT a CRC check: a frame sent with a wrong CRC came back with that CRC as "
+             "received, `yes` in the ack cell and nothing marking it, so a good-looking CRC proves nothing. Cells 2 to 5 and 9 are returned by position in `unexplained_fields`, "
+             "their meaning is not established: position 4 read 0 for frames sent without bit-rate switching and 1 for frames sent with it; cell 9 read 0x03 for some "
+             "frames and 0x01 for others, for good and wrong-CRC frames alike; a blank cell is not 'nothing found' (blanks appeared in cells 3, 5 and 9 of rows that were "
+             "otherwise right and moved between frames). The unit returned the sent data and CRC for frames without bit-rate switching (nominal 100 kbit/s) and for frames with it "
+             "at nominal 1 Mbit/s with data 2 Mbit/s and with 5 Mbit/s when the generator switched rate near the middle of the BRS bit; none decoded at nominal 100 kbit/s with data 5 Mbit/s "
+             "(docs/protocol-notes.md). A new capture of the bit-rate-switched frames came back partial at 500 us/div and whole at 50 us/div.",
+    "FLEXray": "FlexRay (bus 1, HEX, 5 Mbit/s only; read on 2026-12-10 from frames of a bit-banged ESP32 generator checked offline, no external reference vector). `hcrc` "
+               "(header CRC) and `fcrc` (frame CRC) are NOT CRC checks: a frame sent with a wrong header CRC and one with a wrong frame CRC each came back with the CRC as received, "
+               "decoded otherwise and with nothing marking it. `indicator` is five binary digits, returned as the text seen: `00100` for a frame with neither sync nor startup bit, "
+               "`00111` for sync and startup set, `00000` for a null frame (nothing in the reply says `null`); the positions are not named here. The tool has no FlexRay channel A/B "
+               "field, so which channel the unit decodes is not known. A new capture of the same frame came back with blank or partial cells at 500 us/div and whole at 10 us/div",
+}
+
+# Said when a CAN FD reply starts with the constant garbage record (bit-rate-switching frames that did not decode): the reply is returned raw, not as a frame
+CANFD_GARBAGE_NOTE = ("this reply starts with the constant record the unit gave for CAN FD frames with bit-rate switching that did not decode (2026-12-10: `0x123,0,1,1,1,0x40,0xFF`, "
+                      "at nominal 100 kbit/s with data 5 Mbit/s): the record holds a length cell 0x40, a 1 in cell 5 and the data 0xFF, and it read the same for every payload tried (only the id changed with the frame). "
+                      "It is NOT a decoded frame and is not parsed. Whether the cause is the sender's timing or the unit's decoder is not established (docs/protocol-notes.md)")
+
+# Said when the reply is the header line only (no row)
+HEADER_ONLY_HEADERS = {"CANFd": "canfd,id,brs,esi,length,data,crc,ack;", "FLEXray": "flx,symbol,tss,indicator(sync),id,pl,hcrc,cyc,data,fcrc;"}
+HEADER_ONLY_NOTES = {
+    "CANFd": "this CAN FD reply is the header line only: it has no rows. That was not seen for CAN FD in the 2026-12-10 runs; for FlexRay it was seen twice (see its note)",
+    "FLEXray": ("this FlexRay reply is the header line only: it has no rows. Seen on 2026-12-10 in two states: with the wire idling low between frames (nothing decoded), and "
+                "with a 112-byte-payload frame that did not fit on the screen at 10 us/div. The reply itself does not show a cut, so no cut warning is set; it is returned raw"),
+}
+
+
+def header_only_shape(proto: str, text: str) -> bool:
+    """True when the whole reply is the header line of CAN FD or FlexRay and nothing else (a trailing line feed allowed)."""
+    return proto in HEADER_ONLY_HEADERS and text.rstrip("\n") == HEADER_ONLY_HEADERS[proto]
+
+
+# Said when the reply has its header and a row that is not the full row (and is not the garbage record)
+PARTIAL_ROW_NOTES = {
+    "CANFd": ("this CAN FD row is not the full row of ten cells followed by `1,0x7F` (2026-12-10): partial rows, with blank or missing cells, came back at 500 us/div where a new capture "
+              "at 50 us/div decoded fully, and for bit-rate-switched frames that did not decode. It is returned raw and is not a decoded frame. " + TIMEBASE_OBSERVED),
+    "FLEXray": ("this FlexRay row is not the full row of nine cells ending with `;` (2026-12-10): partial rows (some cells missing, e.g. no id, length or cycle; or no frame CRC) came back at "
+                "500 us/div where a new capture at 10 us/div decoded fully. It is returned raw and is not a decoded frame. " + TIMEBASE_OBSERVED),
 }

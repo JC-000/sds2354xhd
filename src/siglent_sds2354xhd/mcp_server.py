@@ -576,7 +576,8 @@ async def sds_decode(
     switches), not bus 1; the bus-2 protocol, format and settings also need bus 2 on. The bus 2 decode RESULT is read by `sds_decode_result` for UART HEX (parity NONE), IIC, SPI and CAN HEX only. Decode thresholds were seen stored
     in steps of about 1/60 V (with every channel that was on at 1 V/div): a read-back up to one step from the value asked is reported with both values only while every channel that is on reads 1 V/div (cause not established); anything else compares exactly. UART baud
     takes `19200` or `9600` and stop `2` or `1` (the values set). Baud values need their unit token for CAN (`100kbps`, `50kbps`), FlexRay
-    (`10Mbps`, `5Mbps`) and CAN FD (`5Mbps`, `10Mbps`; nominal `100kbps` only): a bare number answered -224; LIN takes `19200` or `9600` (bus 1) and `19200bps` or `9600bps` (bus 2).
+    (`10Mbps`, `5Mbps`) and CAN FD: a bare number answered -224. CAN FD data baud on bus 1 takes `5Mbps`, `10Mbps`, `2Mbps`, `500kbps`, `1Mbps`, `8Mbps` and the nominal baud (bus 1 only)
+    `100kbps`, `1Mbps`, `250kbps`, `50kbps`, `25kbps`, `10kbps` (each set and read back, 2026-12-09/10); the nominal `500kbps` answered -224 and is never sent; on bus 2 only `5Mbps` and `10Mbps` (data baud); LIN takes `19200` or `9600` (bus 1) and `19200bps` or `9600bps` (bus 2).
     Enum-like values that were not set (SPI cstype other than CS/NCS, I2S annotate RIGHt and avariant RJ, SENT format SSERial/ESERial) are refused. The decode thresholds read back
     in steps of about 1/60 V (0.41 reads back 4.17E-01). The decode RESULT is read by `sds_decode_result` (bus 1 and bus 2, the protocols and formats listed there). The CAN
     `signal` setting (`CANH` = dominant level HIGH on the wire, the found value; `CANL` = dominant LOW) was set and read back on bus 1 (2026-12-09), with
@@ -594,12 +595,18 @@ mcp.tool(annotations=SAFE_CHANGE)(sds_decode)
 @mcp.tool(annotations=ACTION)
 async def sds_decode_result(bus: Literal[1, 2], max_chars: int = Field(default=4000, ge=100, le=20000)) -> dict[str, Any]:
     """The decoded frames of a bus: the raw reply in `result` (cut at max_chars) and, when it has the shape observed, the parsed records under a
-    key named for the protocol (`uart`, `iic`, `spi`, `lin`, `can`, `iis`, `manchester`, `sent`); any other shape comes back raw with a note.
+    key named for the protocol (`uart`, `iic`, `spi`, `lin`, `can`, `iis`, `manchester`, `sent`, `canfd`, `flexray`); any other shape comes back raw with a note.
     Verified on one unit (2026-12-09, real frames from an ESP32) for bus 1, decode on, the bus on, that protocol selected, and a STOPPED
     acquisition (this tool does not stop it), in these number formats: UART in ASCii (an error shows as `Parity Err`), IIC, SPI, LIN, CAN, I2S,
     Manchester and SENT in HEX. Bus 2 (2026-12-10, the same state with bus 2): UART in HEX with parity NONE (read right before), IIC, SPI and CAN in HEX; the IIC, SPI and CAN
     replies were the same text as bus 1 on the same capture, the UART HEX reply has the ASCii layout with `0xNN` tokens (parsed into `uart.rx` and `uart.tx`; an error text in HEX was
-    never seen, so such a reply comes back raw with a note); bus 1 UART in HEX stays refused. Anything else (other protocols or formats on bus 2, other formats, FlexRay, CAN FD,
+    never seen, so such a reply comes back raw with a note); bus 1 UART in HEX stays refused. CAN FD and FlexRay (bus 1 only, HEX, 2026-12-10, frames from an ESP32 generator checked
+    offline, no external reference vector; FlexRay at 5 Mbit/s only, the tool has no FlexRay channel field): the full rows seen are parsed under `canfd` (cells 2 to 5 and 9 by position in
+    `unexplained_fields`, the line `1,0x7F` as `trailing_text`) and `flexray` (header names, `indicator` as the text seen). THE CRC CELLS ARE THE VALUES RECEIVED, NOT A CRC CHECK: a wrong CAN FD CRC, FlexRay header
+    CRC and FlexRay frame CRC were each shown as received with nothing marking them. Partial rows (blank or missing cells, seen at 500 us/div where a new capture at 10 to 50 us/div decoded fully), the
+    constant garbage record of CAN FD frames with bit-rate switching that did not decode (`0x123,0,1,1,1,0x40,0xFF`), and anything else not the full row come back raw with a note, not as a frame. CAN FD frames
+    with bit-rate switching decoded at nominal 1 Mbit/s with data 2 Mbit/s, and with 5 Mbit/s only when the sender switched rate near the middle of the BRS bit; none decoded at nominal 100 kbit/s with data 5 Mbit/s
+    (open, docs/protocol-notes.md). Anything else (other protocols or formats on bus 2, FlexRay and CAN FD on bus 2, other formats,
     MIL-STD-1553, a running acquisition) is refused as unverified. Two bus 2 observations, no cause claimed: a read with the acquisition RUNNING gave the same text as after the stop
     (UART, once; this tool still requires it stopped), and a read with bus 2 OFF still returned the full table (UART, once): that reply is stale, not live, so the tool refuses with the bus off.
     A state with decode, the bus or a source channel off is refused too (with decode off the unit answers an empty table, `i2c,address,data;`,
@@ -608,7 +615,8 @@ async def sds_decode_result(bus: Literal[1, 2], max_chars: int = Field(default=4
     (`unexplained_fields` of a CAN record; the text after a CAN record, `trailing_text`), never named by a guess; the LIN `parity`, SENT `sync` columns keep their header names with the text seen and an unknown meaning.
 
     TRUNCATION: the whole frame must be inside the acquired screen. A frame running past the right edge comes back cut: where the evidence shows
-    how that looks the result has `frame_cut_suspected: true` and a `warnings` entry (IIC only: no closing `;`, the cut reply was the address only).
+    how that looks the result has `frame_cut_suspected: true` and a `warnings` entry (IIC, CAN FD and FlexRay only: no closing `;`; the cut IIC reply was the address only, the cut CAN FD
+    and FlexRay replies ended inside the data cells; a row with no `;` also came back for frames fully on the screen, so it says the reply is incomplete, not why).
     It CANNOT be detected from the reply for CAN (the `1,0x7F` after a complete record is not shown to be a cut frame), UART, SPI and I2S (no cut reply was seen) or LIN,
     Manchester and SENT (their complete replies end without `;`): for those, put the whole frame on the screen (a slower timebase) before trusting
     a short result (the IIC frame came back cut at 500 us/div and whole at 1 ms/div)."""

@@ -132,6 +132,9 @@ OBSERVED_RESULTS = {
     "IIS": "i2s,type,data;\nRight CH,0x3C5A;\nLeft CH,0xA5C3;\nRight CH,0x3C5A;\nLeft CH,0xA5C3;",
     "MANCHESTER": "manchester,header,data,trailer,error;\nB4,69,",
     "SENT": "sent,sync,state,id,data,crc,pause;\n0000,0010,,1 2 3 4 5 A,7",
+    # 2026-12-10, bus 1, HEX (live-fd-flexray-1210.md / -part2.md; probe log 14:49:21 and 15:02:19), verbatim
+    "CANFD": "canfd,id,brs,esi,length,data,crc,ack;\n0x123,0,1,0,0,0x08,0x12 0x34 0x56 0x78 0x9A 0xBC 0xDE 0xF0,0x004BCF,0x01,yes;\n1,0x7F",
+    "FLEXRAY": "flx,symbol,tss,indicator(sync),id,pl,hcrc,cyc,data,fcrc;\n,TSS,00100,0x123,0x04,0x3B4,0x05,0x12 0x34 0x56 0x78 0x9A 0xBC 0xDE 0xF0,0x6E2112;",
 }
 # UART in HEX on BUS 2 (2026-12-10 13:01, parity NONE, 19200 8N1, the bytes of "Ab#7"): the same layout as the ASCii reply with `0xNN` tokens. Read on bus 2 only; the fake answers
 # it for a UART result in HEX on bus 2 (bus 1 UART HEX was never read: the fake keeps the ASCii text there, a fixture the tool never reaches because it refuses that pair).

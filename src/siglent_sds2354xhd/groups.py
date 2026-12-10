@@ -278,7 +278,7 @@ class GroupMixin:
         g = group(gname)
         values = dict(values or {})
         out = []
-        from .status import KNOWN_HANG, OBSERVED_RANGES, OBSERVED_VALUES, OBSERVED_VALUES_INDEX, RANGE_WHY, refusal
+        from .status import KNOWN_HANG, OBSERVED_RANGES, OBSERVED_VALUES, OBSERVED_VALUES_INDEX, RANGE_WHY, REFUSED_BY_UNIT, refusal
 
         for key in values:
             f = g.field(key)
@@ -295,7 +295,8 @@ class GroupMixin:
                     text = choose(text, f.options, f.key)
                 entry = observed_spelling(seen, text)
                 if entry is None:
-                    raise NotAllowed(f"{gname} {key}: the value {values[key]!r} is unverified on this firmware (never sent to the instrument); "
+                    sent_why = REFUSED_BY_UNIT.get((gname, key), {}).get(text.lower())
+                    raise NotAllowed(f"{gname} {key}: the value {values[key]!r} is unverified on this firmware ({sent_why or 'never sent to the instrument'}); "
                                      f"only {', '.join(seen)} were set and read back: refused until it has been verified live")
                 if f.kind == "t":
                     values[key] = entry  # sent in the spelling that was observed, never as typed (the unit's own parsing of case and short forms was not tried)

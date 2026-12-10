@@ -397,7 +397,7 @@ def test_decode_result_uart_is_parsed_and_the_raw_text_kept():
     assert any(c.upper().startswith(":DEC:BUS1:RES?") for c in fake.commands()) and not fake.wedged
 
 
-@pytest.mark.parametrize("kw,why", [({"proto": "FLEXray"}, "other_protocol"), ({"fmt": "HEX"}, "other_format"),
+@pytest.mark.parametrize("kw,why", [({"proto": "M1553"}, "other_protocol"), ({"fmt": "HEX"}, "other_format"),
                                     ({"stopped": False}, "running")])
 def test_decode_result_unobserved_state_is_refused_before_the_result_query(kw, why):
     fake, s = mk()
