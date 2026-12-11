@@ -263,6 +263,13 @@ class FakeScope(Transport):
         self.state["WAVeform:MAXPoint"] = maxp
         self._points_fixed = points  # None: the point count follows the depth and timebase (as the real unit does)
         self._vt = 1_000_000.0  # virtual time: Scope(sleep=fake.advance, wallclock=fake.now) runs the lag models without waiting
+        # OBSERVED 2026-12-11 (live-lan-probe4 B2, LAN and USB alike): a value query sent less than about 18 ms after `:MEAS ON` answers "The number of
+        # measurements is zero" (41 of 57 LAN trials, 15 of 25 USB), one sent 18 ms or later almost never (2 of 113 LAN, 0 of 35 USB); after a null a number
+        # came within 100 ms in 107 of 128 LAN null cases and after 0.647 to 0.746 s in the other 21 (a slow reply of the second re-query; raw b2.jsonl). The fake models a window in VIRTUAL time (`now()`; a test
+        # that wants it to run out passes `sleep=fake.advance` to the Scope): `meas_null_window_s` seconds after `:MEAS ON` every value query answers the null text.
+        # 0.0 (default): never, as before.
+        self.meas_null_window_s = 0.0
+        self._meas_on_vt: float | None = None
         self.measure_lag_s = 0.0  # after a vertical or timebase change `:MEAS:SIMP:VAL?` answers a stale constant for this long (measured: seconds)
         self.measure_jitter = False  # fresh readings differ slightly from read to read, as a noisy signal's do
         self._meas_change_vt: float | None = None
@@ -664,6 +671,8 @@ class FakeScope(Transport):
             return self._data()
         if header_matches("WAVeform:BYTeorder", mnemonics) and not is_query and not self.byte_order_command:
             return self._undefined(command, is_query)
+        if header_matches("MEASure", mnemonics) and not is_query and args.strip().upper() == "ON":
+            self._meas_on_vt = self._vt  # (no return: the generic setter below does the rest)
         if header_matches("MEASure:SIMPle:ITEM", mnemonics) and not is_query:
             name, _, flag = args.partition(",")
             (self.measure_items.add if flag.strip().upper() == "ON" else self.measure_items.discard)(
@@ -673,6 +682,8 @@ class FakeScope(Transport):
             item = args.upper()
             if not self.state["MEASure"]:
                 return b"The number of measurements is zero\n"  # observed (2026-12-08, PKPK, measurement OFF): no hang
+            if self.meas_null_window_s and self._meas_on_vt is not None and self._vt < self._meas_on_vt + self.meas_null_window_s:
+                return b"The number of measurements is zero\n"  # observed 2026-12-11: right after `:MEAS ON`, error queue empty
             if item not in self.measure_items:
                 # never tried with measurement on and the item off; modelled like the observed measurement-off answer (no wedge)
                 return b"The number of measurements is zero\n"

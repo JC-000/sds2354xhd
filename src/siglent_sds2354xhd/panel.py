@@ -94,6 +94,14 @@ class RecordingTransport(Transport):
     def read_message(self, timeout=None):
         return self.inner.read_message(timeout)
 
+    def query_lf_result(self, command, timeout=None):
+        # not the base class's version (it would write through `self.write` and read through `read_message`, which a socket refuses for this
+        # query): the inner transport's own path. Over LAN it writes the sentinel `*IDN?` as well, so both headers are recorded.
+        self.sent.append(_header(command))
+        if getattr(self.inner, "lan", False) is True:
+            self.sent.append("*IDN?")
+        return self.inner.query_lf_result(command, timeout)
+
     def read_patient(self, timeout, clock: Callable[[], float] = time.monotonic):
         return self.inner.read_patient(timeout, clock)
 

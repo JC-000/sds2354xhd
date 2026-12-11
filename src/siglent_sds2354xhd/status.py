@@ -819,6 +819,23 @@ DECODE_RESULT_FORMATS: dict[str, str] = {"UART": "ASCii", "IIC": "HEX", "SPI": "
 # source channel on): UART in HEX with parity NONE (19200 8N1), IIC, SPI and CAN in HEX. The replies of IIC, SPI and CAN were identical to the bus 1 replies; the UART reply is
 # the same layout with `0xNN` tokens. Bus 1 is NOT widened: UART HEX on bus 1 is still refused (query.decode_result.other_format).
 DECODE_RESULT_FORMATS_BUS2: dict[str, str] = {"UART": "HEX", "IIC": "HEX", "SPI": "HEX", "CAN": "HEX"}
+# THE ONE TABLE of what the decode result may be read as over the LAN socket (protocol in the driver's canonical spelling, bus). Over a socket the
+# end of the reply is found with a sentinel `*IDN?` behind it (`SocketTransport.query_lf_result`), observed on 2026-12-11 for exactly these pairs, one unit,
+# decode ON, the bus ON, the protocol selected, acquisition stopped, the LAN reply byte-identical to the USB reply (10 of 10 per case) and the sentinel
+# answered after the complete result in every trial:
+#   bus 1 UART (ASCii), IIC, SPI, CAN (CANH) in HEX: live-lan-probe3 A3, 200 of 200;
+#   bus 1 LIN, Manchester, SENT, I2S, CAN FD (no bit-rate switch), FlexRay (5 Mbit/s) and bus 2 UART (HEX, parity NONE), IIC, SPI, CAN (CANH), each populated,
+#   empty and long: live-lan-probe4 B1, 640 of 640 together with the stopped and running UART/CAN cases (the report states the number format only for UART).
+# NOT in it, so refused over LAN with the result query not sent: bus 2 LIN, I2S, Manchester, SENT, CAN FD and FlexRay (not run), MIL-STD-1553 (never read).
+# `Scope.query_lf_result` enforces it from the unit's own state right before the query (`SurfaceMixin._lan_decode_gate`: the table, the number format
+# of DECODE_RESULT_FORMATS (bus 1) or DECODE_RESULT_FORMATS_BUS2, UART on bus 2 with parity NONE, CAN signal CANH, status exactly Stop), so
+# `allow_unverified` cannot widen it. To lift one, add its (protocol, bus) here AFTER a live run has covered it, and say so in docs/protocol-notes.md.
+DECODE_RESULT_LAN: frozenset[tuple[str, int]] = frozenset(
+    {(p, 1) for p in ("UART", "IIC", "SPI", "CAN", "LIN", "MANChester", "IIS", "SENT", "CANFd", "FLEXray")} | {(p, 2) for p in ("UART", "IIC", "SPI", "CAN")})
+# The total wait for the sentinel over LAN (`decode_result`; USB keeps its 10 s read timeout). One bus-2 UART reply took 8104 ms to its first byte (complete
+# and correct, cause not established; the only reply in 1360 over 0.6 s), which a 10 s deadline passes with 1.9 s to spare: 30 s leaves about 3.7 times
+# that. A caller's shorter timeout is still honoured and fails closed (`DecodeResultIncomplete`), never as a truncated result.
+DECODE_RESULT_LAN_TIMEOUT_S = 30.0
 
 # CAN signal type (`:DECode:BUS1:CAN:SIGNal`, 16:27-16:38, decode ON, bus 1 ON, CAN selected): CANH was the found value; CANH and CANL were each
 # set and read back equal; RX, TX, DIFFerential, DIFF, TXRX and CAN_L answered -224 (unit alive). CANH decoded a dominant-HIGH frame, CANL a

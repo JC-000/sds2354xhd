@@ -681,7 +681,7 @@ def test_self_cal_finish_interrupted_in_its_patient_read_marks_the_object():
 
 
 # ------------------------------------------------------------------------------ the decorator
-DECORATED = ("_send", "query", "_query_bytes", "_read_text", "_read_patient", "_put_ese_back", "_sync_ese", "_wait_for", "_alive_ese",
+DECORATED = ("_send", "query", "_query_bytes", "query_lf_result", "_read_text", "_read_patient", "_put_ese_back", "_sync_ese", "_wait_for", "_alive_ese",
              "_read_error", "clear_status", "reset", "_realign", "_confirm_tokens", "_note_ese_read_back", "_late_replies_kept")
 PURE_READS = ("_late_replies_kept",)  # read one class attribute of the transport: nothing is sent, nothing to interrupt
 
@@ -722,7 +722,8 @@ def test_each_decorated_method_marks_the_object_on_an_interrupt(name, exc):
     s.transport = Raising()
     s._ese_original = 0
     s.sync_info = {"notes": []}
-    args = {"_send": (":TRIG:RUN", 1.0, False), "query": ("*IDN?",), "_query_bytes": ("*IDN?", 1.0), "_read_text": (1.0,),
+    args = {"_send": (":TRIG:RUN", 1.0, False), "query": ("*IDN?",), "_query_bytes": ("*IDN?", 1.0),
+            "query_lf_result": (":DEC:BUS1:RES?",), "_read_text": (1.0,),
             "_read_patient": (1.0,), "_wait_for": ("*IDN?", lambda t: True), "_alive_ese": ("x",), "_read_error": (1.0,),
             "_confirm_tokens": ([40, 41], 0, True, "x"), "_note_ese_read_back": (0, False, [])}.get(name, ())
     kwargs = {"confirm": True} if name == "reset" else {}

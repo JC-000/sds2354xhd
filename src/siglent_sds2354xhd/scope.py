@@ -58,7 +58,7 @@ from . import selfcal as _selfcal
 from . import signals as _signals
 from .selfcal import SelfCalMixin
 from .state import PROCESS as _PROCESS_STATE, RECOVERY, SharedState
-from .transport import DEFAULT_LAN_PORT, Transport, open_transport
+from .transport import DEFAULT_LAN_PORT, Transport, is_decode_result_query, open_transport
 from .wavedesc import decode_preamble
 from .waveform import Waveform, decode_samples
 
@@ -121,6 +121,17 @@ FAST_PAIRS = ((1, 3), (2, 4), (1, 4), (2, 3))
 ACQ_SETTLE_S = 3.0  # :ACQ:SRAT? / :ACQ:POIN? lag a depth change by 1-1.5 s even after *OPC? (38 of 48 cases)
 RECENT_CHANGE_S = 5.0  # a setting changed by this driver less than this long ago may not have reached the readings yet
 MEASURE_LAG_WINDOW_S = 10.0  # after a change the readout can lag for several seconds (stale for 8 s in one experiment)
+# OBSERVED 2026-12-11 (docs/protocol-notes.md, "The first value query after :MEAS ON"; LAN and USB alike): a `:MEAS:SIMP:VAL?` sent less than about
+# 18 ms after `:MEAS ON` answered "The number of measurements is zero" in 41 of 57 LAN trials and 15 of 25 USB trials (error queue empty after every
+# null); 18 ms or more after it 2 of 113 LAN and 0 of 35 USB. From the raw trials (b2.jsonl, 128 LAN null trials, 15 USB): a number came within 100 ms in
+# 107 LAN cases (15 of 15 USB) and after 0.647 to 0.746 s in the other 21; in 20 of those 21 the SECOND re-query's reply itself arrived that late
+# (a slow reply, not a long null window), which the query timeout covers, not the polls. So when THIS call switched measurement on and a value reply is
+# that text, `measure` asks again every 0.1 s, ONE budget of 15 rounds per call (1.5 s of sleeping, 2.0 times the longest wait seen), and says how many it
+# needed. Never when the driver did not switch measurement on (0 of 10 null with it already on). `****` is not retried (two re-checks turned `****` into
+# a number after 0.647 and 0.717 s, but `****` is also a real "not measurable" answer).
+MEASURE_NULL_TEXT = "the number of measurements is zero"
+MEASURE_NULL_POLL_S = 0.1
+MEASURE_NULL_MAX_POLLS = 15
 MEASURE_REREAD_S = 0.4  # a second read this long after the first: values that do not change between reads are not evidence of freshness
 VOLT_LEVEL_ITEMS = ("MAX", "MIN", "TOP", "BASE", "MEAN", "CMEAN", "RMS", "CRMS", "MEDIAN")
 MEASURE_SETTLE_S = 1.5  # live check: a measurement 0.3 s after a range change still showed the previous range's values
@@ -535,6 +546,40 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
             self._realign()
         try:
             return self.transport.query_bytes(command, timeout)
+        except WriteTimeout:
+            self.dead = _WRITE_HANG.format(what=repr(command), guidance=hang_guidance())
+            raise InstrumentUnresponsive(self.dead) from None
+        except NoReply as e:
+            raise self._no_reply(command, e) from None
+        except TransportError as e:
+            self._mark_out_of_step(e, f"failed mid-transfer ({type(e).__name__}: {e})")
+            raise
+
+    @_in_flight
+    def query_lf_result(self, command: str, *, timeout: float | None = None) -> str:
+        """The serial-decode result query, the one query whose reply has line feeds inside it and no length header (`query` and `_query_bytes`
+        cannot carry it over a socket: the transport refuses it there). It takes exactly the checks of `query` (dead or out of step, one
+        printable line, no `;`, the cursor rules, the re-alignment of a suspect stream) and hands the transport this one query only: over USB
+        the transport's `query`, over LAN its sentinel path (`SocketTransport.query_lf_result`: the sentinel is written there, not here, so no
+        rule of `_send` / `query` is loosened). The text returned is the same for the same bytes on both transports. Over LAN the table of what
+        was observed (`DECODE_RESULT_LAN`, the number format of the protocol, CAN signal CANH, a stopped acquisition) is enforced HERE, by reads made
+        right before the query, so it cannot be bypassed by any caller or by `allow_unverified`. A result that does not end with its sentinel
+        raises `DecodeResultIncomplete` and CLOSES the LAN connection (no re-alignment is attempted; the session is then a closed LAN session)."""
+        self._guard()
+        require_one_line(command)
+        self._require_single_query(command)
+        self._refuse_cursor_mitem(command)
+        if not is_decode_result_query(command):
+            raise NotAllowed(f"refused, nothing was sent: query_lf_result reads only the serial-decode result, not {command!r}")
+        if self._late_replies_kept():
+            # LAN: the table of what was observed (bus, protocol, number format, CAN signal, a stopped acquisition) is checked HERE, from the
+            # unit, right before the result query, so that no caller (and no `allow_unverified`) reaches the sentinel path with a state the
+            # 2026-12-11 run did not cover (`SurfaceMixin._lan_decode_gate`)
+            self._lan_decode_gate(command)
+        if getattr(self.transport, "stream_suspect", False):
+            self._realign()  # LAN only: put the stream in step before the query goes into one that may hold a late reply
+        try:
+            return self.transport.query_lf_result(command, timeout or self.timeout)
         except WriteTimeout:
             self.dead = _WRITE_HANG.format(what=repr(command), guidance=hang_guidance())
             raise InstrumentUnresponsive(self.dead) from None
@@ -2248,8 +2293,9 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
                 switched.append(name)
             age = self._change_age()
             problem = self._state_problem()
+            rq: dict | None = {} if touched["enable"] else None  # null-text re-queries only after OUR `:MEAS ON` (MEASURE_NULL_TEXT)
             if age is None or age >= MEASURE_LAG_WINDOW_S:
-                values, raw, invalid = self._read_items(names)
+                values, raw, invalid = self._read_items(names, rq)
                 evidence = ("no setting change by this driver is on record" if age is None else
                             f"{age:.0f} s since the last setting change known to the driver") + \
                            " (a single read; changes made at the front panel are not visible to the driver)"
@@ -2261,10 +2307,10 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
                 if wait > 0:
                     self.sleep(wait)  # measured: values read 0.3 s after a range change were still the previous range's
                 waited = max(age, 0.0) + max(wait, 0.0)
-                values, raw, invalid = self._read_items(names)
+                values, raw, invalid = self._read_items(names, rq)
                 stopped = self.trigger_status().strip().lower() in ("stop", "fstop")
                 self.sleep(MEASURE_REREAD_S)
-                v2, r2, inv2 = self._read_items(names)
+                v2, r2, inv2 = self._read_items(names, rq)
                 differs = any(v2[n] is not None and values[n] is not None and v2[n] != values[n] for n in names)
                 values, raw, invalid = v2, r2, inv2
                 if stopped:
@@ -2285,6 +2331,16 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
                 evidence = f"the settle state cannot be relied on: {problem}"
                 mnotes.append(f"{problem}; changes made by earlier calls may be unrecorded, so no measurement can be called settled: "
                               f"{RECOVERY}")
+            if rq:  # at least one value reply was the null text right after our `:MEAS ON`
+                # built from the FINAL values, never from the loop's own bookkeeping: an item that ended on `****` or other text has no number
+                n_rq = rq.get("requeries", 0)
+                no_number = [f"{n} ({raw.get(n, '').strip()[:40]!r})" for n in names if values.get(n) is None]
+                head = (f"the first value query of {', '.join(rq.get('items', []))} after this call switched measurement on answered \"The number of "
+                        f"measurements is zero\" (observed 2026-12-11 within a few milliseconds of `:MEAS ON`); {n_rq} re-quer{'y' if n_rq == 1 else 'ies'} "
+                        f"followed over about {rq.get('waited_s', 0.0):g} s of waiting (every {MEASURE_NULL_POLL_S:g} s; one budget per call, at most "
+                        f"{MEASURE_NULL_MAX_POLLS} rounds = {MEASURE_NULL_MAX_POLLS * MEASURE_NULL_POLL_S:g} s of sleeping, plus the replies), so the values of "
+                        "different items may have been read up to that much apart")
+                mnotes.append(head + (f"; NO NUMBER for: {', '.join(no_number)} (returned as read)" if no_number else "; every item has a number now"))
             acquiring = "unknown"
             if check_acquisition:
                 lv = self._liveness_or_unknown()
@@ -2327,7 +2383,8 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
         return {"source": src, "values": values, "raw": raw, "invalid": invalid, "off_screen_or_stale": implausible,
                 "settled": settled and not invalid, "acquiring": acquiring, "evidence": evidence, "notes": mnotes, "items_left_on": left_on, "restore_problems": problems, "partial_restore": bool(problems),
                 "measurement_switched_on": touched["enable"], "measurement_left_on": meas_left_on,
-                "items_switched_on": list(switched)}
+                "items_switched_on": list(switched),
+                **({"null_requeries": rq.get("requeries", 0), "null_waited_s": rq.get("waited_s", 0.0)} if rq else {})}
 
     def _implausible(self, src: str, values: dict) -> dict[str, str]:
         """Voltage-type values that do not fit the current screen range are reported (never dropped or altered): either legitimately off
@@ -2350,16 +2407,41 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
                 out[item] = f"{v:g} V is {what}"
         return out
 
-    def _read_items(self, names: list[str]) -> tuple[dict, dict, dict]:
+    def _read_items(self, names: list[str], requery: dict | None = None) -> tuple[dict, dict, dict]:
+        """One value query per item. With `requery` (a dict, given only when THIS call switched measurement on), an item whose reply is the null
+        text "The number of measurements is zero" is asked again every `MEASURE_NULL_POLL_S` seconds, at most `MEASURE_NULL_MAX_POLLS` times, and
+        `requery` accumulates {"requeries": queries sent beyond the first round, "waited_s": the sleeps made, "still_null": items still null}.
+        Nothing is slept when no reply is null."""
         values: dict[str, float | None] = {}
         raw: dict[str, str] = {}
         invalid: dict[str, str] = {}
-        for name in names:
+
+        def ask(name: str) -> None:
             text = self.query(f":MEAS:SIMP:VAL? {name}")
             raw[name] = text
             values[name] = parse_float_or_none(text)
+            invalid.pop(name, None)
             if values[name] is None and re.search(r"[A-Za-z]{3,}", text):
                 invalid[name] = text.strip()  # measured: "The number of measurements is zero" and similar
+
+        for name in names:
+            ask(name)
+        if requery is not None:
+            pending = [n for n in names if raw[n].strip().lower() == MEASURE_NULL_TEXT]
+            for n in pending:
+                if n not in requery.setdefault("items", []):
+                    requery["items"].append(n)
+            while pending and requery.get("polls", 0) < MEASURE_NULL_MAX_POLLS:  # ONE budget for the whole call (both reads of the settle path)
+                self.sleep(MEASURE_NULL_POLL_S)
+                requery["polls"] = requery.get("polls", 0) + 1
+                requery["waited_s"] = round(requery.get("waited_s", 0.0) + MEASURE_NULL_POLL_S, 3)
+                for name in list(pending):
+                    requery["requeries"] = requery.get("requeries", 0) + 1
+                    ask(name)
+                    if raw[name].strip().lower() != MEASURE_NULL_TEXT:
+                        pending.remove(name)
+            if pending or requery.get("requeries"):  # nothing is recorded when no reply was null
+                requery["still_null"] = sorted(pending)  # as of the latest read
         return values, raw, invalid
 
     def _restore_measure(self, original: str, src: str, turned_on: bool, items_off: list[str]) -> list[str]:

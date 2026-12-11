@@ -39,6 +39,7 @@ class FakeLanServer:
         self.mute = False
         self.wire = None
         self.stall_after: int | None = None
+        self.merge = False  # the replies to the commands of one receive go out as ONE write (the result and its sentinel in one segment)
         # `delay[text]`: the next answer to that command is held back this many seconds (the unit is busy; it answers in order, so
         # everything behind it waits too). `stray_after[text]`: a list consumed one item per matching command, each sent right after
         # that command was handled (None: nothing): a reply nobody asked for, at an exact point of a conversation. `inject(data)`: at once.
@@ -97,6 +98,7 @@ class FakeLanServer:
                 if not chunk:
                     return
                 buf += chunk
+                merged = bytearray()  # `merge`: the replies of every command in this one receive, sent as ONE write
                 while b"\n" in buf:
                     i = buf.index(b"\n")
                     text = bytes(buf[:i]).decode("ascii").rstrip("\r")
@@ -107,25 +109,29 @@ class FakeLanServer:
                     wait =self.delay.pop(text, 0.0)
                     if wait:
                         time.sleep(wait)
-                    if reply and not stalled:
+                    if reply and self.merge:
+                        merged += reply
+                    elif reply and not stalled:
                         stalled = self._send(conn, reply)
                     later = self.stray_after.get(text)
                     if later:
                         stray = later.pop(0)
                         if stray:
                             self._send(conn, stray)
+                if merged and not stalled:
+                    stalled = self._send(conn, bytes(merged))
         finally:
             try:
                 conn.close()
             except OSError:
                 pass
 
-    # OBSERVED 2026-12-10 (live LAN fetches, one unit): `:WAV:BYT LSB` drew -200 over the socket while `:WAV:BYT?` read LSB, every time
-    # outside the one pause pattern in docs/protocol-notes.md (13 of 13 attributed restore runs in BYTE width, 5 of 5 start-of-fetch writes
-    # in WORD width; accepted over USB, 4 of 4);
-    # the value stayed LSB. `byt_same_rejected` models that (True by default). A write of a DIFFERENT value over LAN was NEVER OBSERVED:
-    # `byt_change` is a labelled TEST FIXTURE, "taken" (the value changes, no error), "ignored" (unchanged, no error) or "rejected"
-    # (unchanged, -200).
+    # OBSERVED 2026-12-10 and 2026-12-11 (live LAN runs, one unit): `:WAV:BYT LSB` drew -200 over the socket while `:WAV:BYT?` read LSB, at
+    # 68 of 70 trials at pauses of 0 to 500 ms (70 of 70 before a burst) and 5 of 5 as the first command of a connection on 12-11 (the 5 restores accepted after a pause on 12-10 did not
+    # reproduce; docs/protocol-notes.md); accepted over USB (4 of 4 on 12-10, 20 of 20 on 12-11). The value stayed LSB.
+    # `byt_same_rejected` models that (True by default), with no pause involved. `:WAV:BYT MSB` drew -200 over LAN too (5 of 5 on 12-11, read-back LSB), so
+    # an ACCEPTED write of a DIFFERENT value over LAN was NEVER OBSERVED: `byt_change` is a labelled TEST FIXTURE, "taken" (the value changes,
+    # no error), "ignored" (unchanged, no error) or "rejected" (unchanged, -200; the variant the 12-11 MSB sends match).
     BYT_WRITE = re.compile(r"^:WAV(?:eform)?:BYT(?:eorder)?\s+(LSB|MSB)$", re.IGNORECASE)
 
     def _byte_order_write(self, text: str) -> bool:

@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import Callable
 
 from .blocks import PNG_MAGIC, parse_block
-from .errors import LanSilent, WriteTimeout, NoReply, NotAllowed, TransportError
+from .errors import DecodeResultIncomplete, LanSilent, WriteTimeout, NoReply, NotAllowed, TransportError
 from .state import lock_path
 
 __all__ = ["Transport", "UsbtmcTransport", "SocketTransport", "UsbDevice", "NoReply", "TransportError",
@@ -195,6 +195,12 @@ class Transport(ABC):
     def query(self, command: str, timeout: float | None = None) -> str:
         """A text query: the reply decoded and stripped of surrounding whitespace."""
         return self.query_bytes(command, timeout).decode("ascii", errors="replace").strip()
+
+    def query_lf_result(self, command: str, timeout: float | None = None) -> str:
+        """The serial-decode result query (`:DECode:BUS<n>:RESult?`, the one reply with line feeds inside it and no length header): the
+        reply decoded and stripped, exactly as `query` returns it. Over USB the reply is one message, so this IS `query`; only the socket
+        transport needs its own way to find the end (`SocketTransport.query_lf_result`)."""
+        return self.query(command, timeout)
 
     def query_block(self, command: str, timeout: float | None = None) -> bytes:
         """A binary-block query: the payload, by the declared length."""
@@ -525,8 +531,20 @@ class UsbtmcTransport(Transport):
 _LF = b"\n"
 _MODEL = "SDS2354XHD"  # the *IDN? model field with the space removed
 # The one query whose reply has LF inside it and no length header (the decode result, rows separated by LF, one message over USB):
-# over a socket its end cannot be told from the end of a row, so it is not sent. Any spelling of the header from `DEC`.
+# over a socket nothing in the reply tells its end from the end of a row (the populated CAN reply ends with ONE LF, like every row
+# separator). `write()` / `query()` / `query_bytes()` therefore refuse it on a socket, in any spelling of the header from `DEC`; the
+# one way to send it is `SocketTransport.query_lf_result` (a sentinel `*IDN?` behind it, see there).
 _LF_INSIDE_REPLY = re.compile(r"\s*:?DEC(?:ODE|OD|O)?\s*:\s*BUS\d*\s*:\s*RES(?:ULT|UL|U)?\s*\?", re.IGNORECASE)
+# The sentinel of that path: the exact text of the session's own identity query, written by `query_lf_result` itself and never through
+# `Scope._send` / `Scope.query` (whose "no `?`" and "one line" rules stay as they are).
+_SENTINEL_QUERY = b"*IDN?"
+
+
+def is_decode_result_query(text: str) -> bool:
+    """Is `text` the serial-decode result query (any spelling of its header)? The only query `query_lf_result` accepts. One printable ASCII
+    line: a control character (an embedded LF) or a non-ASCII character is refused, whatever the header regex lets between its parts."""
+    text = text.strip()
+    return text.isascii() and text.isprintable() and bool(_LF_INSIDE_REPLY.fullmatch(text))
 
 
 # `:WAV:DATA?` in any spelling the driver or the raw path could send: the one reply observed with two LF after its block
@@ -553,7 +571,11 @@ class SocketTransport(Transport):
 
     lan = True
     keeps_late_replies = True  # TCP keeps a reply that comes after its request timed out: it answers the next read (R49-1)
-    MAX_LINE = 64 * 1024  # a text reply is bounded: the only long LF-free text, the decode result, is refused over LAN
+    MAX_LINE = 64 * 1024  # a text reply is bounded: the only long LF-free text, the decode result, has its own path (`query_lf_result`)
+    # The most a decode result plus its sentinel may add up to before `query_lf_result` gives up. The largest reply seen was 9226 bytes
+    # (I2S, 560 rows, 2026-12-11; the next 2721 bytes, bus 2 UART); 32 KiB is 3.5 times that, above the 20000 characters the tool can hand back
+    # (`max_chars`), and half of MAX_LINE, so a runaway stream is cut early. A reply that would not fit is an error, never a cut result.
+    MAX_RESULT = 32 * 1024
 
     def __init__(self, host: str, port: int = DEFAULT_LAN_PORT, serial: str | None = None, timeout: float = DEFAULT_TIMEOUT_S,
                  lock_timeout: float = 10.0, max_message: int = DEFAULT_MAX_MESSAGE,
@@ -572,6 +594,7 @@ class SocketTransport(Transport):
         self._awaiting = False  # a query was written and its reply not yet read
         self._data_query = False  # the query written last is `:WAV:DATA?` (the one reply observed with two LF)
         self._suspect = False  # a reply may be on its way (or here) that nobody waits for any more
+        self._idn_line: bytes | None = None  # the identity line this session received at connect, without its LF: the result sentinel
         self._lock = _FileLock(lock_timeout)
         self._lock.acquire()  # BEFORE the connect: the scope serves one client, so nobody else may be connected from here
         try:
@@ -622,6 +645,7 @@ class SocketTransport(Transport):
             self._close_socket("the serial does not match")
             raise TransportError("the serial number in the scope's *IDN? reply does not match the configured serial "
                                  "(SDS2354XHD_SERIAL or --serial): the connection was closed and nothing else was sent")
+        self._idn_line = raw[:-1] if raw.endswith(_LF) else raw  # kept byte for byte: `query_lf_result` looks for exactly this line
 
     # -- helpers ---------------------------------------------------------
     @property
@@ -722,13 +746,19 @@ class SocketTransport(Transport):
             data += _LF  # without the LF the scope waits and never runs the command (observed)
         if _LF_INSIDE_REPLY.match(data.decode("ascii", errors="replace")):
             raise NotAllowed("refused over the LAN, nothing was sent: the serial-decode result is one reply with line feeds inside it and "
-                             "no length header, a socket has no end-of-message, and nothing observed says how a socket ends it. "
-                             "Read it over USB (docs/protocol-notes.md, \"LAN socket\")")
-        sock = self._require_open()
-        sock.settimeout(max(self._t(timeout), 0.001))
+                             "no length header, and a socket has no end-of-message. It is read only through its own path "
+                             "(`query_lf_result`: a sentinel `*IDN?` behind it), which the driver opens for the bus and protocols "
+                             "observed that way and for nothing else; the rest is read over USB (docs/protocol-notes.md, \"LAN socket\")")
+        self._require_open()
         text = data.decode("ascii", errors="replace")
         self._awaiting = "?" in text  # a reply is owed: if it does not come in time it may still arrive (stream_suspect)
         self._data_query = bool(_DATA_QUERY.match(text))
+        self._transmit(data, timeout)
+
+    def _transmit(self, data: bytes, timeout: float | None) -> None:
+        """The one place bytes are written to the socket (`write()` and `query_lf_result()`): all of `data` in one `sendall`."""
+        sock = self._require_open()
+        sock.settimeout(max(self._t(timeout), 0.001))
         try:
             sock.sendall(data)  # the whole command in one write
         except socket.timeout:
@@ -737,6 +767,82 @@ class SocketTransport(Transport):
         except OSError as e:
             self._close_socket(f"write failed: {e.strerror or type(e).__name__}")
             raise TransportError(f"LAN write failed ({e.strerror or type(e).__name__}): the socket was closed") from e
+
+    def query_lf_result(self, command: str, timeout: float | None = None) -> str:
+        """The serial-decode result over a socket, ended by a sentinel (observed 2026-12-11, one unit, bus 1, UART / I2C / SPI / CAN, 200 of 200
+        trials: an `*IDN?` sent right behind the result query, as a separate write or in the same write, was answered after the complete
+        result, as the next bytes in the stream; the LAN reply was byte-identical to the USB reply, 10 of 10 per case).
+
+        THE ONE NAMED PATH for this: the sentinel is written HERE, in one write with the query (`<query> LF *IDN? LF`), and nowhere else; it does
+        not go through `Scope._send` or `Scope.query`, so none of their rules (no `?` in a write, one line, no `;`) is loosened for it. Only the
+        decode result query is accepted. The reply is complete when the buffer ENDS with LF + the exact identity line this session
+        received at connect + LF; the result is everything before that identity line (its own closing LF kept: the same bytes the USB
+        message carries), decoded and stripped as `query` does, so both transports return the same text for the same bytes.
+
+        Not complete, and never returned as if it were: the total time (`timeout`, from the write) runs out without the sentinel, or more than
+        `MAX_RESULT` bytes of result arrive (the same whatever the segments), or the peer closes or the read fails mid-reply, or the read is
+        interrupted. In EVERY such case the socket is CLOSED right there and `DecodeResultIncomplete` is raised (an interrupt is re-raised as it
+        is, after the close). There is no re-alignment after a failed result read: a late result is many lines (rows can look like block headers,
+        and a re-alignment reads only a few strays), so the stream cannot be shown to be in step again. The error is a `ScopeError`, not a
+        `TransportError` (the unit may be answering well: it is not a link failure and is not counted toward the MCP "not answering" latch). The
+        next call opens a new connection (the MCP server does that for every tool call; a library user opens a new session).
+
+        STATED LIMIT: nothing marks the end of the result itself (the populated CAN reply ends with one LF, like every row separator), so a result
+        whose last row IS the identity line cannot be told from the sentinel, and an identity line inside a result followed by more rows would end
+        it early. No guard is added for that beyond requiring the sentinel to be the final bytes. An EMPTY reply (no bytes before the sentinel) was
+        never observed (the empty tables seen were a header line and LF LF) and is not accepted as complete."""
+        if not is_decode_result_query(command):
+            raise NotAllowed("refused, nothing was sent: query_lf_result reads only the serial-decode result (`:DECode:BUS<n>:RESult?`)")
+        idn = self._idn_line
+        if not idn or _LF in idn:
+            raise NotAllowed("refused, nothing was sent: this LAN session has no identity line to end a decode result by")
+        self._require_open()
+        if self.stream_suspect:  # normally never: `Scope` re-aligns first. Not asked here: a stray reply cannot be told from the result
+            raise NotAllowed("refused, nothing was sent: bytes that no query asked for are in the LAN stream (the next command re-aligns first); "
+                             "the decode result was not queried")
+        query = command.strip()
+        marker = _LF + idn + _LF
+        cap = self.MAX_RESULT + len(idn) + 1  # the result (its closing LF included) and the identity line with its LF
+        total = self._t(timeout)
+        self._awaiting = True
+        self._data_query = False
+        have = 0  # bytes of reply that had arrived (kept here: closing the socket clears the buffer)
+        why = ""
+        try:
+            deadline = time.monotonic() + total
+            self._transmit(query.encode("ascii") + _LF + _SENTINEL_QUERY + _LF, timeout)
+            while True:
+                if self._skip_lf and self._buf[:1] == _LF:
+                    del self._buf[:1]  # the second LF of a block before: not part of this reply
+                    self._skip_lf = False
+                have = len(self._buf)
+                if have > cap:  # checked first: the cap does not depend on how the bytes were cut into segments
+                    why = f"the result is larger than {self.MAX_RESULT} bytes (and more may be on its way)"
+                    break
+                if self._buf.endswith(marker):
+                    out = bytes(self._buf[:have - len(idn) - 1])
+                    self._buf.clear()
+                    self._skip_lf = False
+                    self._awaiting = False
+                    return out.decode("ascii", errors="replace").strip()
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    why = f"the identity line that ends it did not come within {total:g} s"
+                    break
+                try:
+                    self._more(left)
+                except TransportError as e:  # the peer closed or the read failed (the socket is already closed)
+                    why = str(e)
+                    break
+        except BaseException:
+            self._close_socket("the decode result read was interrupted")  # an interrupt (or a failed write): nothing about this stream is known
+            raise
+        self._close_socket("the decode result did not end")
+        raise DecodeResultIncomplete(
+            f"no complete decode result: the query {query} and the identity query *IDN? were sent, {have} bytes of reply had arrived, and {why}. "
+            "Nothing partial is returned. The LAN connection was CLOSED: after a result that did not end the stream cannot be shown to be in step "
+            "(a late result has many rows, which no re-alignment can read), so nothing is re-aligned. The unit is not reported as hung; the next "
+            "tool call opens a new connection (a library user opens a new session)")
 
     def read_message(self, timeout: float | None = None) -> bytes:
         try:

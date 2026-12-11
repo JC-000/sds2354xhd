@@ -1,8 +1,10 @@
 """The waveform byte order over the LAN (`:WAV:BYT`), after the live runs of 2026-12-10.
 
 OBSERVED (docs/protocol-notes.md, "Waveform fetch over LAN"): over the socket the unit answered `:WAV:BYT LSB` with -200 while
-`:WAV:BYT?` read LSB, every time it was sent outside the one pause pattern of docs/protocol-notes.md (13 of 13 attributed restore runs in
-BYTE width, 5 of 5 start-of-fetch writes in WORD width); over USB the same text was accepted (4 of 4). The value stayed LSB. The cause is not established. So over a transport that keeps
+`:WAV:BYT?` read LSB, every time it was sent except in five restores after a pause on 2026-12-10 (13 of 13 attributed restore runs in
+BYTE width outside those, 5 of 5 start-of-fetch writes in WORD width); on 2026-12-11 it drew -200 in 68 of 70 trials with a pause of 0 to 500 ms before it (9 or 10 of 10
+each) and 70 of 70 before a burst, and in 90 of 90 trials over 18 variants (the first command of a connection and 17 preceding commands): the pause observation did NOT reproduce, and nothing
+here depends on a pause. Over USB the same text was accepted (4 of 4 on 12-10, 20 of 20 on 12-11). The value stayed LSB. The cause is not established. So over a transport that keeps
 late replies (LAN) the driver does not send `:WAV:BYT <value>` when the byte order it has just read already equals the value it
 wants. A write of a DIFFERENT value over LAN was NEVER OBSERVED: `FakeLanServer.byt_change` is a labelled test fixture ("taken",
 "ignored", "rejected"), and the driver decodes by the order it READS BACK in each. USB sends what it always sent."""

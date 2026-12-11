@@ -451,7 +451,11 @@ async def sds_measure(
     source is switched to `source` for the reads and put back. If the call fails,
     every restore step is still tried and the error text says in brackets what could
     not be put back (nothing is sent once the scope has stopped answering).
-    A value the scope cannot compute is null; `raw` has the scope's text.
+    A value the scope cannot compute is null; `raw` has the scope's text. Right after `:MEAS ON` the unit answers "The number of measurements is zero" to
+    a value query sent in the first few milliseconds (2026-12-11, LAN and USB alike: 41 of 57 LAN and 15 of 25 USB queries under about 18 ms after it, 2 of 113 and
+    0 of 35 later): when THIS call switched measurement on and a reply is that text, the tool asks again every 0.1 s, one budget of 15 rounds per call (1.5 s of sleeping; the longest wait seen was 0.746 s), and
+    returns `null_requeries` and `null_waited_s` and a note built from the final values (only when a null was seen; it lists any item that still has no number); still null at the bound, the null is returned as read.
+    Nothing is retried when measurement was already on, and nothing is waited when no reply is null.
     Also returned: `acquiring` (true / false / "unknown", as in sds_status; FALSE means the counter stayed at 0 while running in AUTO, so
     the values are not live: `settled` is then false and a note says why; a flat non-zero counter is only "unknown"),
     `settled` and `evidence` (see docs/mcp-tools.md: only changes made through this driver are known; front-panel changes are
@@ -631,6 +635,10 @@ async def sds_decode_result(bus: Literal[1, 2], max_chars: int = Field(default=4
     (open, docs/protocol-notes.md). Anything else (other protocols or formats on bus 2, FlexRay and CAN FD on bus 2, other formats,
     MIL-STD-1553, a running acquisition) is refused as unverified. Two bus 2 observations, no cause claimed: a read with the acquisition RUNNING gave the same text as after the stop
     (UART, once; this tool still requires it stopped), and a read with bus 2 OFF still returned the full table (UART, once): that reply is stale, not live, so the tool refuses with the bus off.
+    OVER LAN (2026-12-11, one unit, two live runs): read for bus 1 UART, IIC, SPI, CAN, LIN, Manchester, SENT, I2S, CAN FD and FlexRay and for bus 2 UART (parity NONE), IIC, SPI and CAN; the reply has no end marker of its own (14 of 34 case sets ended with a single LF), so a sentinel `*IDN?` is sent behind the query and the result is what comes before
+    the identity line (the LAN reply was byte-identical to the USB reply in every case; the sentinel came after the complete result in 840 of 840 trials; one reply took 8.1 s to start, so the wait is up to 30 s). Bus 2 LIN, I2S, Manchester, SENT, CAN FD and FlexRay (not run) and MIL-STD-1553 are refused over LAN with the
+    result query not sent (read them over USB); over LAN it also needs the acquisition exactly `Stop`ped, and CAN with the signal type CANH (the run's states). If the sentinel does not come in time, or the result is over 32 KiB, or the connection fails mid-reply, the call fails with
+    an incomplete-result error, nothing partial is returned, and the LAN connection is closed (nothing is re-aligned; the next tool call opens a new connection; the unit is not reported as hung). A result that ends with the unit's own identity line could not be told from the sentinel (not observed).
     A state with decode, the bus or a source channel off is refused too (with decode off the unit answers an empty table, `i2c,address,data;`,
     2026-12-09 15:08:07, which says nothing: the tool reports decode as off). CAN: the signal type (`CANH` or `CANL`) is read and returned as
     `can_signal`; with the wrong one the unit returns garbage of the same shape: a reply with that shape (id 0x000, length 0, no data, ack `no`), or whose length does not match its data, is returned raw with a note, not as a record. Fields whose meaning was not worked out come back by position

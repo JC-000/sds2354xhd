@@ -53,6 +53,12 @@ class ScopeError(SdsError):
     """The scope answered, but not as expected, or a request was invalid."""
 
 
+class DecodeResultIncomplete(ScopeError):
+    """A decode result over the LAN socket did not end with its sentinel (deadline, over the size cap, the peer closed, the read failed). The
+    LAN connection was closed and nothing partial is returned. Deliberately NOT a `TransportError`: the unit may be answering well, so it
+    does not count toward the MCP server's "not answering" latch, and the next call simply opens a new connection."""
+
+
 class CommandRejected(ScopeError):
     """The scope queued errors after a command. `errors` is a list of ScpiError."""
 

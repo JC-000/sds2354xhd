@@ -21,7 +21,7 @@ from .decode_results import (CANFD_GARBAGE_NOTE, HEADER_ONLY_NOTES, PARSERS, PAR
 from .errors import NotAllowed, ScopeError
 from .groups import PER_SOURCE_LEVEL_GROUPS, GroupMixin, coerce_bool, group, source_name
 from .scpi import canon_reply, choose, onoff, parse_int
-from .status import (DECODE_RESULT_FORMATS, DECODE_RESULT_FORMATS_BUS2, HOLD_MODES, HOLDOFF_OBSERVED, MATH_SET_OPERATIONS, PARTNER_ONE_WAY, PARTNER_SOURCES,
+from .status import (DECODE_RESULT_FORMATS, DECODE_RESULT_FORMATS_BUS2, DECODE_RESULT_LAN, DECODE_RESULT_LAN_TIMEOUT_S, HOLD_MODES, HOLDOFF_OBSERVED, MATH_SET_OPERATIONS, PARTNER_ONE_WAY, PARTNER_SOURCES,
                      TIME_LIMIT_OBSERVED)
 
 TRIGGER_TYPES = ("EDGE", "PULSe", "SLOPe", "INTerval", "PATTern", "RUNT", "WINDow", "DROPout", "VIDeo",
@@ -52,6 +52,14 @@ def _bus(bus: int) -> int:
     if isinstance(bus, bool) or not isinstance(bus, int) or bus not in (1, 2):
         raise ValueError(f"decode bus must be 1 or 2, not {bus!r}")
     return bus
+
+
+_LAN_DECODE_REFUSED = ("refused over the LAN, the decode result query and its sentinel were not sent ({sent}): over a socket the end of the result is "
+                       "found with a sentinel `*IDN?` behind it, which was observed (2026-12-11, one unit) for bus 1 with UART, IIC, SPI, CAN, LIN, Manchester, "
+                       "SENT, I2S, CAN FD and FlexRay and for bus 2 with UART, IIC, SPI and CAN only, and {what} is not covered. Read it over USB (docs/protocol-notes.md, \"LAN socket\")")
+_LAN_NOTHING_SENT = "nothing at all was sent for this call"
+_LAN_READS_SENT = ("the state reads before the result (:DEC?, :DEC:BUS<n>?, :DEC:BUS<n>:PROT?, the source channel reads, :FORM?, the UART parity and CAN "
+                   "signal reads and :TRIG:STAT?, up to the refusal) may have gone out")
 
 
 def top_applied(applied: dict) -> bool | None:
@@ -534,6 +542,50 @@ class SurfaceMixin(GroupMixin):
                           "Decode threshold setters are ignored while decode is off")
         return st
 
+    def _require_decode_sources(self, n: int, g) -> None:
+        """Every analog source channel of the selected decode protocol must be on (the state every result was observed in)."""
+        for f in g.fields:
+            if f.kind == "s" and f.readable:
+                src = self.query(g.header(f, n) + "?").strip()
+                if src.upper().startswith("C") and not self._source_on(src):
+                    raise NotAllowed(f"decode bus {n} reads {src} ({f.key}), which is off: switch it on first")
+
+    def _lan_decode_gate(self, command: str) -> None:
+        """LAN only, called by `Scope.query_lf_result` right before the result query goes out (so it cannot be bypassed, `allow_unverified`
+        included): the state in which the 2026-12-11 runs read the result over the socket, read from the unit now. A (protocol, bus) pair in
+        `DECODE_RESULT_LAN`, the number format that pair was read in, bus 2 UART with parity NONE, for CAN the signal type CANH (the runs were dominant HIGH), and the
+        trigger status exactly `Stop` (`FStop` and a running acquisition were never observed over LAN). Anything else is refused and the
+        result query is not sent."""
+        m = re.search(r"BUS\s*(\d+)", command, re.IGNORECASE)
+        n = int(m.group(1)) if m else 0
+        if not any(b == n for _, b in DECODE_RESULT_LAN):
+            raise NotAllowed(_LAN_DECODE_REFUSED.format(what=f"bus {n}", sent=_LAN_NOTHING_SENT))
+        if command.strip() != f":DEC:BUS{n}:RES?":  # only the spelling the runs used (not BUS01, not spaces inside the header)
+            raise NotAllowed(_LAN_DECODE_REFUSED.format(what=f"the spelling {command.strip()!r} of the query", sent=_LAN_NOTHING_SENT))
+        if not self._b(":DEC?"):
+            raise NotAllowed(_LAN_DECODE_REFUSED.format(what="decode switched off (the pairs were read with decode ON)", sent=_LAN_READS_SENT))
+        if not self._b(f":DEC:BUS{n}?"):
+            raise NotAllowed(_LAN_DECODE_REFUSED.format(what=f"decode bus {n} switched off (the pairs were read with the bus ON)", sent=_LAN_READS_SENT))
+        proto = canon_reply(self.query(f":DEC:BUS{n}:PROT?"), DECODE_PROTOCOLS)
+        if (proto, n) not in DECODE_RESULT_LAN:
+            raise NotAllowed(_LAN_DECODE_REFUSED.format(what=f"protocol {proto or '(unreadable)'} on bus {n}", sent=_LAN_READS_SENT))
+        fmt = canon_reply(self.query(f":DEC:BUS{n}:FORM?"), DECODE_FORMATS)
+        if fmt != (DECODE_RESULT_FORMATS_BUS2 if n == 2 else DECODE_RESULT_FORMATS).get(proto):
+            raise NotAllowed(_LAN_DECODE_REFUSED.format(what=f"number format {fmt or '(unreadable)'} for {proto} on bus {n}", sent=_LAN_READS_SENT))
+        if n == 2 and proto == "UART":  # the bus 2 UART reply was read with parity NONE only
+            g2 = group("decode.uart")
+            parity = canon_reply(self.query(g2.header(g2.field("parity"), n) + "?"), ("NONE", "ODD", "EVEN", "MARK", "SPACe"))
+            if parity != "NONE":
+                raise NotAllowed(_LAN_DECODE_REFUSED.format(what=f"UART parity {parity or '(unreadable)'} on bus 2 (only NONE was read)", sent=_LAN_READS_SENT))
+        self._require_decode_sources(n, group(f"decode.{proto.lower()}"))
+        if proto == "CAN":
+            sig = canon_reply(self.query(group("decode.can").header(group("decode.can").field("signal"), n) + "?"), ("CANH", "CANL"))
+            if sig != "CANH":
+                raise NotAllowed(_LAN_DECODE_REFUSED.format(what=f"CAN signal type {sig or '(unreadable)'}", sent=_LAN_READS_SENT))
+        status = self.trigger_status().strip()
+        if status.lower() != "stop":
+            raise NotAllowed(_LAN_DECODE_REFUSED.format(what=f"trigger status {status[:20]!r} (only Stop was observed)", sent=_LAN_READS_SENT))
+
     def decode_result(self, bus: int, max_chars: int = 4000) -> dict:
         """The decoded frames of a bus: the raw reply in `result` and, when it has the shape observed, the parsed records under a key named
         for the protocol (`uart`, `iic`, `spi`, `lin`, `can`, `iis`, `manchester`, `sent`, `canfd`, `flexray`; see `decode_results.py` for each shape).
@@ -554,6 +606,11 @@ class SurfaceMixin(GroupMixin):
         acquisition RUNNING gave the same text as the read after the stop (UART, once; the tool still requires it stopped), and a read with bus 2 OFF still returned the
         full UART table (UART, once): that reply is stale, not live, so the tool refuses with the bus off.
 
+        OVER LAN (2026-12-11, one unit): only what `DECODE_RESULT_LAN` lists (bus 1: UART, IIC, SPI, CAN, LIN, Manchester, SENT, I2S, CAN FD, FlexRay; bus 2:
+        UART with parity NONE, IIC, SPI, CAN): the result is ended by a sentinel `*IDN?` (`Scope.query_lf_result`, docs/protocol-notes.md "Decode results
+        over LAN"), waited for up to `DECODE_RESULT_LAN_TIMEOUT_S` (30 s; one reply took 8.1 s to its first byte), and is the same text as over USB. Any other
+        pair is refused after the state reads and before the result query. Everything else here applies on both transports.
+
         CUT RESULTS: a frame that runs past the right edge of the screen is not returned whole. Where the evidence shows how that looks the
         result carries `frame_cut_suspected` and a `warnings` entry for IIC, CAN FD and FlexRay only (the reply has no closing `;`; the cut IIC reply was the
         address only, the cut CAN FD and FlexRay replies ended inside the data cells).
@@ -562,6 +619,9 @@ class SurfaceMixin(GroupMixin):
         the reply, so put the whole frame on the screen (a slower timebase) before trusting a short result."""
         n = _bus(bus)
         self._require_verified("query.decode_result")
+        over_lan = self._late_replies_kept()  # True over the socket transport only (the same test the LAN re-alignment uses)
+        if over_lan and not any(b == n for _, b in DECODE_RESULT_LAN):
+            raise NotAllowed(_LAN_DECODE_REFUSED.format(what=f"bus {n}", sent=_LAN_NOTHING_SENT))
         if not self._b(":DEC?"):
             raise NotAllowed("decode is switched off: its result was not queried (with decode off the unit answers an empty "
                              "table, which says nothing about the bus). Switch decode on with sds_decode first")
@@ -570,6 +630,9 @@ class SurfaceMixin(GroupMixin):
         proto = canon_reply(self.query(f":DEC:BUS{n}:PROT?"), DECODE_PROTOCOLS)
         if proto not in DECODE_PROTOCOLS:
             raise ScopeError(f"decode bus {n} has protocol {proto!r}")
+        if over_lan and (proto, n) not in DECODE_RESULT_LAN:
+            raise NotAllowed(_LAN_DECODE_REFUSED.format(what=f"protocol {proto} on bus {n}",
+                                                        sent="the reads :DEC?, :DEC:BUS<n>? and :DEC:BUS<n>:PROT? went out, nothing else"))
         if proto not in DECODE_RESULT_FORMATS:
             self._require_verified("query.decode_result.other_protocol")  # MIL-STD-1553 was never queried (CAN FD and FlexRay: bus 1, HEX, 2026-12-10)
         fmt = canon_reply(self.query(f":DEC:BUS{n}:FORM?"), DECODE_FORMATS)
@@ -590,11 +653,7 @@ class SurfaceMixin(GroupMixin):
                         self._require_verified("query.decode_result.other_bus")
                     except NotAllowed as ex:
                         raise NotAllowed(f"{ex} Bus 2 UART reads parity {parity or '(unreadable)'}: the HEX reply was seen with parity NONE only. The result was not queried.") from None
-        for f in g.fields:
-            if f.kind == "s" and f.readable:
-                src = self.query(g.header(f, n) + "?").strip()
-                if src.upper().startswith("C") and not self._source_on(src):
-                    raise NotAllowed(f"decode bus {n} reads {src} ({f.key}), which is off: switch it on first")
+        self._require_decode_sources(n, g)
         can_signal = None
         if proto == "CAN":
             can_signal = canon_reply(self.query(g.header(g.field("signal"), n) + "?"), ("CANH", "CANL"))
@@ -603,7 +662,8 @@ class SurfaceMixin(GroupMixin):
         if self.trigger_status().strip().lower() not in ("stop", "fstop"):
             # observed with the acquisition stopped only; this method does not stop it
             self._require_verified("query.decode_result.running")
-        text = self.query(f":DEC:BUS{n}:RES?", timeout=10.0)
+        # USB: the plain query with its 10 s read timeout; LAN: ended by a sentinel (transport.py), under DECODE_RESULT_LAN_TIMEOUT_S in all
+        text = self.query_lf_result(f":DEC:BUS{n}:RES?", timeout=DECODE_RESULT_LAN_TIMEOUT_S if over_lan else 10.0)
         out: dict[str, Any] = {"bus": n, "protocol": proto, "format": fmt, "result": text[:max_chars], "truncated": len(text) > max_chars,
                                "length": len(text)}
         if can_signal is not None:
