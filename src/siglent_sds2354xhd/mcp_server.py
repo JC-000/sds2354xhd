@@ -9,6 +9,7 @@ instrument I/O runs in a worker thread so the event loop stays free.
 from __future__ import annotations
 
 import json
+import os
 import threading
 import time
 from contextlib import contextmanager
@@ -21,7 +22,7 @@ from mcp.server.mcpserver.utilities.types import Image
 from mcp.types import ToolAnnotations
 from pydantic import Field
 
-from .errors import hang_guidance, with_notes, InstrumentUnresponsive, NoReply, SdsError, TransportError, WriteTimeout
+from .errors import hang_guidance, with_notes, InstrumentUnresponsive, LanSilent, NoReply, SdsError, TransportError, WriteTimeout
 from .files import CSV_MAX_POINTS, check_waveform_output, resolve_output, save_png, save_waveform
 from .groups import describe
 from . import selfcal as selfcal_mod
@@ -34,7 +35,8 @@ RAW_REPLY_LIMIT = 8000
 mcp = MCPServer(
     "sds2354xhd",
     instructions=(
-        "Controls one Siglent SDS2354X HD oscilloscope (4 analog channels, 350 MHz) over USB. "
+        "Controls one Siglent SDS2354X HD oscilloscope (4 analog channels, 350 MHz) over USB, or over its LAN socket when the server was started with "
+        "SDS2354XHD_HOST (the same tools, guards and refusals either way; the LAN socket serves one client at a time). "
         "Which options are installed (for example a waveform generator) is reported by sds_identify "
         "under options: do not assume any. Call sds_status first and read what is set before changing "
         "anything: every setting you change alters what the person at the bench sees, so leave the "
@@ -120,7 +122,7 @@ def session(wait_s: float = 20, allow_latched: bool = False, selfcal: str = "ref
                             "again and sds_health_check passes)")
         opened = None
         try:
-            with connect(lock_timeout=max(10.0, wait_s), selfcal=selfcal) as scope:
+            with connect(lock_timeout=max(10.0, wait_s), selfcal=selfcal, **_lan_options()) as scope:
                 opened = scope
                 signals.checkpoint()  # a stop asked for during the open and the sync: abandon the call before it starts
                 yield scope
@@ -145,6 +147,11 @@ def session(wait_s: float = 20, allow_latched: bool = False, selfcal: str = "ref
         except SdsError as e:
             if isinstance(e, InstrumentUnresponsive) or (opened is not None and opened.dead):
                 _unresponsive = str(e)
+            elif isinstance(e, LanSilent):
+                # the first exchange of a LAN session got no reply: latched as a hang is (USB latches silence at session start), so that
+                # the next tool call does not send another `*IDN?` to a port that may be held by another client or a unit that is not
+                # answering. `sds_health_check` is the deliberate way to look again.
+                _unresponsive = f"{e} Run sds_health_check when the other client is gone or the unit has been recovered."
             elif isinstance(e, WriteTimeout):
                 # also inside connect() (the session sync): the scope stopped accepting USB writes, the second
                 # hang class. The first one may be a hiccup; the second in a row is called a hang.
@@ -155,13 +162,28 @@ def session(wait_s: float = 20, allow_latched: bool = False, selfcal: str = "ref
             elif opened is not None and isinstance(e, TransportError) and not isinstance(e, NoReply):
                 _transport_failures += 1
                 if _transport_failures >= TRANSPORT_FAILURES_TO_LATCH:
-                    _unresponsive = (f"USB transfers to the scope keep failing ({e}); treat it as not "
+                    link = "LAN" if opened.transport.name == "lan" else "USB"  # (`.transport.name` is the one read allowed outside Scope)
+                    _unresponsive = (f"{link} transfers to the scope keep failing ({e}); treat it as not "
                                      "answering. " + hang_guidance())
             raise ToolError(with_notes(e)) from e  # the notes say what a failed restore left changed
         except ValueError as e:
             raise ToolError(with_notes(e)) from e
     finally:
         _lock.release()
+
+
+def _lan_options() -> dict[str, Any]:
+    """The LAN socket, only when `SDS2354XHD_HOST` is set (and `SDS2354XHD_PORT`, default 5025): explicit, never discovered, never a
+    fallback. Unset: no option is passed and the call is the USB one, unchanged."""
+    host = (os.environ.get("SDS2354XHD_HOST") or "").strip()
+    if not host:
+        return {}
+    port_text = (os.environ.get("SDS2354XHD_PORT") or "").strip()
+    try:
+        port = int(port_text) if port_text else 5025
+    except ValueError:
+        raise ToolError("SDS2354XHD_PORT must be a number from 1 to 65535") from None
+    return {"host": host, "port": port}
 
 
 def _refuse_if_stopping() -> None:
@@ -1041,7 +1063,7 @@ async def sds_waveform(
     last page; if it no longer reads stopped the read is abandoned there, nothing more is sent and no run). Already stopped = read and leave it stopped; running in AUTO or
     NORMal trigger mode = the driver stops it, confirms the stop, reads (any page count) and sets it running again, and the result's `notes` say so
     and whether the acquisition restarted (a warning if it stayed Arm: not seen to restart, as the dead state looked at 200 us/div; never
-    set running again after a missed reply, a transport error or an interrupt: it is then left stopped and the error says so); any other running state
+    set running again after a missed reply, a transport error or an interrupt: it is then left stopped and the error says so; nor when the pointer restore could not be confirmed or its read-back met a status that is not Stop/FStop: the result then says whether the unit runs is not known, or is left as the unit has it); any other running state
     (SINGle armed, forced, roll), sequence mode ON while running (untested), or a status the driver does not know (empty, garbled) = refused before anything is
     sent: stop it first (stop_first=true, or sds_control stop) or wait for the single to complete. Cost of a read of a RUNNING acquisition: the acquisition
     restarts (the counter and any averaging start over; in NORMal trigger mode there is a blind window for the length of the read); to read several

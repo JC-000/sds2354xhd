@@ -1,0 +1,257 @@
+{
+ "basic": {
+  "commands": [
+   "*ESE?",
+   "*ESE <token>",
+   "*ESE?",
+   "*ESE <token>",
+   ":SYST:ERR?",
+   "*IDN?",
+   ":TIMebase:SCALe?",
+   ":TIMebase:SCALe 2.0E-06",
+   ":SYST:ERR?",
+   ":TIMebase:SCALe?",
+   ":SYST:ERR?",
+   ":SYST:ERR?"
+  ],
+  "ctrl": 4,
+  "halts": [
+   129,
+   1,
+   129,
+   1
+  ],
+  "outcome": [
+   "1.00E-06",
+   "2.00E-06",
+   [
+    -222
+   ]
+  ]
+ },
+ "fetch": {
+  "commands": [
+   "*ESE?",
+   "*ESE <token>",
+   "*ESE?",
+   "*ESE <token>",
+   ":SYST:ERR?",
+   "*IDN?",
+   ":CHAN1:SWIT?",
+   ":TRIG:STOP",
+   ":SYST:ERR?",
+   ":TRIG:STAT?",
+   ":WAV:SOUR?",
+   ":WAV:WIDT?",
+   ":WAV:STAR?",
+   ":WAV:POIN?",
+   ":WAV:INT?",
+   ":WAV:BYT?",
+   ":CHAN1:SWIT?",
+   ":ACQ:POIN?",
+   ":TRIG:STAT?",
+   ":WAV:MAXP?",
+   ":ACQ:SRAT?",
+   ":TRIG:STAT?",
+   ":WAV:SOUR C1",
+   ":SYST:ERR?",
+   ":WAV:WIDT BYTE",
+   ":SYST:ERR?",
+   ":WAV:INT 1",
+   ":SYST:ERR?",
+   ":WAV:STAR 0",
+   ":SYST:ERR?",
+   ":WAV:POIN 200",
+   ":SYST:ERR?",
+   ":TRIG:STAT?",
+   ":WAV:PRE?",
+   ":TRIG:STAT?",
+   ":WAV:DATA?",
+   ":TIM:DEL?",
+   ":TIM:SCAL?",
+   ":TRIG:STAT?",
+   ":WAV:SOUR C1",
+   ":WAV:WIDT BYTE",
+   ":WAV:STAR 0",
+   ":WAV:POIN 0",
+   ":WAV:INT 1",
+   ":WAV:BYT LSB",
+   ":SYST:ERR?",
+   "*OPC?"
+  ],
+  "ctrl": 4,
+  "halts": [
+   129,
+   1,
+   129,
+   1
+  ],
+  "outcome": [
+   200,
+   "1"
+  ]
+ },
+ "health": {
+  "commands": [
+   "*ESE?",
+   "*ESE <token>",
+   "*ESE?",
+   "*ESE <token>",
+   ":SYST:ERR?",
+   "*IDN?",
+   "*ESE <token>",
+   "*ESE?",
+   "*ESE <token>",
+   "*IDN?",
+   ":SYST:ERR?"
+  ],
+  "ctrl": 4,
+  "halts": [
+   129,
+   1,
+   129,
+   1
+  ],
+  "outcome": [
+   true
+  ]
+ },
+ "lost_reply": {
+  "commands": [
+   "*ESE?",
+   "*ESE <token>",
+   "*ESE?",
+   "*ESE <token>",
+   ":SYST:ERR?",
+   "*IDN?",
+   ":TIMebase:SCALe?",
+   "*ESE <token>",
+   "*ESE?",
+   "*ESE <token>",
+   ":SYST:ERR?",
+   ":TIMebase:SCALe?"
+  ],
+  "ctrl": 6,
+  "halts": [
+   129,
+   1,
+   129,
+   1,
+   129,
+   1
+  ],
+  "outcome": [
+   "NoReply",
+   "1.00E-06"
+  ]
+ },
+ "not_applicable": {
+  "commands": [
+   "*ESE?",
+   "*ESE <token>",
+   "*ESE?",
+   "*ESE <token>",
+   ":SYST:ERR?",
+   "*IDN?",
+   ":HISTory:TIME?",
+   "*ESE <token>",
+   "*ESE?",
+   "*ESE <token>",
+   ":SYST:ERR?",
+   ":SYST:ERR?",
+   "*IDN?",
+   "*OPC?"
+  ],
+  "ctrl": 6,
+  "halts": [
+   129,
+   1,
+   129,
+   1,
+   129,
+   1
+  ],
+  "outcome": [
+   "NotApplicableNow",
+   "1"
+  ]
+ },
+ "screenshot": {
+  "commands": [
+   "*ESE?",
+   "*ESE <token>",
+   "*ESE?",
+   "*ESE <token>",
+   ":SYST:ERR?",
+   "*IDN?",
+   ":PRIN? PNG",
+   "*OPC?"
+  ],
+  "ctrl": 4,
+  "halts": [
+   129,
+   1,
+   129,
+   1
+  ],
+  "outcome": [
+   101,
+   "1"
+  ]
+ },
+ "set_then_query": {
+  "commands": [
+   "*ESE?",
+   "*ESE <token>",
+   "*ESE?",
+   "*ESE <token>",
+   ":SYST:ERR?",
+   "*IDN?",
+   ":TIMebase:SCALe 5.0E-06",
+   ":SYST:ERR?",
+   ":TIMebase:SCALe?",
+   "*OPC?"
+  ],
+  "ctrl": 4,
+  "halts": [
+   129,
+   1,
+   129,
+   1
+  ],
+  "outcome": [
+   "5.00E-06",
+   "1"
+  ]
+ },
+ "unknown_query": {
+  "commands": [
+   "*ESE?",
+   "*ESE <token>",
+   "*ESE?",
+   "*ESE <token>",
+   ":SYST:ERR?",
+   "*IDN?",
+   ":NOSUCH:THING?",
+   "*ESE <token>",
+   "*ESE?",
+   "*ESE <token>",
+   ":SYST:ERR?",
+   ":SYST:ERR?",
+   "*OPC?"
+  ],
+  "ctrl": 6,
+  "halts": [
+   129,
+   1,
+   129,
+   1,
+   129,
+   1
+  ],
+  "outcome": [
+   "NoReply",
+   "1"
+  ]
+ }
+}

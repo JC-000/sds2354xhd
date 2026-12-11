@@ -1396,6 +1396,7 @@ def test_the_pointer_entry_is_removed_after_a_confirmed_restore_dropped_after_a_
             state["restore"] = True  # everything after the data page is the restore
         elif state["restore"] and text == ":WAV:POIN 0" and outcome == "rejected":
             fake.push_error(-222, "Data out of range")
+            fake.state["WAVeform:POINt"] = 50  # the unit really refused it (an error whose pointers read back as found is no rejection)
         elif state["restore"] and text == ":SYST:ERR?" and outcome == "unknown" and not state.get("lost"):
             state["lost"] = True
             fake.replies.clear()
@@ -1414,9 +1415,21 @@ def test_the_pointer_entry_is_removed_after_a_confirmed_restore_dropped_after_a_
 
 def test_restore_waveform_reports_rejected_when_the_error_queue_has_an_entry():
     fake, s = mk()
+    def refuse(text):
+        if text == ":WAV:STAR 7":
+            fake.push_error(-222, "Data out of range")
+            fake.state["WAVeform:STARt"] = 0  # the unit really refused it: the pointer reads back as it was
+
+    hook(fake, refuse)
+    fake.trigger_status = "Stop"  # (the read-back is sent only while the unit reads stopped)
+    notes = []
+    assert s._restore_waveform({"STAR": "7"}, notes) == "rejected" and "-222" in notes[0] and "STAR reads '0' now, was '7'" in notes[0]
+    fake, s = mk()
+    fake.trigger_status = "Stop"
     hook(fake, lambda text: fake.push_error(-222, "Data out of range") if text == ":WAV:STAR 7" else None)
     notes = []
-    assert s._restore_waveform({"STAR": "7"}, notes) == "rejected" and "-222" in notes[0]
+    assert s._restore_waveform({"STAR": "7"}, notes) == "confirmed" and notes == []  # an error, and the read-back says it is as found
+    assert "-222" in s._restore_info[0]  # said as a note, not as a warning
     assert s._restore_waveform({}, notes) == "nothing"
 
 

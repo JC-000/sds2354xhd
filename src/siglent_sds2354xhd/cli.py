@@ -20,7 +20,11 @@ def _print(obj) -> None:
 
 def _build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="sds2354xhd", description=__doc__)
-    ap.add_argument("--serial", help="USB serial number (default $SDS2354XHD_SERIAL, else the only scope)")
+    ap.add_argument("--serial", help="USB serial number (default $SDS2354XHD_SERIAL, else the only scope); with --host the serial in the *IDN? reply must match it")
+    ap.add_argument("--host", help="use the scope's LAN socket at this host name or address instead of USB (explicit: nothing is "
+                    "discovered, there is no fallback; the SCPI port is plain text and unauthenticated: trusted networks only; the scope "
+                    "serves one network client at a time)")
+    ap.add_argument("--port", type=int, default=5025, help="TCP port for --host (default 5025)")
     ap.add_argument("--timeout", type=float, default=5.0, help="reply timeout in seconds (default 5)")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("devices", help="list SDS2000X HD scopes on USB without opening them")
@@ -152,8 +156,9 @@ def _main(args) -> int:
             resolve_output(args.output, "screenshot", "png", args.overwrite)
         elif args.cmd == "waveform":
             check_waveform_output(args.output, f"waveform-{_channel(args.channel)}", args.format, args.overwrite)
+        lan = {"host": args.host, "port": args.port} if args.host is not None else {}  # no --host: the USB call, unchanged
         with connect(serial=args.serial, timeout=args.timeout,
-                     selfcal="finish" if args.cmd == "self-cal-finish" else "refuse") as scope:
+                     selfcal="finish" if args.cmd == "self-cal-finish" else "refuse", **lan) as scope:
             return _run(args, scope)
     except (SdsError, ValueError) as e:
         print(f"error: {with_notes(e)}", file=sys.stderr)

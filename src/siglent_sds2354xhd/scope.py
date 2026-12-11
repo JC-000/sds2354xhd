@@ -58,7 +58,7 @@ from . import selfcal as _selfcal
 from . import signals as _signals
 from .selfcal import SelfCalMixin
 from .state import PROCESS as _PROCESS_STATE, RECOVERY, SharedState
-from .transport import Transport, open_transport
+from .transport import DEFAULT_LAN_PORT, Transport, open_transport
 from .wavedesc import decode_preamble
 from .waveform import Waveform, decode_samples
 
@@ -317,6 +317,9 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
     _ese_original: int | None = field(default=None, init=False, repr=False)
     _idn_text: str | None = field(default=None, init=False, repr=False)
     _last_token: int = field(default=0, init=False, repr=False)
+    # Over a transport that keeps late replies (LAN) the "`*ESE` does not work here" verdict belongs to THIS session, not to the process
+    # (`_disable_ese`): a later session tries the route again, because without it a missed reply ends the LAN session (`_realign`).
+    _ese_off: str | None = field(default=None, init=False, repr=False)
     sync_mode: str = field(default_factory=lambda: os.environ.get("SDS2354XHD_SYNC", "auto").strip().lower())
     sync_info: dict = field(default_factory=dict, init=False)
     wallclock: Callable[[], float] = field(default=time.time, repr=False)  # wall clock for the shared settle state (tests inject one)
@@ -327,8 +330,8 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
     allow_unverified: bool = field(default=False, init=False)
     # True only while `slow_write`'s `*OPC?` wait runs: that query's `_guard()` takes no checkpoint (it belongs to the write's exchange).
     _no_checkpoint: bool = field(default=False, init=False, repr=False)
-    # Per process: once the `*ESE` sentinel has failed to read back (or the scope rejected it),
-    # it is not tried again by any Scope in this process. The reason is in `sync_info`. No safety reason for the process-wide scope is
+    # Per process on USB (over LAN it is the instance's `_ese_off`): once the `*ESE` sentinel has failed to read back (or the scope
+    # rejected it), it is not tried again by any Scope in this process. The reason is in `sync_info`. No safety reason for the process-wide scope is
     # written down anywhere (docs/safety.md, docs/protocol-notes.md); it is the simplest "do not retry a method that failed". A later
     # session of the same process says in its note that it made no `*ESE` exchange (stage 3, 2026-12-08: the old note read like a new finding).
     _ese_disabled: ClassVar[str | None] = None
@@ -402,6 +405,8 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
                              "string, is refused); queries go through query() (a query sent as a write would leave its reply "
                              "unread for the next read to mistake for its own)")
         self._refuse_cursor_mitem(command)  # the set form `:CURSor:MITem <...>`: no evidence for it, the query hung the unit every time
+        if getattr(self.transport, "stream_suspect", False):
+            self._realign()  # LAN only: a reply may be in the stream that nobody waits for; nothing goes out before it is shown to be in step
         if mark and self._affects_readings(command):
             self._mark_changed()
         try:
@@ -505,6 +510,8 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
         self._refuse_cursor_mitem(command)
         if is_cursor_value_query(command):
             self._require_cursors_on(command)
+        if getattr(self.transport, "stream_suspect", False):
+            self._realign()  # LAN only: put the stream in step before a plain query is sent into one that may hold a late reply
         try:
             return self.transport.query(command, timeout or self.timeout)
         except WriteTimeout:
@@ -524,6 +531,8 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
         self._refuse_cursor_mitem(command)
         if is_cursor_value_query(command):
             self._require_cursors_on(command)
+        if getattr(self.transport, "stream_suspect", False):
+            self._realign()
         try:
             return self.transport.query_bytes(command, timeout)
         except WriteTimeout:
@@ -545,6 +554,37 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
     @_in_flight
     def _read_text(self, timeout: float) -> str:
         return self.transport.read_message(timeout).decode("ascii", errors="replace").strip()
+
+    @_in_flight
+    def _realign(self) -> None:
+        """The transport says a reply may be in its stream that nobody is waiting for (`stream_suspect`: a missed reply, an interrupted
+        read, bytes that came unasked; only a transport that keeps late replies sets it, so never on USB). Before anything else is sent,
+        the stream is put in step with the session's own `*ESE` sentinel (`_alive`): two different tokens, each written and read back,
+        read until their replies come in a row, every reply ahead of them discarded (`_confirm_tokens`). That rests on two assumptions: the
+        scope answers in order (observed in 15 of 15 trials behind a pending screenshot render and 10 of 10 for fast queries sent in a row
+        without one; a slow command that is not a screenshot is assumed, not observed) and at most one stray reply is in the stream. Nothing is sent first and nothing is retried. Silence is the hang signature, exactly as
+        for any liveness check (`_alive` latches).
+
+        Where that cannot be done (the session has no `*ESE` route: an `*IDN?` reply has the same text every time, so an earlier
+        `*IDN?` reply would pass for the sentinel's) the link is closed with a clear error instead of sending a query into a stream that
+        may hold a late reply."""
+        try:
+            dead = self._alive("a reply that did not arrive in time")
+        except ScopeError as e:
+            # the replies could not be put in step (more strays than the driver reads, or a trickle): the link is closed, as without a route
+            why = (f"the reply stream could not be put in step again ({e}). The LAN connection was closed and nothing more was sent; "
+                   "open a new session")
+            self.transport.abandon(why)
+            raise TransportError(why) from e
+        if dead:
+            raise dead
+        if getattr(self.transport, "stream_suspect", False):
+            why = ("a reply was missed (or bytes arrived that no query asked for) and the session cannot show that its reply stream is in "
+                   "step again: it has no `*ESE` token route to do it with (SDS2354XHD_SYNC=idn, or the route failed earlier), and the "
+                   "`*IDN?` text is the same every time. Over a socket a late reply is kept, not lost. The LAN connection was closed and "
+                   "nothing more was sent; open a new session")
+            self.transport.abandon(why)
+            raise TransportError(why)
 
     @_in_flight
     def _read_patient(self, timeout: float) -> bytes | None:
@@ -660,9 +700,53 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
         status, data = _leftover.read(self._leftover_now())
         return data.get(_leftover.ESE) if status == _leftover.OK else None
 
+    @_in_flight
+    def _late_replies_kept(self) -> bool:
+        """True over a transport that keeps a reply that arrived after its request timed out (LAN)."""
+        try:
+            return self.transport.keeps_late_replies is True
+        except AttributeError:
+            return False
+
+    def _ese_off_why(self) -> str | None:
+        """Why the `*ESE` route is off, or None. Per process on USB (a class attribute, as it always was); per session over LAN."""
+        return self._ese_off if self._late_replies_kept() else Scope._ese_disabled
+
     def _disable_ese(self, why: str) -> None:
+        if self._late_replies_kept():
+            self._ese_off = why
+            self.sync_info.setdefault("notes", []).append(f"*ESE sentinel disabled for this session: {why}")
+            return
         Scope._ese_disabled = why
         self.sync_info.setdefault("notes", []).append(f"*ESE sentinel disabled for this process: {why}")
+
+    def _stray_timeout(self) -> float:
+        """How long one more read waits for the sentinel after a reply that was not it arrived. USB: the liveness timeout. Where late
+        replies are kept (LAN) a reply that arrives is progress, not silence, so the next read gets the whole budget (liveness +
+        health), exactly as the first one: a unit that is slow twice in a row does not lose its `*ESE` route. Bounded by the number of
+        strays read (8 at most)."""
+        return self.liveness_timeout + self.health_timeout if self._late_replies_kept() else self.liveness_timeout
+
+    def _deadline(self, budget: float) -> float | None:
+        """Over LAN: the time by which one wait for the sentinel must be over whatever arrives meanwhile, twice its budget from now (a
+        reply that arrives is progress, but a unit that trickles strays does not keep a call alive for ever). None on USB (no cap)."""
+        return time.monotonic() + 2 * budget if self._late_replies_kept() else None
+
+    def _read_stray(self, budget: float, deadline: float | None) -> str:
+        """One more read for the sentinel after a reply that was not it: until `deadline` (`_deadline`; USB: `budget` long)."""
+        if deadline is None:
+            return self._read_text(budget)
+        out_of_step = ScopeError(f"replies are out of step with the commands (the sentinel did not come within {2 * budget:g} s while "
+                                 "other replies kept arriving); reopen the scope")
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise out_of_step
+        try:
+            return self._read_text(left)  # up to the cap: a reply that arrives is progress
+        except NoReply:
+            if left < budget:  # the cap ended the wait with less than a whole budget of silence: strays kept coming, not silence
+                raise out_of_step from None
+            raise
 
     def sync(self) -> str:
         """Put the reply stream in step before trusting anything: replies left in the
@@ -680,7 +764,7 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
         leftover record before the token goes out; if they cannot be, the exchange goes
         ahead all the same and `sync_info` and the status report say so. Any problem with
         it (rejection, an error-queue entry, a token that does not read back, an
-        unexpected shape, silence) disables the method for the rest of the process and
+        unexpected shape, silence) disables the method for the rest of the process (over LAN: for the rest of the session) and
         falls back to "idn": it NEVER declares the scope hung by itself.
         Method "idn": discard until quiet, then wait for the exact `*IDN?` text and
         drain the error queue. Only silence for the whole patient `*IDN?` check latches
@@ -715,12 +799,14 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
         self.sync_info = {"requested": mode, "method": None, "notes": [], "ese_original": None}
         self._flush_quiet()
         if mode != "idn":
-            if Scope._ese_disabled and mode == "auto":
-                # The verdict is per PROCESS (a class attribute), so this session may be a later one than the one that reached it:
-                # say that no `*ESE` exchange was made here, and what the earlier one found.
+            off = self._ese_off_why()
+            if off and mode == "auto":
+                # On USB the verdict is per PROCESS (a class attribute), so this session may be a later one than the one that reached it:
+                # say that no `*ESE` exchange was made here, and what the earlier one found. Over LAN it is per session (a second
+                # `sync()` of the same session lands here).
                 self.sync_info["notes"].append(
-                    f"*ESE sentinel not tried in this sync: it was disabled earlier in this process ({Scope._ese_disabled}); "
-                    "this sync made no *ESE exchange")
+                    f"*ESE sentinel not tried in this sync: it was disabled earlier in this "
+                    f"{'session' if self._late_replies_kept() else 'process'} ({off}); this sync made no *ESE exchange")
             elif self._sync_ese():
                 self.sync_method = self.sync_info["method"] = "ese"
                 return "ese"
@@ -752,8 +838,26 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
         Never latches."""
         notes = self.sync_info["notes"]
         original = None
+        suspect = bool(getattr(self.transport, "stream_suspect", False))  # LAN only: a reply may be in the stream that nobody waits for
+        had_original = self._ese_original is not None
+        if suspect and not had_original and self._late_replies_kept():
+            # Fail closed (R51-1): the stream may hold a stray, and with no `*ESE` original of this session there is nothing to realign
+            # with before the original is read; a stray read as the original would be written back as if it were the value found.
+            self._disable_ese("the reply stream was suspect and this session has no *ESE original to realign with first")
+            return False
+        first_to = self._stray_timeout()  # over LAN the whole budget for the first reads, as for every later one
+        if suspect and had_original:
+            # LAN, a later sync of a session that missed a reply or was interrupted: a late reply could be read below as the `*ESE?`
+            # ORIGINAL and written back. The token exchange of the session (two different tokens, `_confirm_tokens`) first reads every
+            # reply ahead of it and discards it.
+            if not self._alive_ese("the session sync after a missed reply"):
+                return False
+            if getattr(self.transport, "stream_suspect", False):
+                # bytes arrived again right after the realignment: the stream is not shown to be in step, so the original is not read
+                self._disable_ese("bytes arrived that no query asked for right after the realignment of the session sync")
+                return False
         try:
-            text = self.transport.query("*ESE?", self.liveness_timeout)
+            text = self.transport.query("*ESE?", first_to)
         except NoReply:
             self._disable_ese("*ESE? was not answered")
             return False
@@ -779,9 +883,14 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
                          "instrument uses this lock path the entry may have been its: that instrument then keeps the token in *ESE.)")
         self._ese_original = original
         self.sync_info["ese_original"] = original
-        if left is None and original in {t for t in self._token_values()} and original:
+        # The note "restored as found" is a claim about the end of the exchange: over LAN after a missed reply it is only made when the
+        # read-back below says so (R50-1); elsewhere it is the old text (the put-back is written, not read back).
+        verify = suspect and self._late_replies_kept()
+        look_back = left is None and original in {t for t in self._token_values()} and bool(original)
+        if look_back and not verify:
             notes.append(f"*ESE was {original}, a value the sentinel could have left behind: restored as found")
-        token = self._token(exclude=(found, *((left["token"], *(left.get("also") or ())) if left is not None else ())))
+        avoid = (found, *((left["token"], *(left.get("also") or ())) if left is not None else ()))
+        token = self._token(exclude=avoid)
         # BEFORE the token is written. A matched entry is kept (its original, and its token beside the new one); a dropped one is
         # replaced. If the record cannot be written the exchange goes ahead all the same (see `_ese_record`).
         self._ese_record(original, token, keep=matched, what="the session sync")
@@ -789,14 +898,17 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
         try:
             self.transport.write(f"*ESE {token}", self.timeout)
             try:
-                got = self.transport.query("*ESE?", self.liveness_timeout)
+                deadline = self._deadline(first_to)
+                got = self.transport.query("*ESE?", first_to)
                 for _ in range(8):
                     if self._nr1(got) == token:
                         ok = True
                         break
-                    got = self._read_text(self.liveness_timeout)
+                    got = self._read_stray(first_to, deadline)
             except NoReply:
                 pass
+            if ok and getattr(self.transport, "stream_suspect", False):
+                self.transport.stream_suspect = False  # the token came back: everything ahead of it was read and discarded
             if not ok:
                 self._disable_ese(f"the token {token} did not read back from *ESE?")
         except SdsError as e:
@@ -807,6 +919,12 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
             raise
         finally:
             self._put_ese_back(notes)
+        if verify:
+            if ok:
+                self._note_ese_read_back(original, look_back, notes)
+            else:  # a reply may still be owed: the read-back would read it and call it the register's value
+                notes.append(f"*ESE {original} was written back; it was not read back because the token exchange did not complete "
+                             "and a reply may still be owed")
         if ok:
             # a rejected or half-accepted write would have queued an error: it counts as a failure too
             try:
@@ -825,6 +943,24 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
                 return False
         return ok
 
+    @_in_flight
+    def _note_ese_read_back(self, original: int, look_back: bool, notes: list[str]) -> None:
+        """LAN, a sync that began with a suspect stream: after the put-back, read `*ESE?` and say what it reads. "Restored as found" is
+        written only when the read-back equals the value found (or recorded as the original); otherwise the note says what it reads."""
+        try:
+            text = self.transport.query("*ESE?", self._stray_timeout())
+        except SdsError as e:
+            notes.append(f"*ESE could not be read back after the put-back ({type(e).__name__}): the original {original} was written, "
+                         "what it reads now is not known")
+            return
+        now = self._nr1(text)
+        if now == original:
+            notes.append(f"*ESE read back as {original} after the put-back: restored as found"
+                         + (" (a value the sentinel could have left behind)" if look_back else ""))
+        else:
+            notes.append(f"*ESE was NOT restored: it reads {text.strip()[:30]!r} now, the value found was {original}; "
+                         "set it back by hand if it matters")
+
     @classmethod
     def _token_values(cls) -> set[int]:
         return {32 + sum(b for b in (1, 4, 8, 16) if i & b) for i in range(32)}
@@ -838,7 +974,7 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
         answers to the missed query, whatever they look like) are discarded.
         Returns None if answering; otherwise latches this object and returns the
         error."""
-        if self.sync_method == "ese" and Scope._ese_disabled is None:
+        if self.sync_method == "ese" and self._ese_off_why() is None:
             if self._alive_ese(what):
                 return None
             # the *ESE route failed (silence or no read-back): never a verdict by itself; the
@@ -863,6 +999,14 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
         if not once:
             n = max(1, math.ceil(self.health_timeout / 5.0))
             tries += [self.health_timeout / n] * n
+        if getattr(self.transport, "keeps_late_replies", False):
+            # Over TCP a reply whose request timed out is NOT lost: it stays in the stream. Re-sending the sentinel would queue a second
+            # reply behind the first, so it is sent ONCE and waited for the whole budget (the "lost" rule below is USB's).
+            tries = [sum(tries)]
+        # Each further read, after a reply that was not the sentinel's, waits as long as the first (LAN: a reply that arrives is progress,
+        # the unit is answering, only slowly: R50-2); USB keeps the liveness timeout.
+        stray_to = tries[0] if self._late_replies_kept() else self.liveness_timeout
+        deadline = self._deadline(stray_to)  # LAN: the whole wait, strays included, ends at twice the budget (R51-5)
         text = None
         mine = False  # did THIS wait note the missed reply (a health check or a session sync: no query went unanswered before it)
         try:
@@ -880,7 +1024,7 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
             for _ in range(8):
                 if matches(text):
                     break
-                text = self._read_text(self.liveness_timeout)
+                text = self._read_stray(stray_to, deadline)
             else:
                 raise ScopeError("replies are out of step with the commands (the sync reply is not among the "
                                  "strays); reopen the scope")
@@ -894,19 +1038,31 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
     @_in_flight
     def _alive_ese(self, what: str) -> bool:
         """True if the `*ESE` sentinel came back (stream in step, scope answering). False on
-        anything else, with the method disabled for the process: the caller falls back to `*IDN?`."""
+        anything else, with the method disabled (USB: for the process; LAN: for this session): the caller falls back to `*IDN?`."""
         token = self._token()
         if self._ese_original is None:  # the original is not known: no token is written, the `*IDN?` check decides
             return False
-        self._ese_record(self._ese_original, token, keep=True, what=f"the check after {what!r}")  # goes ahead if it cannot be recorded
+        # Two tokens only where a stray may be in the stream (the flag is set); a check on a clean stream (a health check) sends the one
+        # token, the same commands as the USB sync.
+        lan = self._late_replies_kept() and bool(getattr(self.transport, "stream_suspect", False))
+        tokens = [token, self._token()] if lan else [token]
+        if not lan:
+            self._ese_record(self._ese_original, token, keep=True, what=f"the check after {what!r}")  # goes ahead if it cannot be recorded
         ok = False
         try:
-            self.transport.write(f"*ESE {token}", self.timeout)
             try:
-                self._wait_for("*ESE?", lambda t: self._nr1(t) == token)
+                if lan:
+                    # LAN: a stray reply equal to one token value would pass for it, so TWO different tokens are sent, each with its own
+                    # `*ESE?`, and the stream counts as aligned only when their replies come in a row, in order (`_confirm_tokens`)
+                    self._confirm_tokens(tokens, self._ese_original, True, f"the check after {what!r}")
+                else:
+                    self.transport.write(f"*ESE {token}", self.timeout)
+                    self._wait_for("*ESE?", lambda t: self._nr1(t) == token)
                 ok = True
+                if getattr(self.transport, "stream_suspect", False):
+                    self.transport.stream_suspect = False  # the token(s) came back: every reply ahead of them was read and discarded
             except (NoReply, ScopeError):
-                self._disable_ese(f"the token {token} did not read back after {what!r}")
+                self._disable_ese(f"the token {tokens[-1]} did not read back after {what!r}")
         except SdsError as e:
             self._disable_ese(f"{type(e).__name__}: {e}")
         except BaseException as e:
@@ -916,6 +1072,36 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
         finally:
             self._put_ese_back()
         return ok
+
+    @_in_flight
+    def _confirm_tokens(self, tokens: list[int], original: int, keep: bool, what: str) -> None:
+        """LAN only. The realignment's command sequence, for tokens `[t1, t2]` (two different values):
+
+            `*ESE t1`, `*ESE?`  read until a reply reads t1 (anything else ahead of it is a stray and is discarded);
+            `*ESE t2`, `*ESE?`  read until a reply reads t2; whatever comes first is skipped (t1 again: a stray equal to t1 was taken
+                                for the first reply and the real one is still to come; or any other stray).
+
+        The stream is accepted as aligned only when a t2 reply follows the t1 reply. A single stray reply ahead of the tokens, whatever
+        its value, cannot produce that: one stray equal to t1 is followed by the real t1, which is skipped before t2; one stray equal to
+        t2 sits ahead of t1 and is skipped. This assumes the scope answers in order and that at most one stray is in the stream (observed
+        for fast queries only); a stray that arrives BETWEEN the two replies with the value t2 would be accepted for it.
+        The original and each token are in the leftover record before that token is written. Raises NoReply (silence) or ScopeError."""
+        stray_to = self._stray_timeout()
+        for i, tok in enumerate(tokens):
+            self._ese_record(original, tok, keep=keep or i > 0, what=what)  # goes ahead if it cannot be recorded
+            self.transport.write(f"*ESE {tok}", self.timeout)
+            if i == 0:
+                self._wait_for("*ESE?", lambda t, tok=tok: self._nr1(t) == tok)
+                continue
+            deadline = self._deadline(stray_to)
+            got = self.transport.query("*ESE?", stray_to)
+            for _ in range(8):
+                if self._nr1(got) == tok:
+                    break
+                # the earlier token (the real reply behind a stray that was taken for it) or any other stray: skipped, not accepted
+                got = self._read_stray(stray_to, deadline)
+            else:
+                raise ScopeError("replies are out of step with the commands (the second token is not among the replies); reopen the scope")
 
     def _alive_idn(self, what: str) -> InstrumentUnresponsive | None:
         try:
@@ -2392,6 +2578,8 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
         can_autostop = False
         stopped_by_us = False
         wav_keep = wav_undecided = wav_mine = False  # the pointer entry of the leftover record: kept / cannot be judged / written by this read
+        byt_found: str | None = None  # the byte order the unit read at the start of this fetch (LAN only uses it), None: not read / unreadable
+        byte_order = "LSB"  # the order the WORD data is decoded by: the driver's assumption on USB, the order read back over LAN
 
         def left_behind(stopped: bool = True) -> list[str]:
             """What an interrupt or an abandoned fetch may have left. `stopped=False`: the caller words the acquisition itself."""
@@ -2406,15 +2594,20 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
             """The pointers back, then (if the driver stopped the acquisition, and not after silence) `:TRIG:RUN`. Both are sent only if
             `:TRIG:STAT?` reads a known stopped status right now (the pointer restore is `:WAV:` too). Returns "ran" (the run was sent
             and confirmed), "left" (not run: the unit read stopped, or nothing was to be sent), "running" (the unit read a running
-            status: NOTHING was sent) or "unknown" (the status could not be read or is not known: NOTHING was sent)."""
+            status: NOTHING was sent), "unknown" (the status could not be read or is not known: NOTHING was sent), "withheld" (the
+            pointer restore did not end with a stopped status read right before the run: no run was sent) or "unconfirmed" (the run
+            was tried and its confirmation failed: whether the acquisition runs is not known)."""
             ran = False
             try:
                 if (saved or (run_too and stopped_by_us)) and not self.dead:
                     try:
                         seen = self.trigger_status().strip()
                     except SdsError as e:
+                        not_done = ([f"the :WAV: pointer restore ({', '.join(saved)} not put back)"] if saved else []) \
+                            + (["the run"] if run_too and stopped_by_us else [])
                         problems.append(f"the status could not be read after the read ({e}): no pointer restore and no run were sent, "
-                                        "and whether the acquisition is running is not known")
+                                        "and whether the acquisition is running is not known"
+                                        + (f". NOT done: {'; '.join(not_done)}" if not_done else ""))
                         return "unknown"
                     kind = _status_class(seen)
                     if kind != "stopped":
@@ -2423,16 +2616,35 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
                                         + ("; the :WAV: readout pointers are left as the read set them" if saved else ""))
                         return "running" if kind == "running" else "unknown"
                 outcome = self._restore_waveform(saved, problems)
+                notes.extend(self._restore_info)  # (what is worth a note, not a warning; a replaced `_restore_waveform` leaves it empty)
+                self._restore_info = ()
                 if outcome in ("confirmed", "rejected") and (wav_mine or wav_keep):
                     # confirmed: the pointers are as found again. REJECTED: the scope queued an error for the restore; an entry whose
                     # restore the scope refuses must not be tried again by every later read, so it goes too (said in the result).
                     self._leftover_update(lambda d: d.pop(_leftover.WAV, None) if self._wav_mine(d.get(_leftover.WAV)) else None)
-                if run_too and stopped_by_us and not self.dead:
+                if outcome == "running":
+                    # the read-back met a running status: nothing more goes out, and the unit is NOT said to be stopped
+                    problems.append("the unit read a running status during the read-back of the waveform pointers (restarted during it?): "
+                                    "no run was sent and nothing more; the acquisition is left as the unit has it"
+                                    + ("; the pointers that were not read back are not known (see above)" if saved else ""))
+                    return "running"
+                if run_too and stopped_by_us and not self.dead and outcome == "unknown":
+                    # a reply of the restore was missed, or its confirmation or read-back could not be completed: the last status read
+                    # was not a stopped one right before the run (or none was read after the restore), so no run goes out
+                    problems.append("the acquisition was stopped for the fetch and was NOT set running again: the pointer restore could not "
+                                    "be completed or confirmed (see above), so the status was not read as stopped right before the run "
+                                    "(R51-4). Whether the acquisition is running now is not known: look at the screen, set it running "
+                                    "again with run if it should run")
+                    return "withheld"
+                elif run_too and stopped_by_us and not self.dead:
                     try:
                         self.run()  # put it back as it was found
                         ran = True
+                    except CommandRejected as e:  # the unit answered with an error: the run did not take, it stays stopped
+                        problems.append(f"the acquisition was stopped for the fetch and could not be set running again ({e})")
                     except SdsError as e:
                         problems.append(f"the acquisition was stopped for the fetch and could not be set running again ({e})")
+                        return "unconfirmed"  # the run may have gone out: its confirmation read got no reply (or it was refused before sending)
             except BaseException as e:
                 if self._is_interrupt(e):  # it landed in the restore itself: the restore ends there
                     self._interrupted(e, "the restore after a waveform fetch", left_behind())
@@ -2494,6 +2706,7 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
                 # this read, not recorded as an "original".
                 found = {k: _leftover.wav_value(k, v) for k, v in replies.items()}
                 saved = {k: v for k, v in found.items() if v is not None}
+                byt_found = found.get("BYT")
                 for k, v in found.items():
                     if v is None:
                         notes.append(f"`:WAV:{k}?` answered {replies[k][:30]!r}, which is not a value the driver may write "
@@ -2563,7 +2776,14 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
             self.write(f":WAV:SOUR {src}")
             self.write(f":WAV:WIDT {width}")
             self.write(":WAV:INT 1")
-            if width == "WORD":
+            if width == "WORD" and self._late_replies_kept():
+                # LAN: the unit refused `:WAV:BYT LSB` with -200 while it already read LSB (docs/protocol-notes.md, "Waveform fetch over
+                # LAN"), so the write is sent only when the order just read differs, and the data is decoded by the order read back
+                if not restore:
+                    self._require_stopped(":WAV:BYT?")
+                    byt_found = _leftover.wav_value("BYT", self.query(":WAV:BYT?").strip())
+                byte_order = self._lan_word_byte_order(byt_found, warnings)
+            elif width == "WORD":
                 try:
                     self.write(":WAV:BYT LSB")  # LSB is what `:WAV:BYT?` answered (measured); the setter was accepted
                 except CommandRejected:
@@ -2624,6 +2844,10 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
                 data += payload[:take * bps]
                 got += take
             bits = pre.adc_bits if adc_bits is None else adc_bits
+            if width == "WORD" and byte_order == "MSB" and len(data) % 2 == 0:
+                # TODO-VERIFY: that WORD data is sent MSB-first while `:WAV:BYT?` reads MSB (never observed: the unit was only ever read
+                # as LSB; docs/protocol-notes.md, "Not yet verified on hardware")
+                data[0::2], data[1::2] = bytes(data[1::2]), bytes(data[0::2])  # MSB first on the wire: `decode_samples` reads LSB first
             codes, used = decode_samples(bytes(data), width, bits, alignment)
             gain, offset = pre.volts_scaling(width, adc_bits)
             dt = interval / srate
@@ -2693,7 +2917,14 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
                 notes.append("the acquisition was running and was stopped for the read; after the read " + (
                     "the unit read as running again (see the warnings)" if after == "running"
                     else "its status could not be read as a known one (see the warnings)")
-                    + ": no pointer restore and no run were sent, and the acquisition is left as the unit has it")
+                    + ": no run was sent (the warnings say what was sent of the pointer restore), and the acquisition is left as the unit has it")
+            elif after == "withheld":
+                notes.append("the acquisition was running and was stopped for the read; the pointer restore did not end with a status read "
+                             "of Stop or FStop right before the run (see the warnings): no run was sent, and whether the acquisition "
+                             "is running is not known: look at the screen")
+            elif after == "unconfirmed":
+                notes.append("the acquisition was running and was stopped for the read; a run was tried but not confirmed (see the "
+                             "warnings): whether the acquisition runs is not known: look at the screen")
             elif after == "ran":
                 notes.append("the acquisition was running: it was stopped for the read and set running again afterwards (a waveform "
                              "fetch of a running acquisition has left this unit unable to acquire until a power cycle)")
@@ -2758,6 +2989,57 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
             warnings.append(f"{waited:.2g} s after the run the status reads {status!r}, not Auto or Trig'd: whether the acquisition "
                             "restarted is not known. Nothing more was sent.")
 
+    def _lan_word_byte_order(self, found: str | None, warnings: list[str]) -> str:
+        """LAN, WORD width, at the start of a fetch: the byte order the data is decoded by. `found` is the order the unit read at the
+        start (None: not readable). If it is LSB nothing is written (over LAN the unit answered `:WAV:BYT LSB` with -200 while it
+        read LSB: docs/protocol-notes.md); otherwise `:WAV:BYT LSB` is written, the order is READ BACK, and what the unit reports
+        is what the data is decoded by, never what was asked for. A reply that is not LSB or MSB ends the fetch before any data."""
+        if found == "LSB":
+            return "LSB"
+        refused: CommandRejected | None = None
+        try:
+            self.write(":WAV:BYT LSB")
+        except CommandRejected as e:
+            refused = e
+        self._require_stopped(":WAV:BYT?")
+        reply = self.query(":WAV:BYT?").strip()
+        reads = _leftover.wav_value("BYT", reply)
+        if reads is None:
+            raise ScopeError(f"`:WAV:BYT?` answered {reply[:30]!r} after `:WAV:BYT LSB`, which is neither LSB nor MSB: the byte order of "
+                             "the data is not known, so none was read")
+        before = f"it read {found} before" if found else "its byte order was not readable before"
+        if refused is not None:
+            warnings.append(f"the scope rejected ':WAV:BYT LSB' ({'; '.join(f'{e.code}: {e.message}' for e in refused.errors)}; {before}); "
+                            f"it reports {reads} now: the data is decoded as {reads} (never verified on this unit)")
+        elif reads != "LSB":
+            warnings.append(f"the scope did not take ':WAV:BYT LSB' (no error; {before}); it reports {reads}: the data is decoded as {reads} "
+                            "(never verified on this unit)")
+        return reads
+
+    def _wav_readback(self, keys: list[str]) -> tuple[dict[str, str | None], list[str], str, str]:
+        """Read the pointers `keys` back, each only while the unit READS stopped right before it. Returns (what was read, normalised, None
+        for a reply that is not a pointer value; the keys not read; why they were not; how it ended: "" complete, "running" the status
+        read a running one, "unknown" a status that is not known, or a missed reply). A missed reply is reported here, not raised: the
+        query's own follow-up has already checked that the unit answers, and no second check is made."""
+        reads: dict[str, str | None] = {}
+        for i, key in enumerate(keys):
+            try:
+                status = self.trigger_status().strip()
+            except NoReply:
+                return reads, keys[i:], "the status read before it got no reply, so no further :WAV: command was sent", "unknown"
+            kind = _status_class(status)
+            if kind != "stopped":
+                return (reads, keys[i:], f"the status read before it was {status[:30]!r}, so no further :WAV: command was sent",
+                        "running" if kind == "running" else "unknown")
+            try:
+                reads[key] = _leftover.wav_value(key, self.query(f":WAV:{key}?").strip())
+            except NoReply:
+                return reads, keys[i:], f"`:WAV:{key}?` got no reply", "unknown"
+        return reads, [], "", ""
+
+    # (not a dataclass field: no annotation) set by every `_restore_waveform` call: what is worth a NOTE (not a warning) about that restore
+    _restore_info = ()
+
     def _restore_waveform(self, saved: dict[str, str], notes: list[str]) -> str:
         """Put the waveform pointers back. Skipped once the scope has stopped
         answering (they are then left changed, and the error says so). A restore
@@ -2767,24 +3049,69 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
         Every value is validated AGAIN here, at the last moment before it is written
         (`leftover.wav_value`): one that fails is not sent, and a note says so.
 
+        Over a transport that keeps late replies (LAN) the byte order is read first and `:WAV:BYT` is written only if it differs
+        from the value to put back (the unit refused the write of the value it already read, 2026-12-10), and a write that was sent
+        is read back. After a NON-EMPTY error queue, on either transport, the written pointers are read back (the queue does not say
+        which write drew the error, and reading it after each write would add commands to the clean path): the pointers that do not
+        read as written are named with what they read now, and a restore whose read-back says every pointer is as found is
+        "confirmed" (said in `info`, not in `notes`).
+
         Returns "confirmed" (every write went out and the error queue read empty
-        afterwards), "rejected" (the scope queued an error for the restore: said in
-        `notes`, with the codes), "unknown" (it could not be told), or "nothing"
-        (nothing to restore)."""
+        afterwards, or a read-back shows the pointers as found), "rejected" (the scope queued an error for the restore, or the
+        byte order read back differs: said in `notes`), "unknown" (it could not be told, or a read-back was cut short by a status that
+        is not a known stopped one or by a missed reply: judged BEFORE any pointer found wrong, so no run follows), "running" (the
+        read-back met a running status: likewise no run), or "nothing" (nothing to restore)."""
+        info: list[str] = []
+        self._restore_info = info
         if not saved or self.dead:
             return "nothing"
         try:
+            writes: dict[str, str] = {}
             for key, value in saved.items():
                 safe = _leftover.wav_value(key, value)
                 if safe is None:
                     notes.append(f"the waveform pointer {key} was NOT restored: {str(value)[:30]!r} is not a valid value for it")
                     continue
+                writes[key] = safe
+            if "BYT" in writes and self._late_replies_kept():
+                try:
+                    reading = self.query(":WAV:BYT?").strip()
+                except NoReply:  # the query's own follow-up has checked the unit: no second check, and nothing of the restore was sent
+                    notes.append("the pointer restore was NOT sent: `:WAV:BYT?` (read before it) got no reply, so none of the pointers was "
+                                 "put back; they are left as the read set them: read them back")
+                    return "unknown"
+                if _leftover.wav_value("BYT", reading) == writes["BYT"]:
+                    del writes["BYT"]  # it already reads what it would be set to: no write
+            for key, safe in writes.items():
                 self.write(f":WAV:{key} {safe}", check=False)
             errors = self._drain(self.liveness_timeout)
-            if errors:
-                notes.append("the scope rejected the restore of the waveform pointers ("
-                             + "; ".join(f"{e.code}: {e.message}" for e in errors) + "): read them back; it is not tried again")
+            confirm_byt = "BYT" in writes and self._late_replies_kept()  # LAN: a byte order write that WAS sent is read back (USB: as before)
+            if not errors and not confirm_byt:
+                return "confirmed"
+            reads, unread, why, ended = self._wav_readback([k for k in writes if errors or (confirm_byt and k == "BYT")])
+            wrong = [k for k in reads if reads[k] != writes[k]]
+            parts = [f"{k} reads {reads[k]!r} now, was {writes[k]!r}" if reads[k] is not None
+                     else f"{k} reads an unusable reply, was {writes[k]!r}" for k in wrong]
+            if unread:
+                parts.append(f"not read back: {', '.join(unread)} ({why})")
+            codes = "; ".join(f"{e.code}: {e.message}" for e in errors)
+            queued = f"the scope rejected the restore of the waveform pointers ({codes})" if errors else \
+                "the scope queued no error, but the restore of the byte order pointer (BYT) did not take"
+            if unread:
+                # an unfinished read-back is judged FIRST: whatever it found, the status read last was not a stopped one (or a reply
+                # was missed), so the caller sends no run. Nothing is said about pointers that were not read.
+                notes.append(f"{queued if errors else 'the byte order pointer (BYT) was written'}; the read-back did not complete: "
+                             + "; ".join(parts) + ". The pointers not read back are not known: read them back. It is not tried again")
+                return "running" if ended == "running" else "unknown"
+            if wrong:
+                notes.append(f"{queued}. Read back, NOT put back: " + "; ".join(parts)
+                             + ("; the others read as found" if len(reads) > len(wrong) else "")
+                             + (". The error queue does not say which write drew the error" if errors else "")
+                             + ". It is not tried again")
                 return "rejected"
+            if errors:
+                info.append(f"the scope queued an error for the restore of the waveform pointers ({codes}); read back, every pointer "
+                            "reads as found. The error queue does not say which write drew it")
             return "confirmed"
         except NoReply:
             dead = self._alive_after_miss("the waveform pointer restore", shown="the error-queue read (':SYST:ERR?') after the waveform pointer restore")
@@ -2936,6 +3263,9 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
             raise
         if dead:
             raise dead
+        # The `*IDN?` below cannot take a late reply for its answer on LAN: the sentinel above went out once and was waited for in full
+        # (`_wait_for`), its token read every reply ahead of it, and `query()` re-aligns again if bytes have come since (`_realign`).
+        # The order of the commands stays the USB one on both transports.
         ident = self.identify()
         return {"alive": True, "model": ident.model, "errors": [e.to_dict() for e in self.drain_errors()],
                 "sync": {**self.sync_info, "method": self.sync_method}}
@@ -2943,18 +3273,30 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
 
 @contextmanager
 def connect(serial: str | None = None, lock_timeout: float = 10.0,
-            timeout: float = DEFAULT_TIMEOUT_S, selfcal: str = "refuse") -> Iterator[Scope]:
-    """Open the scope (USB), check it is a Siglent in native SCPI mode, and
-    close it again, releasing the cross-process lock.
+            timeout: float = DEFAULT_TIMEOUT_S, selfcal: str = "refuse", host: str | None = None,
+            port: int = DEFAULT_LAN_PORT) -> Iterator[Scope]:
+    """Open the scope (USB, or the raw SCPI socket on the LAN when `host` is given: explicit, never discovered, never a fallback
+    from one to the other), check it is a Siglent in native SCPI mode, and close it again, releasing the cross-process lock. Over
+    the LAN the first thing sent is an `*IDN?` that must identify an SDS2354X HD (`SocketTransport`); everything after it (sync,
+    guards, gates, refusals) is the same code as on USB. The close-out of a self-calibration is USB only.
 
     While a self-calibration is recorded in the shared state every session is refused, before the USB interface is opened and again
     once the lock is held. `selfcal="finish"` is the one exception (used to close the calibration out): it skips the session sync and
     the identity check, because those send commands and the scope may still be busy; the finishing step sends the one `*IDN?`."""
+    if host is not None and selfcal == "finish":
+        # the LAN session opens with its own `*IDN?`, which must not precede the close-out's one `*IDN?` (selfcal.py: no second one)
+        raise ScopeError("the close-out of a self-calibration is USB only: it was never tried over the LAN, and the LAN session's "
+                         "first `*IDN?` would be a second one before the close-out's. Nothing was opened or sent")
     if selfcal == "refuse":
         _selfcal.gate()
     elif selfcal == "finish":
         _selfcal.precheck_finish(time.time(), _selfcal.monotonic())  # nothing to finish / too early: refuse before ANY USB access
-    transport = open_transport(serial, lock_timeout=lock_timeout, timeout=timeout)
+    if host is None:
+        transport = open_transport(serial, lock_timeout=lock_timeout, timeout=timeout)  # USB, exactly as before
+    else:
+        # the self-calibration gate runs under the lock and BEFORE the socket's first `*IDN?` (USB sends nothing between the lock and it)
+        transport = open_transport(serial, lock_timeout=lock_timeout, timeout=timeout, host=host, port=port,
+                                   after_lock=_selfcal.gate if selfcal == "refuse" else None)
     debug = debug_target() is not None and selfcal == "refuse"  # the opt-in remote-lock bracket (docs/safety.md)
     if debug:
         transport = RecordingTransport(transport)

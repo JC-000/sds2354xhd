@@ -4,35 +4,45 @@
 hand-rolled USBTMC/USB488 implementation over libusb (pyusb). The framing
 follows a separate probe client that did work against the instrument (see
 docs/protocol-notes.md); this transport itself has only run against the fake
-USB device in the tests. A TCP transport can be added by implementing `write`,
-`read_message` and `close`.
+USB device in the tests. `SocketTransport` carries the same SCPI over a TCP socket
+(the scope's LAN port 5025); it rests on the 2026-12-10 probe (docs/protocol-notes.md,
+"LAN socket") and has only run against a fake server on 127.0.0.1.
 
 A cross-process flock is held for as long as a transport is open, so the CLI
-and the MCP server never interleave commands on the one instrument.
+and the MCP server never interleave commands on the one instrument, whichever
+transport each of them uses.
 """
 
 from __future__ import annotations
 
 import fcntl
 import os
+import re
+import socket
 import struct
 import sys
 import time
+import zlib
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
-from .blocks import parse_block
-from .errors import WriteTimeout, NoReply, TransportError
+from .blocks import PNG_MAGIC, parse_block
+from .errors import LanSilent, WriteTimeout, NoReply, NotAllowed, TransportError
 from .state import lock_path
 
-__all__ = ["Transport", "UsbtmcTransport", "UsbDevice", "NoReply", "TransportError",
-           "list_usb", "open_transport", "select_device"]
+__all__ = ["Transport", "UsbtmcTransport", "SocketTransport", "UsbDevice", "NoReply", "TransportError",
+           "DEFAULT_LAN_PORT", "list_usb", "open_transport", "select_device"]
 
 SIGLENT_VID = 0xF4EC
 SDS2000XHD_PID = 0x100C
+DEFAULT_LAN_PORT = 5025  # the scope's raw SCPI socket (observed 2026-12-10)
 DEFAULT_TIMEOUT_S = 5.0
+# The first exchange of a LAN session waits at least this long (whatever the per-query timeout is): after a close with a slow reply
+# pending (a screenshot render) the new connection is accepted at once but served only when the unit has finished the old work: the
+# first reply came 1.4 s late in 4 trials and 2.4 s late in 1 (live probe 2026-12-10). The render is the one slow command tried.
+FIRST_EXCHANGE_S = 5.0
 DEFAULT_MAX_TRANSFER = 64 * 1024  # bytes asked for per REQUEST_DEV_DEP_MSG_IN
 DEFAULT_MAX_MESSAGE = 256 * 1024 * 1024  # refuse to buffer more than this
 
@@ -146,6 +156,18 @@ class Transport(ABC):
     """Sends command lines and reads whole reply messages."""
 
     name = "transport"
+    lan = False  # informational (tests, callers): True only for the TCP transport. The code that must tell it apart reads `.name == "lan"`
+    # Does a reply that arrives AFTER its request timed out stay in the stream and answer the next read? USB: no (the driver aborts the
+    # pending request and the late reply is dropped, measured). TCP: yes, nothing drops it. `Scope` sends a sentinel once, and waits the
+    # whole budget, where this is True (`_wait_for`).
+    keeps_late_replies = False
+    # Set by a transport that keeps late replies when the stream may hold a reply nobody is waiting for (a missed reply, an interrupted
+    # read, bytes that arrived unasked). While it is set `Scope` re-aligns with its two-token `*ESE` sentinel before it sends anything else
+    # (`Scope._realign`), or ends the session. Always False on USB.
+    stream_suspect = False
+
+    def abandon(self, reason: str) -> None:
+        """End the session's link without the caller's cooperation (the stream cannot be re-aligned). USB: nothing to do, it never gets here."""
 
     @abstractmethod
     def write(self, command: str | bytes, timeout: float | None = None) -> None:
@@ -500,9 +522,353 @@ class UsbtmcTransport(Transport):
             self._lock.release()
 
 
+_LF = b"\n"
+_MODEL = "SDS2354XHD"  # the *IDN? model field with the space removed
+# The one query whose reply has LF inside it and no length header (the decode result, rows separated by LF, one message over USB):
+# over a socket its end cannot be told from the end of a row, so it is not sent. Any spelling of the header from `DEC`.
+_LF_INSIDE_REPLY = re.compile(r"\s*:?DEC(?:ODE|OD|O)?\s*:\s*BUS\d*\s*:\s*RES(?:ULT|UL|U)?\s*\?", re.IGNORECASE)
+
+
+# `:WAV:DATA?` in any spelling the driver or the raw path could send: the one reply observed with two LF after its block
+_DATA_QUERY = re.compile(r"\s*:?WAV(?:EFORM|EFOR|EFO|EF|E)?\s*:\s*DATA\s*\?", re.IGNORECASE)
+
+
+class _Malformed(Exception):
+    """Internal: the bytes on the socket do not have a shape this transport knows."""
+
+
+class SocketTransport(Transport):
+    """Raw SCPI over a TCP socket (the scope's port 5025), as observed on 2026-12-10 (docs/protocol-notes.md, "LAN socket"):
+    a command is one LF-terminated line sent in one write, no banner, sets give no reply, a text reply ends with one LF, a
+    `#<n><digits>` block is its declared length plus LF (and, for `:WAV:DATA?`, a second LF), the screenshot is a raw PNG plus
+    one LF. TCP has no end-of-message, so the end of every reply is found from the reply itself and never by waiting for quiet:
+    text up to its LF, a block by its declared length, a PNG by walking its chunks to IEND (each CRC checked) and then the LF.
+    Anything else, or a reply that stops half way (nothing for `timeout` seconds after it started), is an error and CLOSES the
+    socket: a half-read stream cannot be trusted and there is no abort over TCP. Nothing is retried and nothing reconnects.
+
+    The scope serves one TCP client at a time and queues the others silently, so the same cross-process file lock as USB is
+    taken BEFORE connecting, and `*IDN?` is the first exchange: it must identify an SDS2354X HD (and match the configured serial
+    if there is one) or the connection is closed and refused. Silence on that first exchange is reported as such and closes
+    the socket; silence later is the `Scope`'s business (liveness check, latch), exactly as on USB."""
+
+    lan = True
+    keeps_late_replies = True  # TCP keeps a reply that comes after its request timed out: it answers the next read (R49-1)
+    MAX_LINE = 64 * 1024  # a text reply is bounded: the only long LF-free text, the decode result, is refused over LAN
+
+    def __init__(self, host: str, port: int = DEFAULT_LAN_PORT, serial: str | None = None, timeout: float = DEFAULT_TIMEOUT_S,
+                 lock_timeout: float = 10.0, max_message: int = DEFAULT_MAX_MESSAGE,
+                 after_lock: Callable[[], None] | None = None):
+        if not isinstance(host, str) or not host or any(c.isspace() or ord(c) < 32 for c in host):
+            raise TransportError("the LAN host must be a host name or an address, without spaces")
+        if not isinstance(port, int) or isinstance(port, bool) or not 1 <= port <= 65535:
+            raise TransportError("the LAN port must be a number from 1 to 65535")
+        self.timeout = timeout
+        self.max_message = max_message
+        self.name = "lan"  # no address in the name: it is shown in tool results
+        self._sock: socket.socket | None = None
+        self._buf = bytearray()
+        self._skip_lf = False  # a `:WAV:DATA?` block was followed by ONE LF so far: its second one may still arrive
+        self._closed_why: str | None = None
+        self._awaiting = False  # a query was written and its reply not yet read
+        self._data_query = False  # the query written last is `:WAV:DATA?` (the one reply observed with two LF)
+        self._suspect = False  # a reply may be on its way (or here) that nobody waits for any more
+        self._lock = _FileLock(lock_timeout)
+        self._lock.acquire()  # BEFORE the connect: the scope serves one client, so nobody else may be connected from here
+        try:
+            if after_lock is not None:
+                after_lock()  # whatever must be checked under the lock and BEFORE anything is sent (connect(): the self-cal gate)
+            self._connect(host, port)
+            self._identify(serial)
+        except BaseException:
+            self._close_socket("the connection failed")
+            self._lock.release()
+            raise
+
+    # -- opening ---------------------------------------------------------
+    def _connect(self, host: str, port: int) -> None:
+        # The connect timeout bounds each connection attempt, NOT the name lookup before it (`getaddrinfo` has no timeout of its own, and
+        # the lookup is not moved to a thread): a host name that the resolver is slow to answer can take longer than `timeout`. An
+        # address given as digits needs no lookup.
+        try:
+            sock = socket.create_connection((host, port), timeout=self.timeout)
+        except OSError as e:
+            raise TransportError(f"cannot connect to the scope over LAN (port {port}): {e.strerror or type(e).__name__}") from e
+        try:
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass  # harmless either way (observed)
+        self._sock = sock
+
+    def _identify(self, serial: str | None) -> None:
+        """The first exchange of the session: `*IDN?`, before anything else is sent. Refuses a reply that is not an SDS2354X HD
+        (or whose serial differs from the configured one); never shows a serial number."""
+        self.write("*IDN?")
+        try:
+            raw = self.read_message(max(self.timeout, FIRST_EXCHANGE_S))
+        except NoReply:
+            self._close_socket("no reply to the first query")
+            raise LanSilent("no reply: another network client may hold the scope's SCPI port (it serves one client at a time "
+                            "and leaves the others waiting), or the unit may still be finishing a previous connection's work "
+                            "(a screenshot render delayed the first reply of the next connection by 1.4 to 2.4 s), or the unit is "
+                            "not answering. The socket was closed and nothing was retried.") from None
+        text = raw.decode("ascii", errors="replace").strip()
+        parts = [p.strip() for p in text.split(",")]
+        if len(parts) < 4 or "siglent" not in parts[0].lower() or parts[1].replace(" ", "").upper() != _MODEL:
+            model = parts[1][:40] if len(parts) >= 4 else "no model field"
+            self._close_socket("the instrument is not an SDS2354X HD")
+            raise TransportError(f"the instrument on the LAN port does not identify as a Siglent SDS2354X HD ({model!r}): the "
+                                 "connection was closed and nothing else was sent")
+        if serial and parts[2] != serial:
+            self._close_socket("the serial does not match")
+            raise TransportError("the serial number in the scope's *IDN? reply does not match the configured serial "
+                                 "(SDS2354XHD_SERIAL or --serial): the connection was closed and nothing else was sent")
+
+    # -- helpers ---------------------------------------------------------
+    @property
+    def holds_lock(self) -> bool:
+        """True while this transport holds the cross-process scope lock (the settle state is only written then)."""
+        return self._lock._fd is not None
+
+    @property
+    def stream_suspect(self) -> bool:
+        """True when a reply may be in the stream that nobody is waiting for: a query that got no reply in time (its reply is NOT lost
+        over TCP, it can still arrive), a read that was interrupted, or bytes that arrived unasked (looked for here, without waiting).
+        The `Scope` re-aligns with its two-token `*ESE` sentinel before it sends anything else while this is True."""
+        return self._suspect or self._unasked()
+
+    @stream_suspect.setter
+    def stream_suspect(self, value: bool) -> None:
+        self._suspect = bool(value)
+
+    def _unasked(self) -> bool:
+        """Any bytes waiting that no query asked for? (A lone LF owed by the block before is not one.)"""
+        sock = self._sock
+        if sock is None or self._awaiting:
+            return False
+        try:
+            sock.settimeout(0.0)
+            chunk = sock.recv(262144)
+        except (BlockingIOError, socket.timeout, InterruptedError):
+            chunk = b""
+        except OSError:
+            return False  # a dead socket is reported by the next write or read
+        self._buf += chunk
+        if self._skip_lf and self._buf[:1] == _LF:
+            del self._buf[:1]
+            self._skip_lf = False
+        return bool(self._buf)
+
+    def abandon(self, reason: str) -> None:
+        """The stream cannot be shown to be in step: close the socket (the lock goes with `close()`, at the session's end)."""
+        self._close_socket(reason)
+
+    def _close_socket(self, why: str) -> None:
+        sock, self._sock = self._sock, None
+        if sock is not None:
+            self._closed_why = why
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
+        self._buf.clear()
+
+    def _require_open(self) -> socket.socket:
+        if self._sock is None:
+            raise TransportError(f"the LAN connection is closed ({self._closed_why or 'closed'}): nothing was sent. There is no "
+                                 "abort over TCP and nothing reconnects by itself; open a new session")
+        return self._sock
+
+    def _t(self, timeout: float | None) -> float:
+        return self.timeout if timeout is None else timeout
+
+    def _more(self, t: float) -> bool:
+        """Wait up to `t` seconds for more bytes. True: some were added. False: nothing came in time. Raises on a closed or
+        failed socket (and closes it)."""
+        sock = self._require_open()
+        sock.settimeout(max(t, 0.001))
+        try:
+            chunk = sock.recv(262144)
+        except socket.timeout:
+            return False
+        except OSError as e:
+            self._close_socket(f"read failed: {e.strerror or type(e).__name__}")
+            raise TransportError(f"LAN read failed ({e.strerror or type(e).__name__}): the socket was closed") from e
+        if not chunk:
+            self._close_socket("the scope closed the connection")
+            raise TransportError("the scope closed the LAN connection: the socket was closed")
+        self._buf += chunk
+        return True
+
+    def _fill(self, n: int, t: int | float) -> None:
+        """Mid-reply: wait until `n` bytes are buffered. Nothing for `t` seconds is a half-read reply: the socket is closed."""
+        while len(self._buf) < n:
+            if n > self.max_message + 64:
+                raise _Malformed(f"reply larger than {self.max_message} bytes")
+            if not self._more(t):
+                have = len(self._buf)
+                self._close_socket("the reply stopped half way")
+                raise TransportError(f"the LAN reply stopped half way (nothing for {t:g} s after {have} bytes): the "
+                                     "socket was closed, because a half-read stream cannot be trusted and TCP has no abort. "
+                                     "Open a new session")
+
+    # -- Transport -------------------------------------------------------
+    def write(self, command: str | bytes, timeout: float | None = None) -> None:
+        data = command.encode("ascii") if isinstance(command, str) else bytes(command)
+        if not data.endswith(_LF):
+            data += _LF  # without the LF the scope waits and never runs the command (observed)
+        if _LF_INSIDE_REPLY.match(data.decode("ascii", errors="replace")):
+            raise NotAllowed("refused over the LAN, nothing was sent: the serial-decode result is one reply with line feeds inside it and "
+                             "no length header, a socket has no end-of-message, and nothing observed says how a socket ends it. "
+                             "Read it over USB (docs/protocol-notes.md, \"LAN socket\")")
+        sock = self._require_open()
+        sock.settimeout(max(self._t(timeout), 0.001))
+        text = data.decode("ascii", errors="replace")
+        self._awaiting = "?" in text  # a reply is owed: if it does not come in time it may still arrive (stream_suspect)
+        self._data_query = bool(_DATA_QUERY.match(text))
+        try:
+            sock.sendall(data)  # the whole command in one write
+        except socket.timeout:
+            self._close_socket("a write timed out")
+            raise TransportError("the LAN write timed out: the socket was closed and nothing was retried") from None
+        except OSError as e:
+            self._close_socket(f"write failed: {e.strerror or type(e).__name__}")
+            raise TransportError(f"LAN write failed ({e.strerror or type(e).__name__}): the socket was closed") from e
+
+    def read_message(self, timeout: float | None = None) -> bytes:
+        try:
+            out = self._read_message(self._t(timeout))
+        except NoReply:
+            if self._awaiting:
+                self._suspect = True  # over TCP the reply that did not come in time is NOT lost: it may arrive later
+            self._awaiting = False
+            raise
+        except BaseException:
+            if self._awaiting and self._sock is not None:
+                self._suspect = True  # interrupted (or failed) in the middle of a read: the rest of the reply may still come
+            raise
+        self._awaiting = False
+        return out
+
+    def _read_message(self, t: float) -> bytes:
+        self._require_open()
+        if not self._buf:
+            if not self._more(t):
+                raise NoReply("no reply from the scope (timed out)")
+        if self._skip_lf and self._buf[:1] == _LF:
+            del self._buf[:1]  # the second LF of the block before (`:WAV:DATA?` ends with two)
+            if not self._buf and not self._more(t):
+                self._skip_lf = False
+                raise NoReply("no reply from the scope (timed out)")
+        self._skip_lf = False
+        try:
+            first = self._buf[0]
+            if first == 0x23:  # '#': a definite-length block
+                return self._read_block(t)
+            if first == PNG_MAGIC[0]:  # 0x89: the raw PNG of `:PRIN? PNG`
+                return self._read_png(t)
+            return self._read_line(t)
+        except _Malformed as e:
+            self._close_socket("an unexpected reply shape")
+            raise TransportError(f"unexpected LAN reply ({e}): the socket was closed, because the stream cannot be trusted "
+                                 "after it. Open a new session") from None
+
+    def _read_line(self, t: float) -> bytes:
+        """A text reply, up to its LF. Bounded: at most `t` seconds in all from its first byte (a peer that trickles one byte at a time
+        is not waited for beyond that) and at most `MAX_LINE` bytes."""
+        deadline = time.monotonic() + t
+        start = 0
+        while True:
+            i = self._buf.find(_LF, start)
+            if i >= 0:
+                out = bytes(self._buf[:i + 1])
+                del self._buf[:i + 1]
+                return out
+            if len(self._buf) > self.MAX_LINE:
+                raise _Malformed(f"text reply longer than {self.MAX_LINE} bytes without a line feed")
+            start = len(self._buf)
+            left = deadline - time.monotonic()
+            if left <= 0:
+                have = len(self._buf)
+                self._close_socket("the reply stopped half way")
+                raise TransportError(f"the LAN reply did not end within {t:g} s of its first byte ({have} bytes, no line feed): the "
+                                     "socket was closed, because a half-read stream cannot be trusted and TCP has no abort. "
+                                     "Open a new session")
+            self._fill(len(self._buf) + 1, min(t, left))
+
+    def _read_block(self, t: float) -> bytes:
+        """`#<n><n digits><payload>` LF [LF]: the declared length is authoritative (sample bytes can equal 0x0A)."""
+        self._fill(2, t)
+        nd = self._buf[1:2]
+        if not nd.isdigit() or nd == b"0":
+            raise _Malformed(f"bad block header {bytes(self._buf[:12])!r}")
+        n = int(nd)
+        self._fill(2 + n, t)
+        digits = bytes(self._buf[2:2 + n])
+        if not digits.isdigit():
+            raise _Malformed(f"bad block length field {bytes(self._buf[:14])!r}")
+        end = 2 + n + int(digits)
+        if end > self.max_message:
+            raise _Malformed(f"block larger than {self.max_message} bytes")
+        self._fill(end + 1, t)
+        if self._buf[end:end + 1] != _LF:
+            raise _Malformed("no LF after the declared block length")
+        end += 1
+        if len(self._buf) > end and self._buf[end:end + 1] == _LF:
+            end += 1  # the second LF is already here
+        else:
+            # not here yet: it may follow. Armed only after `:WAV:DATA?` (the one reply observed with two LF), so that no other reply
+            # can lose a leading LF of its own (an empty reply)
+            self._skip_lf = self._data_query and len(self._buf) <= end
+        out = bytes(self._buf[:end])
+        del self._buf[:end]
+        return out
+
+    def _read_png(self, t: float) -> bytes:
+        """A raw PNG plus one LF: walk the chunks to IEND (each length and CRC checked), then the LF must follow at once."""
+        self._fill(8, t)
+        if bytes(self._buf[:8]) != PNG_MAGIC:
+            raise _Malformed(f"not a PNG signature {bytes(self._buf[:8])!r}")
+        pos = 8
+        while True:
+            self._fill(pos + 8, t)
+            length, kind = struct.unpack_from(">I4s", self._buf, pos)
+            if length > 0x7FFFFFFF or pos + 12 + length > self.max_message or not kind.isalpha():
+                raise _Malformed(f"bad PNG chunk ({kind!r}, length {length})")
+            end = pos + 12 + length
+            self._fill(end, t)
+            if zlib.crc32(bytes(self._buf[pos + 4:end - 4])) != struct.unpack_from(">I", self._buf, end - 4)[0]:
+                raise _Malformed(f"bad CRC in PNG chunk {kind!r}")
+            pos = end
+            if kind == b"IEND":
+                if length:
+                    raise _Malformed("IEND chunk with data")
+                break
+        self._fill(pos + 1, t)
+        if self._buf[pos:pos + 1] != _LF:
+            raise _Malformed("no LF after the PNG")
+        out = bytes(self._buf[:pos + 1])
+        del self._buf[:pos + 1]
+        return out
+
+    def close(self) -> None:
+        try:
+            self._close_socket("closed")
+        finally:
+            self._lock.release()
+
+
 def open_transport(serial: str | None = None, lock_timeout: float = 10.0,
-                   timeout: float = DEFAULT_TIMEOUT_S) -> Transport:
-    """Open the scope: the given USB serial, else $SDS2354XHD_SERIAL, else the
-    only SDS2000X HD on USB."""
+                   timeout: float = DEFAULT_TIMEOUT_S, host: str | None = None,
+                   port: int = DEFAULT_LAN_PORT, after_lock: Callable[[], None] | None = None) -> Transport:
+    """Open the scope. USB (the default, and the only choice unless `host` is given): the given USB serial, else
+    $SDS2354XHD_SERIAL, else the only SDS2000X HD on USB. LAN: `host` (and `port`) given explicitly, never discovered and never
+    a fallback: the same file lock, then `after_lock()` (a check that must pass before anything is sent), then the socket, then an
+    `*IDN?` that must identify an SDS2354X HD with the serial (given or $SDS2354XHD_SERIAL) if there is one."""
     serial = serial or os.environ.get("SDS2354XHD_SERIAL") or None
+    if host is not None:
+        return SocketTransport(host, port, serial=serial, timeout=timeout, lock_timeout=lock_timeout, after_lock=after_lock)
     return UsbtmcTransport(serial, timeout=timeout, lock_timeout=lock_timeout)

@@ -1270,7 +1270,8 @@ class FakeScope(Transport):
             count = min(count, self.page_cap)
         codes = self.codes(n, start, count)
         if word:  # 12-bit values left-aligned in 16 bits: the 8-bit code is the top byte, low nibble 0
-            data = struct.pack(f"<{len(codes)}h", *[(c << 8) | (((start + i) % 16) << 4) for i, c in enumerate(codes)])
+            order = ">" if self.state["WAVeform:BYTeorder"] == "MSB" else "<"  # (a modelled byte order: the unit's own was only ever read as LSB)
+            data = struct.pack(f"{order}{len(codes)}h", *[(c << 8) | (((start + i) % 16) << 4) for i, c in enumerate(codes)])
         else:
             data = struct.pack(f"<{len(codes)}b", *codes)
         reply = b"#" + str(len(str(len(data)))).encode() + str(len(data)).encode() + data + b"\n\n"

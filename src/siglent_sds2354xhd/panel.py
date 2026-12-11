@@ -100,6 +100,26 @@ class RecordingTransport(Transport):
     def close(self):
         self.inner.close()
 
+    # these are class attributes of `Transport`, so `__getattr__` below would never be asked for them: forward them by hand
+    @property
+    def lan(self):
+        return self.inner.lan
+
+    @property
+    def keeps_late_replies(self):
+        return self.inner.keeps_late_replies
+
+    @property
+    def stream_suspect(self):
+        return self.inner.stream_suspect
+
+    @stream_suspect.setter
+    def stream_suspect(self, value):
+        self.inner.stream_suspect = value
+
+    def abandon(self, reason):
+        self.inner.abandon(reason)
+
     def __getattr__(self, name):  # holds_lock, serial, ... of the real transport
         return getattr(self.inner, name)
 

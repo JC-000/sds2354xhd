@@ -16,6 +16,13 @@ class WriteTimeout(TransportError):
     after a list-valued trigger setter hung the unit (docs/protocol-notes.md, "second hang class")."""
 
 
+class LanSilent(TransportError):
+    """The first exchange of a LAN session (`*IDN?`) got no reply: another network client may hold the scope's SCPI port (it serves
+    one at a time), the unit may still be finishing a previous connection's work, or it is not answering (the first exchange waits
+    at least 5 s). Not a `NoReply`: nothing here has ever been seen to answer on this connection, so
+    the `Scope` follow-up does not apply. The MCP server latches on it as it does on a hang, until `sds_health_check` passes."""
+
+
 class NoReply(TransportError):
     """A query got no answer. This firmware stays silent on queries it does not
     recognise (and logs -113 in its error queue), so every misspelt query costs
@@ -90,5 +97,7 @@ def hang_guidance() -> str:
     return ("Treat it as hung: do not retry and send nothing else. Two states have been observed on this unit: (a) the display and clock "
             "are frozen and the front panel is dead: only a forced power-off (holding the power button) recovered it, "
             "a USB unplug did not; (b) the front panel still works but USB writes time out: the USB interface is "
-            f"stuck, and recovery for this state is {USB_STUCK_RECOVERY}. Ask the owner which one it is. Settings are "
+            f"stuck, and recovery for this state is {USB_STUCK_RECOVERY} (state (b) is a USB state: over the LAN socket a unit that "
+            "stops answering looks like (a), and so does a second network client holding the port, which is released by closing that "
+            "client). Ask the owner which one it is. Settings are "
             "kept either way. After recovery run sds_health_check.")

@@ -1,7 +1,7 @@
 # sds2354xhd
 
 Python driver, CLI and MCP server for the Siglent SDS2354X HD oscilloscope over
-USB (USBTMC via libusb). README.md covers usage. Read docs/protocol-notes.md
+USB (USBTMC via libusb) or, only when a host is given explicitly, over its LAN socket. README.md covers usage. Read docs/protocol-notes.md
 (what the hardware does, and what is not yet verified) and docs/safety.md before
 changing `src/siglent_sds2354xhd/scope.py`, `transport.py` or `safety.py`; keep
 docs/safety.md, docs/mcp-tools.md and the MCP tool docstrings in step with the code.
@@ -48,7 +48,7 @@ belong in `CLAUDE.local.md`, which is not committed.
   waveform source switches it on: check it is on first. docs/safety.md has the rules.
 - Unknown queries get no reply and cost a full timeout, then `-113` in the error
   queue. That is expected, not a dead link; avoid sending them.
-- Go through the driver (it holds `/tmp/sds2354xhd.lock`), not raw pyusb, so the
+- Go through the driver (it holds `/tmp/sds2354xhd.lock`), not raw pyusb or a raw socket, so the
   CLI and the MCP server cannot collide. One command in flight at a time.
 - Never select 50 ohm input (about 5 Vrms limit) unless the user confirmed the
   source. Never send firmware, storage, network, reboot or reset commands

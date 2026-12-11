@@ -1,7 +1,8 @@
 # sds2354xhd
 
 Python driver, command-line tool and MCP server for the Siglent SDS2354X HD
-oscilloscope (4 channels, 350 MHz, 12-bit), over USB. Pure USBTMC through
+oscilloscope (4 channels, 350 MHz, 12-bit), over USB, or over the scope's LAN socket when you
+ask for it (see "LAN" below). Pure USBTMC through
 libusb (pyusb + `libusb-package`): no VISA install, aimed at macOS, where there
 is no kernel USBTMC driver (and Linux).
 
@@ -66,6 +67,32 @@ is acted on when the read returns (usually at most its timeout later; the patien
 self-calibration can last up to its deadline). A second signal does not shorten a wait; only SIGKILL ends the
 process at once. A signal that was ignored when the command started stays ignored. See docs/safety.md, "Signals".
 
+## LAN
+
+The scope also serves raw SCPI on TCP port 5025. It is a second way to carry the same bytes: every guard, gate and refusal of the driver applies unchanged
+(docs/safety.md, "The LAN socket"), and the commands sent are the same text as over USB, except the waveform byte order pointer (`:WAV:BYT`: over LAN it is written only when the order the unit reports differs, and read back; see below). It is used only when you name a host, never discovered, and there is
+no fallback between it and USB:
+
+```
+uv run sds2354xhd --host 192.0.2.10 idn                # CLI (--port for another port; --timeout as usual)
+SDS2354XHD_HOST=192.0.2.10 sds2354xhd-mcp               # MCP server (SDS2354XHD_PORT for another port)
+```
+
+```python
+with connect(host="192.0.2.10") as scope:               # port 5025 unless port= is given
+    print(scope.identify())
+```
+
+- The first thing sent is `*IDN?`; the reply must be an SDS2354X HD (and match `SDS2354XHD_SERIAL` / `--serial` when one is set), or the connection is closed and refused.
+- The scope serves ONE network client at a time and leaves any other connection waiting in silence. The same lock file as USB is taken first, so the CLI, the MCP server,
+  USB and LAN on this machine cannot collide; a client on another machine can, and then the first exchange gets no reply (the error says so and closes the socket).
+- The SCPI port has no authentication and sends plain text: use it on a trusted network only. Nothing network-related is configurable through the driver beyond host, port and
+  timeout (the `:SYSTem:COMMunicate` setters are refused on every path).
+- Silence on the first exchange of the MCP server's LAN session is latched like a hang until `sds_health_check` passes. A reply that comes late is kept by TCP (not lost, as over USB):
+  the driver re-aligns with two different `*ESE` tokens before it sends anything else (docs/safety.md).
+- Refused over LAN (the refused command is not sent): `sds_decode_result` (its result query; read decode results over USB) and the self-calibration. Waveform fetches use the same code as on USB, with a LAN branch for the byte order pointer, and were run over LAN on the instrument on 2026-12-10 (on one stopped capture the BYTE and WORD sample arrays were identical over LAN and USB, the unit reporting LSB; the MSB branch was never exercised; over LAN the byte order
+  write `:WAV:BYT` is sent only when the order the unit reports differs from the one wanted). See docs/protocol-notes.md, "LAN socket" and "Waveform fetch over LAN".
+
 ## MCP server
 
 `sds2354xhd-mcp` speaks MCP over stdio and opens the scope per tool call. Tools
@@ -93,7 +120,9 @@ with connect() as scope:
 
 | Variable | Meaning |
 |---|---|
-| `SDS2354XHD_SERIAL` | USB serial to open (needed only when several scopes are attached; several matches are refused) |
+| `SDS2354XHD_SERIAL` | USB serial to open (needed only when several scopes are attached; several matches are refused); over LAN the serial in the `*IDN?` reply must equal it |
+| `SDS2354XHD_HOST` | MCP server only: use the scope's LAN socket at this host instead of USB (unset: USB, always) |
+| `SDS2354XHD_PORT` | MCP server only: the TCP port for `SDS2354XHD_HOST` (default 5025) |
 | `SDS2354XHD_LOCK` | cross-process lock file (default `/tmp/sds2354xhd.lock`) |
 | `SDS2354XHD_DATA_DIR` | the only place captured data is written |
 | `SDS2354XHD_SYNC` | session sync method: `auto` (default), `ese` or `idn` (see docs/protocol-notes.md) |
@@ -104,8 +133,9 @@ with connect() as scope:
   transport with chunked multi-transfer reads (packet-aware, so a reply that
   ends exactly on a packet boundary needs no zero-length packet), per-call
   timeouts, a distinct `NoReply` for the firmware's silent unknown queries
-  (followed by a USBTMC abort and `clear_halt`) and an flock held while open. A
-  LAN transport only needs `write`, `read_message` and `close`.
+  (followed by a USBTMC abort and `clear_halt`) and an flock held while open.
+  `SocketTransport` is the LAN twin: the same flock first, then TCP 5025, an `*IDN?` identity check, and replies framed by their own shape (LF, declared block
+  length, PNG chunks) because TCP has no end-of-message.
 - `scope.py`: typed methods; replies like `1.00E-06`, `ONEMeg`, `0,"No error"`;
   definite-length blocks parsed by their declared length; every setter drains
   the error queue and raises what the scope reported; an unresponsive scope

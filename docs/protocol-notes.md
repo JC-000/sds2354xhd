@@ -673,6 +673,8 @@ allows only what was observed and refuses the rest as unverified (named in each 
 - The sign of the trigger delay in the waveform time axis (needs a signal).
 - WAVEDESC offsets that read 0 on the open input (vertical and horizontal offset) and the
   sequence-mode fields; sequence-mode frames; `:WAV:BYT MSB`; `:WAV:INT` other than 1.
+- TODO-VERIFY (scope.py, the byte swap in `fetch_waveform`): that WORD data is sent MSB-first while `:WAV:BYT?` reads MSB. The unit was only ever read as LSB; over LAN the driver
+  decodes by the order the unit reports, and every path that decodes as MSB carries a warning saying so ("never verified on this unit").
 - Whether the guide's formula multiplies the offset by the probe ratio (needs a signal).
 - What `:ACQ:RES? 16Bits` means for the 12-bit ADC.
 - Whether the scope locks its front panel during transfers.
@@ -1493,3 +1495,130 @@ State for every read: decode ON, bus 1 ON, that protocol selected, number format
 ### What the driver does
 
 `sds_decode_result(1)` is allowed for CAN FD and FlexRay in HEX in the state above (decode ON, bus ON, protocol selected, every source channel on, acquisition STOPPED; each read right before). Replies are parsed only in the full shapes above; partial rows, the constant record, cut rows and anything else come back raw with a note (a partial-row note naming the timebase observation, a garbage-record note, a "not a CRC check" note on every parsed or unparsed reply, a cut warning). Bus 2, other number formats and a running acquisition are refused as before, with the result not queried. The CAN FD baud setter takes the values above on bus 1 (the nominal baud on bus 1 only, the data baud `5Mbps` and `10Mbps` on bus 2).
+
+## LAN socket (observed 2026-12-10, one unit, one run, 16:26-16:29 host time; TCP 5025 from the same LAN segment)
+
+What the `SocketTransport` (`transport.py`) rests on. The probe used plain sockets, one connection at a time except where stated, and
+after every command read the error queue to its end and `*IDN?`. USB and LAN were never in use at the same moment. No address, serial or
+MAC of the unit is recorded here or anywhere in the repository (the tests use 127.0.0.1 and a fake serial).
+
+**Observed**
+
+- Ports: 5025 accepted a connection (3 ms); 5024 and 111 also accepted one. Nothing was sent to 5024 or 111, so what they speak is not known.
+- Connect to 5025: nothing arrives unprompted (0 bytes in 2 s: no banner, no prompt).
+- `*IDN?` + LF: the same text as over USB, LF-terminated (62 bytes, one TCP segment, 0.6 to 0.9 ms). `*IDN?` + CR LF is accepted too (the driver never
+  sends CR). `*IDN?` with NO terminator: silence for 1.5 s, and a bare LF sent afterwards completed it (the scope waits for the LF).
+- `:SYSTem:ERRor?` 0.3 to 0.5 ms; `:TRIGger:STATus?` 1.9 ms; `*OPC?` 10.6 to 10.8 ms (twice). 50 `*IDN?` in a row: mean 0.56 ms, worst 0.96 ms,
+  none wrong (USB median 1.0 ms). After 60 s idle the socket was still open and answered in 0.7 ms.
+- Unknown query (`:NOSUCH:THING?`): no reply in 3.001 s, nothing late in another 3 s, then `-113,"Undefined header;..."` in the queue and `*IDN?`
+  answered normally and in step. The connection stayed usable: the same as USB (silent, -113, nothing latched).
+- Two queries in ONE write: both answered in order. A query split over two writes 0.5 s apart: one correct reply (the scope accumulates input to the LF).
+- `*IDN?` sent and the socket closed with the reply unread; reopened 0.3 s later: nothing arrived before the next command, and `*OPC?` was answered
+  `1` with no stale `*IDN?` ahead of it (one observation).
+- ONE CLIENT AT A TIME: a second connection is accepted at TCP level but not served while the first is open (its `*OPC?`, `:SYSTem:ERRor?` and
+  `*IDN?` got no reply in 5 s each). Once, with `*IDN?` queued on the second connection, closing the first made the scope answer it 1.1 ms later, and
+  the second connection then worked: the scope serves one socket at a time and keeps the bytes of the others. Replies never crossed. The first
+  script of the run took this silence for a hang; USB `:TRIGger:STATus?` straight afterwards answered, nothing was wrong with the scope.
+- Sets give no reply and need no wait before the next command (0.5 s was waited; shorter was not tried): `:TIMebase:SCALe 2.0E-04`, error queue empty,
+  read back `2.00E-04`; set back, read back `5.00E-04`.
+- Screenshot (`:PRIN? PNG` with the acquisition running): a raw PNG, no `#` header, 26093 bytes (the IEND chunk ends there, CRC included) plus
+  exactly ONE LF (26094 in all, nothing more within 1 s). First byte 1.721 s after the request, then the whole image in 17 TCP segments within 2 ms
+  (16 of 1448 bytes and one of 1478). Same shape as over USB.
+- The remote lock: after LAN queries, a set and a screenshot, `:SYSTem:REMote?` read OFF (over LAN and over USB). A waveform fetch was not made, so the
+  tell-tale that a running fetch switches the lock on was not provoked. `*ESR?` read 48 at first contact (event bits left by earlier sessions; not caused by the probe).
+- A USB session while a LAN socket stays open was not tried (by rule); an idle LAN socket closed after 3 s did not disturb USB.
+
+**What the transport does with that**
+
+- Framing. A command is one LF-terminated line sent in ONE write (`TCP_NODELAY`). A reply is read by its own shape, never by waiting for quiet:
+  text up to its LF; a `#<n><n digits>` block by its declared length, then its LF; a PNG by walking its chunks to IEND (length and CRC of each checked), then
+  its LF. TCP has no end-of-message, which the USB path relies on for every reply: the places are listed in "Where the USB path relied on the end-of-message" below.
+- `:WAV:DATA?` ends with two LF over USB (the notes above); the probe did not read a data block over LAN. The transport takes the first LF as part of the block and,
+  ONLY after a `:WAV:DATA?` query (the one reply observed with two LF), skips ONE further LF if it is already there, arrives right behind the block, or is the first byte of the next
+  reply. Any other reply (`:WAV:PRE?` with its one LF, an empty reply) loses nothing. This rests on the USB observation, not on a LAN one.
+- **A late reply is KEPT over TCP (USB: lost).** Over USB the driver aborts the pending bulk-IN request after a timeout and drops any reply with an older tag, so "a reply whose
+  request timed out is lost, not queued" (measured, above) is a USB fact. TCP has neither: a reply that arrives after its request timed out stays in the stream and is delivered to
+  the next read. The probe could not see it (its only silent query, the unknown one, never answers); a KNOWN query answered late over LAN was NOT observed, so this rests on how TCP
+  works, not on the unit. What the driver does about it (docs/safety.md, "The LAN socket"): the transport records that a reply was owed and did not come in time, or that a read was
+  interrupted, or that bytes arrived that no query asked for (`stream_suspect`); the liveness sentinel is sent ONCE and waited for in full (its re-sending is USB's rule); and while the flag
+  is set `Scope` sends two different `*ESE` tokens, each followed by `*ESE?`, and reads until their replies come in a row, in order (every reply ahead of them is discarded, and one
+  stray reply cannot pass for the pair) before it sends anything else. This assumes that the scope answers in order and that at most one stray is in the stream. OBSERVED live
+  (2026-12-10, second LAN probe, TCP 5025 only): behind a slow reply (`:PRIN? PNG`, first byte about 1.5 s, 2.4 s twice) fast queries sent while it renders were answered in send
+  order after the whole PNG and its LF (15 of 15 trials, one, two or three queries, in one write or several; plus 10 of 10 trials of fast queries sent in a row with no render pending); a set and a query behind a pending render were applied in order (`*ESE 1`
+  then `*ESE?` read 1; 5 of 5); an unknown query followed by a query gave exactly one reply, the identity, and `-113` in the queue (5 of 5); replies left unread 30 s on an open socket
+  were intact and in order (5 of 5 fast, 5 of 5 PNG); `*ESE` writes and queries behave in order and the value SURVIVES a close (`*ESE 48`, close, new connection: 48; 5 of 5), so it
+  is not per connection. After a close with a reply pending, the NEXT connection received no stale byte: no PNG byte (5 of 5 closed at 0.3 s, 5 of 5 after 5 s) and nothing from an
+  unread fast `*IDN?` reply (5 of 5); fresh connections were clean (10 of 10) and a half-sent command without LF was discarded at close (5 of 5). STILL ONLY ASSUMED: order when the slow thing is not a
+  screenshot (a waveform fetch, `*OPC?` after a long acquisition); a render longer than about 2.5 s; whether the delay after a close is the render or a general busy state; unread waits
+  longer than 30 s; `*ESE` shared with USB (no tool reads it); and a late reply that arrives on the SAME connection after its request timed out was not observed (TCP keeps it by
+  construction; the unit never produced one in these trials). Where that is not possible (no `*ESE` route in the session) the LAN connection is closed with an error. This was exercised
+  only against the fake server: late replies of every kind (text, a screenshot, an error-queue entry) at each point of the follow-up.
+  Where a reply can be missed, and what happens next: (1) the first `*IDN?` of the session: `LanSilent`, socket closed, MCP latch; (2) a query (`query`, `_query_bytes`): `NoReply`,
+  the flag is set, the follow-up's token clears it, the call then reports `NoReply` / `NotApplicableNow` or latches on silence; (3) the error-queue read that confirms a write: the same
+  follow-up, and a `ScopeError` saying the setting may or may not have been applied; (4) a liveness sentinel (`_wait_for`: session sync, `_alive`, the health check, the last `*IDN?`):
+  sent once, silence for the whole budget is the hang signature and latches; (5) `errors()` and the readers built on `drain_errors()`: the raw `NoReply` goes up with the flag set, and the next
+  send re-aligns first; (6) an interrupted read: the flag is set and `Scope` is out of step; the next `sync()` re-aligns (with the token, before it reads `*ESE?`) when the session has an `*ESE` original;
+  (7) bytes that arrive unasked: the flag is set when they are seen (before the next send); (8) a reply that stops half way: the socket is closed.
+- Timeouts: the same values as USB, applied as "nothing for that long": before a reply starts it is `NoReply` (the socket stays open, as the unknown query showed); once bytes of a
+  reply have arrived, silence for that long is an error that CLOSES the socket (a half-read stream cannot be trusted, and there is no abort over TCP). A text reply is also bounded
+  as a whole: `timeout` seconds from its first byte and 64 KiB (a peer that trickles one byte at a time is not waited for). Nothing reconnects and nothing retries.
+- Where the USB transport sends a USBTMC abort and clears the endpoints (`_recover`, after a timed-out or stalled read), the LAN transport sends nothing after a plain missing reply
+  (the probe needed no recovery: the stream stayed in step) and closes the socket after a reply that stopped half way or had a shape it does not know.
+- Identity first. Before anything else the transport sends `*IDN?` and refuses unless the reply is a Siglent `SDS2354X HD` (and, when a serial is configured, the serial field equals
+  it; neither serial is shown in the error). That first exchange waits at least 5 s (`FIRST_EXCHANGE_S`, whatever the query timeout): after a close with a screenshot render pending the new connection is accepted at once
+  but served only when the render has ended, and its first reply came 1.4 s late (4 trials) and 2.4 s late (1 trial). Silence on it closes the socket and says that another network client may hold the port (it serves one at a time), that the unit may still be finishing a previous connection's work, or that the unit is not
+  answering; it is not retried (`LanSilent`, and the MCP server latches on it until `sds_health_check` passes, as it does for silence at session start over USB). The self-calibration gate that
+  runs under the lock runs BEFORE this first `*IDN?`. Silence later is the driver's liveness check and latch, exactly as over USB (`docs/safety.md`).
+- One client at a time is why the same file lock as USB is taken BEFORE the connect: the CLI, the MCP server, USB and LAN cannot be in use on the instrument together from one machine.
+  Another machine's client is not covered by any lock here; it shows as silence on the first exchange.
+
+**Where the USB path relied on the end-of-message** (every reader of the transport: `Scope._query_bytes`, `query`, `_read_text`, `_read_patient`, `Transport.query_block`)
+
+- `:PRIN? PNG` (the only reply with neither a length header nor an LF after the data): found by the PNG chunk walk above.
+- `:WAV:PRE?` and `:WAV:DATA?`: blocks with a declared length (above).
+- Every other text reply is one line ending with an LF, so it needs no end-of-message. The exception is the serial-decode result (`:DECode:BUS<n>:RESult?`, `sds_decode_result`): over USB
+  it is ONE message with LF between its rows and no length header (the verbatim replies are in "The 2026-12-09 serial decode runs"), and nothing observed over LAN says how a socket ends it (the probe sent no
+  decode query). Its end cannot be told from the end of a row, so the transport REFUSES the query over LAN, nothing sent (`NotAllowed`, from `SocketTransport.write`, any spelling of the header);
+  read decode results over USB. If a future probe shows how the reply ends over a socket, this refusal is the line to replace.
+- `Transport.read_patient` (the self-calibration close-out): not implemented over LAN. Self-calibration is refused over LAN (start) and the close-out does not open over LAN.
+
+**Not tried over LAN (no claim)**
+
+- A cable pull, a query timing out and being retried over a known query (only the unknown query was), what a LAN socket does while USB is used, another client's effect beyond the
+  two-connection case. (The waveform fetch, stop and run, blocks other than the PNG, a long idle, the remote lock under a fetch and the `*ESE` sync were run later: see the next section.)
+- Nothing network-related is configurable beyond host, port and timeout; `:SYSTem:COMMunicate` setters stay refused on every path.
+
+### Waveform fetch over LAN: run on 2026-12-10 (one unit; 18:28-18:46 host time)
+
+Before this run, "not yet run over LAN" was all this file could say. The driver's own fetch (`fetch_waveform`, working tree of that day: stop first, a status read before every `:WAV:` command, the six
+pointers read, set, `:WAV:PRE?`, `:WAV:DATA?`, the pointers put back, the run) was run over LAN and over USB on the same unit, running, four channels on, 5000-point and larger fetches of C1.
+
+- Data: identical in kind to USB. 100000 points of C1 in BYTE width, and the full 5000000-point record in BYTE width, came back with the same width, sample rate, `dt`, `t0` and point count over both; the first three and the last three samples of the
+  two full-record files were equal (the means differed slightly: different captures, the input was a live signal). The `#9` block and its LF framed correctly over the socket (no stray or out-of-step reply after any fetch).
+- Timings (one run each unless stated): 100000 points 1.02 s over LAN (1.03 s in a second run), 1.19 s over USB; 5000000 points 3.76 s over LAN, 10.81 s over USB. Per-query round trip about 1.7 ms over LAN and
+  2.5 ms over USB; the data read of the diagnosis runs took 80 ms over LAN and 100 ms over USB. Short calls took the same time over both.
+- Final run, 2026-12-10 20:33-20:40 (driver with the byte order rule below, one unit): on ONE stopped capture fetched over LAN and then over USB, the sample arrays were identical for BYTE width (5000000 samples, 0 differ) and for
+  WORD width (5000000 samples, 0 differ); the unit reported LSB on every `:WAV:BYT?`, no `:WAV:BYT` write went out over LAN (two `:WAV:BYT?` reads in the WORD trace: start and restore; over USB `:WAV:BYT LSB` was written twice), and no restore warning
+  was returned on either path (0 warnings in 12 LAN and 5 USB fetches). The WORD words agreed with BYTE (the word shifted right 8 bits equals the BYTE code on all samples). The MSB branch was never exercised (the unit never reported MSB) and keeps its TODO-VERIFY.
+  Full-record fetch times observed: BYTE about 2 s over LAN (1.54 s stopped; 2.0 to 2.5 s running) and about 9 s over USB (8.60 s stopped; 9.4 s running); WORD 1.60 s over LAN and 15.96 s over USB.
+  Also observed, no cause given: the first simple measurement of one LAN session (PKPK and FREQ, about 6 s after the signal source was started) returned "The number of measurements is zero" for both items, and the 14 later LAN measurements returned values (the USB call 8 s earlier returned values).
+- After every fetch (three over LAN, two over USB in that run, more in the diagnosis runs) the status read `Trig'd` at once and 3 s later, the readout updated, the error queue was empty and the remote lock read OFF.
+- Both paths put the acquisition back as found (stopped for the read, run afterwards).
+
+**`:WAV:BYT LSB` drew -200 over LAN, and not over USB (observed 2026-12-10, one unit; the cause is NOT established).**
+
+- The write `:WAV:BYT LSB` over the LAN socket drew error -200 (`Execution error`) every time it was sent outside the one pause pattern below (13 of 13 attributed restore runs in BYTE width, and 5 of 5 as the driver's own
+  start-of-fetch write in WORD width: the driver's earlier warning "the scope does not accept :WAV:BYT; WORD byte order assumed LSB"; also 1 of 1 with a 500 ms pause before the first pointer write). In that WORD fetch the restore's
+  `:WAV:BYT LSB` was refused too (5 of 5). Over USB the same text, in the same state (BYTE width, stopped, the same values), was accepted: 4 of 4 fetches with the error queue read after every restore write (and 1 of 1 for the WORD start write).
+- The value the unit reports stayed LSB throughout (`:WAV:BYT?` read LSB before and after). The other five restore writes (`SOUR`, `WIDT`, `STAR`, `POIN`, `INT`), with the error queue read after each, drew no error (0 every time over LAN, in about 25 runs); nothing earlier
+  left an entry in the queue. The pointers were put back (the next fetch read `C1 BYTE 0 0 1 LSB` again, after fetches that drew the -200, in BYTE and WORD width). BYTE data matched USB (the first runs); WORD data was compared in the final run below. The driver's warning "scope rejected the restore of the waveform
+  pointers (-200)" was therefore a false alarm in those runs: the restore's error-queue read, made once after the six back-to-back writes, did not say which write drew the entry.
+- Not different between LAN and USB, as far as it was checked: the trigger status before the first restore write (`Stop` on both), the values written (the values read), an entry left in the queue earlier. The restore's timing differed (USB gaps longer) but varying the LAN gap did not remove the -200 except in the
+  one pattern below.
+- One timing observation (an observation, not an explanation): with the six restore writes back to back after a single pause of 300 ms or more before the first of them, `:WAV:BYT LSB` was accepted: 5 of 5 (300 ms 1 of 1, 500 ms 3 of 3, 700 ms 1 of 1). A pause of 20 ms or 100 ms before the first write drew the -200 (2 of 2), as did
+  a pause of 20, 100 or 500 ms between ALL six writes (3 of 3) and a pause of 500 ms before the last write only (1 of 1). The time since the end of the data read at the byte order write did not separate accepted from rejected either (accepted at about 520 to 530 ms; rejected at 20 ms, 180 ms, 528 ms, 650 ms, 3.0 s).
+  Two readings fit and were not separated (a burst after 300 ms or more of an idle connection; a state window in the unit): neither is claimed.
+- Not tried: `:WAV:BYT MSB` over LAN (a write of a DIFFERENT value was never observed over LAN: the tests model it as a labelled fixture in three variants, taken, ignored, rejected), whether the refusal depends on the socket being the first or only LAN client, whether the byte order was ever changeable over LAN.
+- What the driver does about it (no cause is assumed): over a transport that keeps late replies (LAN) it does not send `:WAV:BYT <value>` when the byte order it has just read already equals the value it wants (the start of a WORD fetch, and the restore: the restore reads `:WAV:BYT?` first); when they differ it writes, reads
+  the order back, decodes the data by what the unit reports (never by what was asked) and says so if the unit did not take the request; a restore write that was sent is read back, and a mismatch is reported naming the byte order pointer. On both transports, after a NON-EMPTY error queue at the restore, the written pointers are read back (each read behind
+  its own status read), the warning names the pointers that read differently with what they read now, and a restore whose read-back says every pointer is as found returns no warning (a note says the queue held an entry). The error queue is not read after each restore write: that would add commands to the path where nothing went wrong. USB sends the same writes in the same order as before.

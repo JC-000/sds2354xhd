@@ -299,6 +299,10 @@ def _parse_idn(text: str) -> bool:
     return len(parts) == 4 and "siglent" in parts[0].lower() and "SDS" in parts[1].upper()
 
 
+def _over_lan(scope) -> bool:
+    return scope.transport.name == "lan"  # `SocketTransport` is the only transport called "lan"; reading the name sends nothing
+
+
 class SelfCalMixin:
     """Mixed into `Scope`; needs `query`, `drain_errors`, `_send`, `_mark_changed`, `wallclock`, `monoclock`, `sleep`, `transport`."""
 
@@ -311,6 +315,11 @@ class SelfCalMixin:
         compensation output are disconnected. Refused unless every channel reads 1 MOhm, the error queue is empty, no calibration
         record exists and this one can be written (atomically, fsync-ed) and read back BEFORE the command is sent."""
         self._require_verified("system.self_calibrate")
+        if _over_lan(self):
+            # a refusal only (nothing is sent): the close-out is USB only (`connect`), and a socket idle for 15+ minutes while the unit is
+            # busy was never observed (the longest idle seen over the LAN was 60 s)
+            raise NotAllowed("self-calibration is refused over the LAN: its close-out is USB only and was never tried over a socket. "
+                             "Nothing was sent; start it over USB")
         if not confirm:
             raise NotAllowed("self-calibration makes the scope ignore everything for minutes: pass confirm=true")
         if not inputs_disconnected:
