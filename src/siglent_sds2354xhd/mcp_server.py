@@ -901,10 +901,14 @@ async def sds_history_frames(frame: int | None = Field(default=None, ge=1), time
     """Current history frame (optionally select one; frames 1, 24 and 48 were set live on a unit with 48 frames, a frame the unit
     clips is reported in `notes`) and its acquisition timestamp (`time` HH:MM:SS.uuuuuu, `time_raw` as the unit sends it:
     `HH: MM: SS. uuuuuu`); refused unless history is on.
-    The queries were verified with the acquisition stopped: a running acquisition is stopped first and set running again
-    (never after a missed reply or a transport error: it is then left stopped and the error is returned). The stop is recorded on disk
-    first; if that record is unreadable or cannot be written the call is refused while the acquisition is running (sds_control stop
-    first, or see `leftover` in sds_status)."""
+    The queries were verified with the acquisition stopped. Already stopped (Stop, FStop): read and left stopped. Running in AUTO or
+    NORMal (sequence mode off): stopped first, the stop confirmed by a status read, and set running again only if the status reads
+    stopped right before the run (otherwise `warnings` says what it read; if the stop did not take, the call is an error and nothing
+    was read or run). Any other running state (armed SINGle, forced trigger, roll, sequence mode) and an unknown status are refused
+    before any stop. Never a run after a missed reply or a transport error: it is then left stopped and the error is returned (if it is
+    only the status read right before the run that fails, and the unit is not found hung, the data are returned and `warnings` says
+    that no run was sent). The stop is recorded on disk first; if that record is unreadable or cannot be written the call is refused
+    while the acquisition is running (sds_control stop first, or see `leftover` in sds_status)."""
     return await _run(lambda s: s.history_frames(frame, timestamp))
 
 

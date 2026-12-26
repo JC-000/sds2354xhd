@@ -2672,7 +2672,6 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
         live_note: str | None = None  # the liveness verdict "NOT ACQUIRING", carried on any exception raised later
         acquiring: Any = "unknown"
         was_running = False
-        can_autostop = False
         stopped_by_us = False
         wav_keep = wav_undecided = wav_mine = False  # the pointer entry of the leftover record: kept / cannot be judged / written by this read
         byt_found: str | None = None  # the byte order the unit read at the start of this fetch (LAN only uses it), None: not read / unreadable
@@ -2753,31 +2752,25 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
             # acquisition left this unit unable to acquire after the next stop and run (docs/protocol-notes.md, "Dead acquisition"), and
             # which `:WAV:` command does it is not known. So the state is read first, a running AUTO/NORMal acquisition is stopped
             # (and set running again at the end), and every other running state is refused here, before anything is stopped or sent.
-            status_then = self.trigger_status().strip()
-            kind_then = _status_class(status_then)
-            if kind_then is None:  # fail closed: only a status the driver knows leads to a stop, a fetch or a run
+            status_then, kind_then, mode_then, refusal = self._autostop_state()
+            if refusal == "unknown":
                 raise ScopeError(
                     f"refused, nothing was sent: `:TRIG:STAT?` answered {status_then[:30]!r}, which is not a status the driver knows "
                     f"(stopped: Stop, FStop; running: {', '.join(RUNNING_STATES)}), so it cannot be told whether the acquisition is "
                     "running. Nothing was stopped, read or run. Look at the screen; stop it (stop, or stop_first=true) and fetch again.")
             was_running = kind_then == "running"
-            if was_running:
-                mode_then = self.query(":TRIG:MODE?").strip()
-                # only AUTO and NORMal come back to the state they were in with a plain RUN; SINGle armed (Ready/Arm), forced and roll would not
-                can_autostop = mode_then.upper().startswith(("AUTO", "NORM")) and status_then.lower() != "roll"
-                if not can_autostop:
-                    raise ScopeError(
-                        f"refused, nothing was sent: the acquisition is running (status {status_then}, trigger mode {mode_then}) and this "
-                        "is not a state the driver can stop and set running again as it was. A waveform fetch of a RUNNING acquisition has "
-                        "left this unit unable to acquire until a power cycle, so none is made. Stop it first (stop, or stop_first=true), or "
-                        "wait for the single acquisition to complete, then fetch.")
-                if self._b(":ACQ:SEQ?"):
-                    # a stop and a run in the middle of a sequence capture restarts it and cannot be shown to restore it as it was
-                    raise ScopeError(
-                        "refused, nothing was sent: sequence mode (`:ACQ:SEQ`) is ON and the acquisition is running. The driver has not "
-                        "been tried on a running sequence capture (UNTESTED: a stop and run may restart it), and a waveform fetch of a "
-                        "RUNNING acquisition has left this unit unable to acquire until a power cycle. Stop it first (stop, or "
-                        "stop_first=true), then fetch.")
+            if refusal == "state":
+                raise ScopeError(
+                    f"refused, nothing was sent: the acquisition is running (status {status_then}, trigger mode {mode_then}) and this "
+                    "is not a state the driver can stop and set running again as it was. A waveform fetch of a RUNNING acquisition has "
+                    "left this unit unable to acquire until a power cycle, so none is made. Stop it first (stop, or stop_first=true), or "
+                    "wait for the single acquisition to complete, then fetch.")
+            if refusal == "sequence":
+                raise ScopeError(
+                    "refused, nothing was sent: sequence mode (`:ACQ:SEQ`) is ON and the acquisition is running. The driver has not "
+                    "been tried on a running sequence capture (UNTESTED: a stop and run may restart it), and a waveform fetch of a "
+                    "RUNNING acquisition has left this unit unable to acquire until a power cycle. Stop it first (stop, or "
+                    "stop_first=true), then fetch.")
             if check_acquisition:
                 lv = self._liveness_or_unknown()
                 acquiring = lv["acquiring"]
@@ -3032,7 +3025,27 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
                              "it is left STOPPED")
         return wf
 
-    def _require_stopped(self, before: str, *, after_stop: bool = False, raw: bool = False) -> None:
+    def _autostop_state(self) -> tuple[str, str | None, str | None, str | None]:
+        """What is read before the driver stops an acquisition on its own initiative (waveform fetch, history read):
+        (status, its `_status_class`, trigger mode if running, why not to go on). The last is None (stopped: read, no stop and no run;
+        or running and stoppable: stop, read, run), "unknown" (a status the driver does not know: fail closed), "state" (running in a
+        state a plain run would not bring back) or "sequence" (running with sequence mode on). The caller words the refusal."""
+        status = self.trigger_status().strip()
+        kind = _status_class(status)
+        if kind is None:  # fail closed: only a status the driver knows leads to a stop, a read or a run
+            return status, kind, None, "unknown"
+        if kind != "running":
+            return status, kind, None, None
+        mode = self.query(":TRIG:MODE?").strip()
+        # only AUTO and NORMal come back to the state they were in with a plain RUN; SINGle armed (Ready/Arm), forced and roll would not
+        if not mode.upper().startswith(("AUTO", "NORM")) or status.lower() == "roll":
+            return status, kind, mode, "state"
+        if self._b(":ACQ:SEQ?"):  # a stop and a run in the middle of a sequence capture restarts it and cannot be shown to restore it
+            return status, kind, mode, "sequence"
+        return status, kind, mode, None
+
+    def _require_stopped(self, before: str, *, after_stop: bool = False, raw: bool = False,
+                         nothing: str = "Nothing waveform-related was sent") -> None:
         """Read `:TRIG:STAT?` and raise `WaveformStopLost` unless it positively reads Stop or FStop (anything else, an unknown word or an
         empty reply included, counts as not stopped). Called before every waveform command of a fetch: the status is asked here, not
         remembered. The residual window is the exchanges between this read and the command that follows (docs/safety.md)."""
@@ -3048,7 +3061,7 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
                 "does it is not known. Stop the acquisition first (the stop tool or the Run/Stop key), then send it.")
         elif after_stop:
             e = WaveformStopLost(
-                f"the stop did not take effect: after `:TRIG:STOP` the unit {what}. Nothing waveform-related was sent, and no run was "
+                f"the stop did not take effect: after `:TRIG:STOP` the unit {what}. {nothing}, and no run was "
                 "sent. Look at the screen; stop it (the Run/Stop key or stop) and try again.")
         else:
             e = WaveformStopLost(
