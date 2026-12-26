@@ -92,8 +92,6 @@ CMDS: dict[str, tuple[str, str]] = {
     "system.touch_set": ("withheld", ":SYSTem:TOUCh <state> was never sent; refused by every tool and raw path"),
     "system.self_calibrate_status": ("withheld", ":SYSTem:SELFCal? was NEVER sent (the guide blurs the command and query forms; the same header may start a second calibration): refused by every tool and raw path"),
     "display.clear_sweeps": ("unverified", ":DISPlay:CLEar and :ACQuire:CSWeep"),
-    "counter.config": ("unverified", ":COUNter extras: totalizer, statistics, level"),
-    "dvm.config": ("unverified", ":DVM extras: hold, alarm, autorange"),
     "wavegen.config": ("unverified", "C1:BSWV waveform, frequency, amplitude, offset"),
     "wavegen.output": ("unverified", "C1:OUTP ON|OFF (any state, including OFF); needs confirm_output_load to switch on"),
     # value / result queries: never sent to this unit yet (the matrix did not send them). Refused like setters.
@@ -102,14 +100,18 @@ CMDS: dict[str, tuple[str, str]] = {
     "query.advanced_value.with_source2": ("unverified", "an item with a second source: never queried"),
     "query.advanced_statistics.when_off": ("unverified", ":MEASure:ADVanced:P<n>:STATistics? with statistics off, for anything but P1 MEAN with P1 ON and of type PKPK: never sent (P1 MEAN answered the text OFF with P1 PKPK, 2026-12-09 12:53, one observation)"),
     "trigger.pulse.tlower.other_limit": ("unverified", ":TRIGger:PULSe:TLOWer under limit LESSthan, or when the limit mode cannot be established before sending (a different trigger type selected in the same call without `limit`): never sent. Observed applied under INNer (13:38:32, 1.8e-4), GREATerthan (13:57:05, 1.5E-04) and OUTer (15:22:06, with the upper limit set first)"),
-    "query.search_count.other_modes": ("unverified", ":SEARch:COUNt? in a mode other than EDGE: never sent"),
+    "query.search_count.other_modes": ("unverified", ":SEARch:COUNt? in a mode other than EDGE: it read 0 in SLOPe, PULSe, INTerval and RUNT "
+                                       "with search ON and the acquisition RUNNING, error queue empty (one unit, 2026-12-10); not read with the "
+                                       "acquisition stopped in those modes, and not added to the verified reads"),
     "query.advanced_statistics": ("verified", ":MEASure:ADVanced:P<n>:STATistics? MEAN answered a number with more digits (8.93229E-04); 2026-12-09 12:53: MEAN on P1, P2, P3 and CURRent, MAXimum, MINimum, STDev, COUNt on P1 (PKPK) answered numbers; 13:37: MEAN for each of the fifteen types on P3, all six kinds on P3 (DUTY), MEAN and COUNt on P4 (FREQ); with statistics OFF, MEAN on P1 answered the text OFF (no hang)"),
     "query.cursor_values": ("verified", "with cursors ON in mode `MANual,X` only (one unit, 2026-12-09): :CURSor:MODE?, SOURce1?, X1?, X2?, XDELta?, IXDelta? each answered once with the unit alive and the error queue empty. Y1?/Y2?/YDELta? answered `***` (not applicable in X mode; the tool returns null). Every cursor value query is preceded by an automatic `:CURSor?` read and not sent unless it answers ON"),
     "query.cursor_values.other_modes": ("unverified", "cursor value queries in any mode other than `MANual,X` (track, measure, Y and XY manual), and :CURSor:SOURce2? in any mode (no reply and -200 in MANual,X, MANual,Y and MANual,XY, seven times 2026-12-09 12:13:36 to 15:20:32, the unit alive each time; it answered in TRACk and MEASure modes at 15:2x, per the probe log): the value queries were never observed answering in these modes, and no tool sends any of them (in any other mode the state read sends only the mode, and the value read is refused after the mode read). :CURSor:MITem? is not in this list: every send hung the unit (four single sends, three with cursors off and one with cursors ON in MANual,X, plus the 2026-12-07 sequence) and it is never sent by any path, set form included"),
     "query.mask_counts": ("verified", ":MTESt:COUNt? with the mask test ON (one unit, 2026-12-09 12:55; the mask was made and the test switched on at the panel) answered `FAIL,0,PASS,0,TOTAL,0` with operate OFF and `FAIL,0,PASS,38,TOTAL,38` after :MTESt:OPERate ON (and again after OFF). With the mask test OFF it was NOT sent"),
     "query.search_count": ("verified", ":SEARch:COUNt? answered an integer (0 on an open input) with search on, EDGE mode, source on"),
     "query.search_event": ("verified", ":SEARch:EVENt? answered `1` (count 2) with search ON, mode EDGE and the acquisition STOPPED (one unit, 2026-12-09 12:54:07)"),
-    "query.search_event.running": ("unverified", ":SEARch:EVENt? with the acquisition running: never sent (the guide defines it with the acquisition stopped)"),
+    "query.search_event.running": ("unverified", ":SEARch:EVENt? with the acquisition RUNNING: it read 1 in SLOPe with search ON while the count read 0, "
+                                   "error queue empty (one unit, 2026-12-10); with search ON not read running in EDGE mode, and not added to the verified reads (the guide defines it "
+                                   "with the acquisition stopped)"),
     "query.history_frame": ("verified", ":HISTory:FRAMe? answered an integer with history on and the acquisition stopped"),
     "query.history_time": ("verified", ":HISTory:TIME? answered `HH: MM: SS. uuuuuu` WITH spaces after the colons; the driver strips them"),
     "query.decode_result": ("verified", ":DECode:BUS1:RESult? (one unit, 2026-12-09, real frames from an ESP32, decode ON, bus 1 ON, that protocol selected, the acquisition stopped, every source channel on): UART in ASCii (13:06 \"SDS2\" at 9600 baud, and 16:18-16:25 \"Ab#7\" at 19200 8E1, with `Parity Err` once under parity ODD); IIC, SPI, LIN, CAN in HEX (16:18-16:25); I2S (IIS), Manchester (MANChester) and SENT in HEX (16:27-16:38). Each answered a `<protocol>,...;` header line and the records parsed in decode_results.py. The code checks exactly this state: those protocol and format pairs, decode and the bus on, the protocol selected, the source channels on, the CAN signal type read, the trigger status stop or fstop (every read followed `:TRIG:STOP`); it does not check settings that were in force and shape the reply (IIC RWBit, SENT LENGth, Manchester STARt and BITorder), and FStop was never the status of an observation (see the query.decode_result.* rows). "
@@ -212,8 +214,10 @@ def cmd_refusal(cid: str) -> str | None:
         return (f"{cid}: withheld: never sent to this unit and not callable through any tool or raw path (the self-calibration status "
                 "query shares its header with the start command and might start a second calibration)")
     note = CMDS.get(cid, ("", ""))[1]
-    return (f"{cid}: unverified on this firmware (implemented from the programming guide, never sent to the "
-            "instrument): refused until it has been verified live" + (f". What is known: {note}" if note else ""))
+    why = ("not verified live in this state or with this value" if note else
+           "implemented from the programming guide, never sent to the instrument")
+    return (f"{cid}: unverified on this firmware ({why}): refused until it has been verified live"
+            + (f". What is known: {note}" if note else ""))
 
 
 def table() -> str:
@@ -637,7 +641,6 @@ for _g, _k in (("search.slope", "slope"), ("search.interval", "slope"), ("search
                      "NEGative, and the reverse; checked repeatedly, not a toggle or a lag; the EDGE slope is not inverted; cause unknown): the tool maps the read-back "
                      "for exactly these four fields, says so in the result and keeps the raw read-back (`raw_readback`)")
 CMDS["search.time_limit.other_limit"] = ("unverified", "search tlower/tupper under a limit mode other than LESSthan (INNer, OUTer, GREATerthan): never sent as a time field")
-CMDS["query.search_count.other_modes"] = ("unverified", ":SEARch:COUNt? in a mode other than EDGE: never sent (the probe runs did not read the count in the other modes)")
 NOTES[("search", "mode")] = "verified, all five values (one unit, 2026-12-09 15:32:05): EDGE, SLOPe, PULSE (reads PULSe), INTerval, RUNT, each read back, search ON"
 
 
@@ -1034,7 +1037,9 @@ NOTES[("decode.uart", "baud")] = NOTES[("decode.uart", "baud")] + (". Bus 2: `19
 # bus 2 protocol selection and number format (the protocol row keeps its bus 1 note)
 NOTES[("decode.bus", "protocol")] = ("verified (one unit, 2026-12-09 15:37:52-15:40:41 and 2026-12-10): IIC, SPI, UART, CAN, LIN, FLEXray, CANFd, IIS, M1553, SENT, MANchester (the unit reads back "
                                      "`MANChester`) and A429 each read back equal on bus 1; `USB20` was accepted without error and read back A429 (NOT applied: refused). Bus 2 "
-                                     "(2026-12-10, decode ON, bus 2 ON, bus 1 OFF): the same twelve each read back equal (A429 read back A429), then the found IIC was written back; USB20 was never sent on bus 2")
+                                     "(2026-12-10, decode ON, bus 2 ON, bus 1 OFF): the same twelve each read back equal (A429 read back A429), then the found IIC was written back; USB20 was never sent on bus 2. "
+                                     "`sds_decode` does not offer A429 (this driver has no settings and no result reading for it): only the library "
+                                     "call `Scope.decode_config` selects it.")
 VERIFIED_INDEX_KEYS[("decode.bus", "format")] = {1, 2}
 OBSERVED_VALUES_INDEX: dict[tuple[str, str, int], tuple[str, ...]] = {
     # bus 2 only: the values of the multi-valued enums that were set and read back there

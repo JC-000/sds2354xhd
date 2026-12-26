@@ -727,21 +727,22 @@ A selection made before the session, without a command to the instrument: `open_
 - **Modes.** `auto` (the default), `usb`, `lan` (`--transport`, `SDS2354XHD_TRANSPORT`, `connect(mode=...)`). A host (`--host`,
   `SDS2354XHD_HOST`, `connect(host=...)`) means the LAN socket of that host and nothing else; together with `usb` it is refused.
   A port (`--port`, `port=`) applies to a named host and to the default name `SDS2354XHD.local`. It is
-  ignored over USB and for a unit found by mDNS, whose announced port is used; no warning says that it was ignored.
+  ignored over USB and for a unit found by mDNS, whose announced port is used. With the transport set to `usb` a port other than
+  5025 draws a warning that it was ignored; `auto` that takes USB, and a unit found by mDNS, say nothing. The MCP server reads
+  `SDS2354XHD_PORT` only together with `SDS2354XHD_HOST`; without a host it is ignored and nothing says so.
   The library reads neither environment variable (only `SDS2354XHD_SERIAL`): the entry points do.
 - **Order in `auto`.** USB first. Only if no matching unit is listed on USB is the network used. A unit that is listed and fails to
   open or sync, a listing that fails, and a unit whose serial cannot be read while one is configured are errors: no fall-through.
 - **Discovery** sends nothing to the scope's SCPI port: an mDNS browse for `_scpi-raw._tcp` (3 s, waited for at most 5 s;
   SDS2354X HD instances only; the configured serial only), then, only if no SDS2354X HD announced itself, one lookup of
   `SDS2354XHD.local` (2 s; the connect then looks the name up again, with at least 10 s). Of several addresses one unit
-  announces, only the first is tried (IPv4 before IPv6). A name lookup drops the zone of a link-local IPv6 address, so a host
-  name that resolves only to such addresses will probably not connect (read from the code, not tried); an address given with its
-  zone (`fe80::...%en0`) is used as given.
+  announces, only the first is tried (IPv4 before IPv6). A name lookup keeps the zone of a link-local IPv6 address (not tried on
+  such a network); an address given with its zone (`fe80::...%en0`) is used as given.
   Several units seen and no serial: refused and listed, none picked. The limit of that: with no serial the browse ends at 1.5 s
-  once a unit has resolved and no other announced instance is still unresolved (otherwise it goes on, to 3 s or the end of the round then running, at most the 5 s wait), so a unit
+  once a unit has resolved and no other announced instance is still unresolved (otherwise it goes on to 3 s), so a unit
   that first shows itself after 1.5 s is not seen. Unresolved names are asked one after another, up to 0.5 s each, and the 3 s
-  limit is checked only between rounds, so about ten names that do not resolve use up the 5 s wait, and a unit listed behind them is then
-  not found. With more than one unit on the network, set the serial. Without it a
+  limit is checked before each, so about six names that do not resolve use up the 3 s, and a unit listed behind them is then not seen: if it is the only one, nothing is found; if another SDS2354X HD has resolved, that
+  one is used and nothing says so. With more than one unit on the network, set the serial. Without it a
   remembered address (below) that passes to another SDS2354X HD is accepted, and a unit that joins later is not noticed.
 - **Identity on every path.** The first `*IDN?` of the session must name an SDS2354X HD, with the configured serial if there is
   one, before any tool traffic. On LAN it is the first thing sent; on USB it is the check after the session sync, as before.

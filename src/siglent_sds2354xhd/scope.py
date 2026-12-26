@@ -3399,11 +3399,12 @@ def connect(serial: str | None = None, lock_timeout: float = 10.0,
     gate = _selfcal.gate if selfcal == "refuse" else None
     if host is not None:
         transport = open_transport(serial, lock_timeout=lock_timeout, timeout=timeout, host=host, port=port, after_lock=gate)
-    elif mode == "usb":
-        transport = open_transport(serial, lock_timeout=lock_timeout, timeout=timeout, mode=mode)
     else:
-        extra = {} if port == DEFAULT_LAN_PORT else {"port": port}  # for the default announced name only
-        transport = open_transport(serial, lock_timeout=lock_timeout, timeout=timeout, after_lock=gate, mode=mode, **extra)
+        extra = {} if port == DEFAULT_LAN_PORT else {"port": port}  # for the default announced name only; over USB it draws a warning
+        if mode == "usb":
+            transport = open_transport(serial, lock_timeout=lock_timeout, timeout=timeout, mode=mode, **extra)
+        else:
+            transport = open_transport(serial, lock_timeout=lock_timeout, timeout=timeout, after_lock=gate, mode=mode, **extra)
     chosen_by = take_selection()
     debug = debug_target() is not None and selfcal == "refuse"  # the opt-in remote-lock bracket (docs/safety.md)
     if debug:

@@ -23,6 +23,7 @@ from .groups import PER_SOURCE_LEVEL_GROUPS, GroupMixin, coerce_bool, group, sou
 from .scpi import canon_reply, choose, onoff, parse_int
 from .status import (DECODE_RESULT_FORMATS, DECODE_RESULT_FORMATS_BUS2, DECODE_RESULT_LAN, DECODE_RESULT_LAN_TIMEOUT_S, HOLD_MODES, HOLDOFF_OBSERVED, MATH_SET_OPERATIONS, PARTNER_ONE_WAY, PARTNER_SOURCES,
                      TIME_LIMIT_OBSERVED)
+from .transport import usb_hint
 
 TRIGGER_TYPES = ("EDGE", "PULSe", "SLOPe", "INTerval", "PATTern", "RUNT", "WINDow", "DROPout", "VIDeo",
                  "QUALified", "NEDGe", "DELay", "SHOLd", "IIC", "SPI", "UART", "LIN", "CAN", "FLEXray",
@@ -621,7 +622,7 @@ class SurfaceMixin(GroupMixin):
         self._require_verified("query.decode_result")
         over_lan = self._late_replies_kept()  # True over the socket transport only (the same test the LAN re-alignment uses)
         if over_lan and not any(b == n for _, b in DECODE_RESULT_LAN):
-            raise NotAllowed(_LAN_DECODE_REFUSED.format(what=f"bus {n}", sent=_LAN_NOTHING_SENT))
+            raise NotAllowed(_LAN_DECODE_REFUSED.format(what=f"bus {n}", sent=_LAN_NOTHING_SENT) + usb_hint(self.selected_by))
         if not self._b(":DEC?"):
             raise NotAllowed("decode is switched off: its result was not queried (with decode off the unit answers an empty "
                              "table, which says nothing about the bus). Switch decode on with sds_decode first")
@@ -632,7 +633,8 @@ class SurfaceMixin(GroupMixin):
             raise ScopeError(f"decode bus {n} has protocol {proto!r}")
         if over_lan and (proto, n) not in DECODE_RESULT_LAN:
             raise NotAllowed(_LAN_DECODE_REFUSED.format(what=f"protocol {proto} on bus {n}",
-                                                        sent="the reads :DEC?, :DEC:BUS<n>? and :DEC:BUS<n>:PROT? went out, nothing else"))
+                                                        sent="the reads :DEC?, :DEC:BUS<n>? and :DEC:BUS<n>:PROT? went out, nothing else")
+                             + usb_hint(self.selected_by))
         if proto not in DECODE_RESULT_FORMATS:
             self._require_verified("query.decode_result.other_protocol")  # MIL-STD-1553 was never queried (CAN FD and FlexRay: bus 1, HEX, 2026-12-10)
         fmt = canon_reply(self.query(f":DEC:BUS{n}:FORM?"), DECODE_FORMATS)

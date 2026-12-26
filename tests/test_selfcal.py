@@ -9,6 +9,7 @@ import asyncio
 import json
 import math
 import os
+import time
 
 import pytest
 
@@ -46,6 +47,14 @@ def age_record(seconds, **change):
     assert status == selfcal.OK
     rec = {**rec, "started_at": rec["started_at"] - seconds, "started_mono": rec["started_mono"] - seconds, **change}
     assert selfcal.write_record(rec)
+
+
+def age_record_from_now(seconds):
+    """Make the recorded calibration `seconds` old as the REAL clocks read now, for the paths that read those (MCP, CLI,
+    `clear_record`): a record made by `mk()` carries the fake clock's start, which is no point in this machine's monotonic time."""
+    status, rec = record()
+    assert status == selfcal.OK
+    assert selfcal.write_record({**rec, "started_at": time.time() - seconds, "started_mono": selfcal.monotonic() - seconds})
 
 
 def _patch_open(monkeypatch, fake):
@@ -435,7 +444,7 @@ def test_clear_with_nothing_to_clear_says_so():
 def test_the_mcp_clear_path_needs_the_flag_and_the_cli_has_it(monkeypatch):
     fake, s = mk()
     s.self_cal_start(**GO)
-    age_record(5000)
+    age_record_from_now(5000)
     call = lambda args: asyncio.run(srv.mcp.call_tool("sds_self_cal_finish", args))  # noqa: E731
     with pytest.raises(Exception, match="owner_checked_screen"):
         call({"clear": True})
@@ -451,7 +460,7 @@ def test_the_mcp_clear_path_needs_the_flag_and_the_cli_has_it(monkeypatch):
 def test_the_cli_clear_needs_no_scope_and_no_usb(monkeypatch, capsys):
     fake, s = mk()
     s.self_cal_start(**GO)
-    age_record(5000)
+    age_record_from_now(5000)
     calls = _patch_open(monkeypatch, fake)
     from siglent_sds2354xhd.cli import main
 
@@ -588,21 +597,17 @@ def test_the_cli_has_the_blocking_form_and_the_recovery_form():
 def test_clear_marks_the_settle_state_changed_even_without_a_scope():
     fake, s = mk()
     s.self_cal_start(**GO)
-    age_record(5000)
+    age_record_from_now(5000)
     SharedState().update(changed_at=1.0)  # long ago
-    import time
-
     out = selfcal.clear_record(True, wall=time.time(), mono=selfcal.monotonic())
     assert out["cleared"] and out["settle_state_marked"] is True
     assert abs(SharedState().read()[1]["changed_at"] - time.time()) < 5
 
 
 def test_the_mcp_clear_path_marks_the_settle_state(monkeypatch):
-    import time
-
     fake, s = mk()
     s.self_cal_start(**GO)
-    age_record(5000)
+    age_record_from_now(5000)
     SharedState().update(changed_at=1.0)
     asyncio.run(srv.mcp.call_tool("sds_self_cal_finish", {"clear": True, "owner_checked_screen": True}))
     assert abs(SharedState().read()[1]["changed_at"] - time.time()) < 5
@@ -640,8 +645,6 @@ def test_an_unreadable_record_cannot_be_cleared_at_once_but_can_once_it_is_old_e
     with pytest.raises(NotAllowed, match="last written .* s ago"):
         selfcal.clear_record(True)
     assert record()[0] == selfcal.ODD
-    import time
-
     old = time.time() - 2 * selfcal.MAX_DEADLINE_S
     os.utime(selfcal.record_path(), (old, old))
     assert selfcal.clear_record(True)["cleared"] is True

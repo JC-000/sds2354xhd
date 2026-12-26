@@ -90,8 +90,9 @@ re-registering anything. `sds_identify` (CLI `idn`) reports `transport` and `sel
 | `--transport lan` / `SDS2354XHD_TRANSPORT=lan` | discovery on the network only |
 | `--host NAME` (CLI) / `SDS2354XHD_HOST=NAME` (MCP server) | the LAN socket of that host only (a name or an address; `--port`, `SDS2354XHD_PORT`) |
 
-A port (`--port`, `SDS2354XHD_PORT`) applies to a named host and to the default name `SDS2354XHD.local`. It is ignored over USB
-and for a unit found by mDNS, whose announced port is used.
+A port applies to a named host (`--port`, `SDS2354XHD_PORT`) and, from the CLI and the library, to the default name
+`SDS2354XHD.local`. It is ignored over USB (with `--transport usb` a warning says so) and for a unit found by mDNS, whose
+announced port is used.
 
 A scope that is on USB but cannot be opened is an error, not a reason to try the network. A host together with `usb` is refused.
 

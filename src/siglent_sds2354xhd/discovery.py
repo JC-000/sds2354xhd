@@ -50,6 +50,15 @@ def is_family(model: str, family: str) -> bool:
     return model.replace(" ", "").upper() == family
 
 
+def _address_of(info: tuple) -> str:
+    """The numeric address of one `getaddrinfo` entry. A link-local IPv6 address is of no use without its zone, which is the
+    fourth member of the socket address, not part of the text."""
+    family, sockaddr = info[0], info[4]
+    if family == socket.AF_INET6 and len(sockaddr) == 4 and sockaddr[3] and "%" not in sockaddr[0]:
+        return f"{sockaddr[0]}%{sockaddr[3]}"
+    return sockaddr[0]
+
+
 def lookup(host: str, port: int, timeout: float) -> list[str]:
     """The numeric addresses of `host`, within `timeout` seconds. `getaddrinfo` has no timeout of its own, so it runs in a daemon
     thread that is left behind if it does not answer in time. An address given as digits needs no lookup. A `.local` name is asked
@@ -83,7 +92,7 @@ def lookup(host: str, port: int, timeout: float) -> list[str]:
     ok, value = result[0]
     if not ok:
         raise LookupFailed(f"the name did not resolve ({getattr(value, 'strerror', None) or type(value).__name__})")
-    addresses = list(dict.fromkeys(info[4][0] for info in value))
+    addresses = list(dict.fromkeys(_address_of(info) for info in value))
     if not addresses:
         raise LookupFailed("the name did not resolve to any address")
     return addresses
@@ -110,6 +119,9 @@ def _zeroconf_browse(timeout: float, family: str, serial: str | None, found: dic
                 for name in list(names):
                     if name in found:
                         continue
+                    elapsed = time.monotonic() - start
+                    if stop.is_set() or elapsed >= timeout:  # each name that does not resolve costs up to 0.5 s
+                        break
                     info = zc.get_service_info(SERVICE, name, timeout=int(max(0.1, min(0.5, timeout - elapsed)) * 1000))
                     if info is None or info.port is None:
                         continue

@@ -202,8 +202,7 @@ answers a call that arrives after the signal with "the server is stopping" and s
 Tools built on the spec tables (`sds_trigger_config`, `sds_decode`, ...) read freely but send only setters that
 were verified live on this unit. The per-setter table is [surface-status.md](surface-status.md), generated from
 `src/siglent_sds2354xhd/status.py`. The two list-valued trigger setters (`:TRIGger:PATTern:INPut`, which hung the instrument, and `:TRIGger:DELay:SOURce`, which takes the same list and was never sent as a set) are never sent.
-The status page's `counter.config` and `dvm.config` rows read `unverified`, but no code reads them and they refuse nothing:
-what `sds_counter_settings` and `sds_dvm_settings` send is decided field by field (the `counter` and `dvm` setter rows).
+What `sds_counter_settings` and `sds_dvm_settings` send is decided field by field (the `counter` and `dvm` setter rows).
 
 ## Results of setters: `applied`
 

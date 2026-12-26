@@ -582,7 +582,7 @@ allows only what was observed and refuses the rest as unverified (named in each 
   docs/mcp-tools.md, "Value queries verified on this unit (exactly these)".
 - **Search event (12:54:07).** With search ON, mode EDGE and the acquisition stopped (`:TRIG:STOP` 12:54:07.189), `:SEARch:COUNt?` answered `2`
   and `:SEARch:EVENt?` answered `1` (12:54:07.206). Marked: `query.search_event`. The code refuses it while the acquisition is running
-  (row `query.search_event.running`: never sent; the tool does not stop the acquisition) and in any mode other than EDGE (the count row).
+  (row `query.search_event.running`: read once while running, in SLOPe mode on 2026-12-10, not in EDGE mode; the tool does not stop the acquisition) and in any mode other than EDGE (the count row).
   Not sent: the event query with search OFF (still refused by the tool).
 - **Mask test (12:55, mask made and test switched on at the panel).** `:MTESt?` ON and `:MTESt:OPERate?` OFF at the first read (12:55:26), source `C1`,
   type `ALL_IN`: `:MTESt:COUNt?` answered `FAIL,0,PASS,0,TOTAL,0` (12:55:26.404). `:MTESt:OPERate ON` (12:55:31.370) read back ON and the count read

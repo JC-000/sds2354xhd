@@ -23,6 +23,7 @@ import struct
 import sys
 import threading
 import time
+import warnings
 import zlib
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
@@ -1054,7 +1055,7 @@ def _discover(serial: str | None, port: int, usb_tried: str) -> discovery.Endpoi
         if len(wanted) > 1:
             listing = "; ".join(f"{a.model} '{a.instance}'" for a in sorted(wanted, key=lambda a: a.instance))
             raise TransportError("several SDS2354X HD on the LAN: set SDS2354XHD_SERIAL (or --serial) to the wanted unit, or "
-                                 f"name it with --host / SDS2354XHD_HOST. Found: {listing}. Nothing was connected to")
+                                 f"name it with --host / SDS2354XHD_HOST (MCP server). Found: {listing}. Nothing was connected to")
         return discovery.Endpoint(wanted[0].addresses[0], wanted[0].port, "mDNS")
     name = discovery.DEFAULT_NAME
     try:
@@ -1065,7 +1066,7 @@ def _discover(serial: str | None, port: int, usb_tried: str) -> discovery.Endpoi
         raise ScopeNotFound(
             f"no SDS2354X HD found. USB: {usb_tried}. LAN: {browse_text}; {name}: {e} (limit {discovery.NAME_LOOKUP_S:g} s). "
             "mDNS does not cross network segments, and macOS can deny a program Local Network access (System Settings > Privacy "
-            "& Security > Local Network). Connect USB, or name the scope with --host / SDS2354XHD_HOST") from None
+            "& Security > Local Network). Connect USB, or name the scope with --host / SDS2354XHD_HOST (MCP server)") from None
     signals.checkpoint()
     return discovery.Endpoint(name, port, "default name")
 
@@ -1123,6 +1124,8 @@ def open_transport(serial: str | None = None, lock_timeout: float = 10.0,
                                             after_lock=after_lock)
         return _chosen(opened, "explicit host")
     if mode == "usb":
+        if port != DEFAULT_LAN_PORT:
+            warnings.warn(f"the port {port} was ignored: the transport is usb, which has no port", UserWarning, stacklevel=2)
         opened = UsbtmcTransport(serial, timeout=timeout, lock_timeout=lock_timeout)
         return _chosen(opened, "explicit usb")
     lock = _FileLock(lock_timeout)
