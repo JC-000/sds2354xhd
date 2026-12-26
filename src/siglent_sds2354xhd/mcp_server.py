@@ -35,8 +35,10 @@ RAW_REPLY_LIMIT = 8000
 mcp = MCPServer(
     "sds2354xhd",
     instructions=(
-        "Controls one Siglent SDS2354X HD oscilloscope (4 analog channels, 350 MHz) over USB, or over its LAN socket when the server was started with "
-        "SDS2354XHD_HOST (the same tools, guards and refusals either way; the LAN socket serves one client at a time). "
+        "Controls one Siglent SDS2354X HD oscilloscope (4 analog channels, 350 MHz) over USB or its LAN socket, chosen anew for every tool "
+        "call: by default USB if the scope is there, else the scope is discovered on the network (SDS2354XHD_HOST names it instead; "
+        "SDS2354XHD_TRANSPORT=usb or lan limits the choice). sds_identify reports the transport and how it was chosen. The tools and guards are "
+        "the same either way, except that self-calibration and some decode results are refused over the LAN; the LAN socket serves one client at a time. "
         "Which options are installed (for example a waveform generator) is reported by sds_identify "
         "under options: do not assume any. Call sds_status first and read what is set before changing "
         "anything: every setting you change alters what the person at the bench sees, so leave the "
@@ -173,17 +175,20 @@ def session(wait_s: float = 20, allow_latched: bool = False, selfcal: str = "ref
 
 
 def _lan_options() -> dict[str, Any]:
-    """The LAN socket, only when `SDS2354XHD_HOST` is set (and `SDS2354XHD_PORT`, default 5025): explicit, never discovered, never a
-    fallback. Unset: no option is passed and the call is the USB one, unchanged."""
+    """The connection settings from the environment, read for every call: `SDS2354XHD_TRANSPORT` (auto, usb, lan) and
+    `SDS2354XHD_HOST` (with `SDS2354XHD_PORT`, default 5025; a host is LAN to that host, nothing else). Unset: no option is passed
+    and `connect` chooses (auto)."""
+    mode = (os.environ.get("SDS2354XHD_TRANSPORT") or "").strip().lower()
+    options: dict[str, Any] = {"mode": mode} if mode else {}
     host = (os.environ.get("SDS2354XHD_HOST") or "").strip()
     if not host:
-        return {}
+        return options
     port_text = (os.environ.get("SDS2354XHD_PORT") or "").strip()
     try:
         port = int(port_text) if port_text else 5025
     except ValueError:
         raise ToolError("SDS2354XHD_PORT must be a number from 1 to 65535") from None
-    return {"host": host, "port": port}
+    return {**options, "host": host, "port": port}
 
 
 def _refuse_if_stopping() -> None:
@@ -219,11 +224,12 @@ async def _run(fn: Callable[[Scope], Any]) -> Any:
 @mcp.tool(annotations=READ_ONLY)
 async def sds_identify() -> dict[str, Any]:
     """Identify the scope: manufacturer, model, serial, firmware, installed
-    options (the raw `*OPT?` slots and the non-zero ones), the transport in use, and `panel`: the remote lock and the
+    options (the raw `*OPT?` slots and the non-zero ones), the transport in use (`transport`, and `selected_by`: `explicit host`,
+    `auto: usb`, `auto: lan via mDNS`, `auto: lan via default name`, `explicit usb` or `explicit lan: via ...`), and `panel`: the remote lock and the
     touch setting (when the remote lock is ON the front panel and touch screen are locked; see sds_release_panel). Also
     `leftover`: what earlier sessions are known to have left changed (see sds_status)."""
     def act(s: Scope):
-        return {**s.identify().to_dict(), "options": s.options(), "transport": s.transport.name,
+        return {**s.identify().to_dict(), "options": s.options(), "transport": s.transport.name, "selected_by": s.selected_by,
                 "sync": {**s.sync_info, "method": s.sync_method}, "panel": s.remote_state(), "leftover": s.leftover_report()}
     return await _run(act)
 
@@ -233,11 +239,13 @@ async def sds_health_check() -> dict[str, Any]:
     """Check that the scope's SCPI processor answers (`*IDN?` and the error queue).
     Use it after the owner has recovered a scope that stopped answering (see the message the failing tool gave): when
     it passes, the latch that made every other tool refuse is cleared (the latch
-    is per process). A busy scope is given 20 seconds before it is called hung. Also reports `acquiring` (see sds_status)."""
+    is per process). A busy scope is given 20 seconds before it is called hung. Also reports `acquiring` (see sds_status) and
+    `link` (the transport and how it was chosen, see sds_identify)."""
     def _check():
         global _unresponsive, _transport_failures
         with session(allow_latched=True) as scope:
             out = scope.health()
+            out["link"] = {"transport": scope.transport.name, "selected_by": scope.selected_by}
             _unresponsive = None  # cleared while the lock is held
             _transport_failures = 0
             return out
@@ -259,6 +267,7 @@ async def sds_status(channels: list[int] | None = None, check_acquisition: bool 
     that went down, and a counter that is flat at a NON-ZERO value (it may have reached its cap).
     `channels` limits the channel list, e.g. [1, 2]. `check_acquisition=false` skips the acquisition check (it costs a wait of 0.3 to
     3 s the first time and is reused for 15 s while nothing changes).
+    `link` is the transport in use and how it was chosen (see sds_identify).
     `leftover` is what the driver knows earlier sessions left changed (a file next to the scope lock, not a query): `stopped_by_driver`
     means the driver stopped the acquisition for a waveform read or a history read and never set it running again (an
     interrupted or killed call): tell the user, and use sds_control run only if they want it running; nothing is restarted
@@ -278,6 +287,7 @@ async def sds_status(channels: list[int] | None = None, check_acquisition: bool 
     def act(s: Scope):
         cleared = s.clear_leftover() if clear_leftover else None
         snap = s.snapshot(check_acquisition=check_acquisition)
+        snap["link"] = {"transport": s.transport.name, "selected_by": s.selected_by}
         if cleared is not None:
             snap["leftover"]["cleared"] = cleared
         if channels is not None:

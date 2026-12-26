@@ -21,6 +21,7 @@ import re
 import socket
 import struct
 import sys
+import threading
 import time
 import zlib
 from abc import ABC, abstractmethod
@@ -28,12 +29,17 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
+from . import discovery, signals
 from .blocks import PNG_MAGIC, parse_block
-from .errors import DecodeResultIncomplete, LanSilent, WriteTimeout, NoReply, NotAllowed, TransportError
+from .errors import (DecodeResultIncomplete, IdentityMismatch, LanConnectError, LanSilent, WriteTimeout, NoReply, NotAllowed,
+                     ScopeNotFound, TransportError)
 from .state import lock_path
 
 __all__ = ["Transport", "UsbtmcTransport", "SocketTransport", "UsbDevice", "NoReply", "TransportError",
-           "DEFAULT_LAN_PORT", "list_usb", "open_transport", "select_device"]
+           "DEFAULT_LAN_PORT", "TRANSPORT_MODES", "list_usb", "open_transport", "resolve_mode", "select_device",
+           "take_selection", "usb_hint"]
+
+TRANSPORT_MODES = ("auto", "usb", "lan")
 
 SIGLENT_VID = 0xF4EC
 SDS2000XHD_PID = 0x100C
@@ -227,7 +233,7 @@ class UsbtmcTransport(Transport):
 
     def __init__(self, serial: str | None = None, timeout: float = DEFAULT_TIMEOUT_S,
                  lock_timeout: float = 10.0, max_transfer: int = DEFAULT_MAX_TRANSFER,
-                 max_message: int = DEFAULT_MAX_MESSAGE, device=None):
+                 max_message: int = DEFAULT_MAX_MESSAGE, device=None, lock: "_FileLock | None" = None):
         import usb.core
         import usb.util
 
@@ -241,8 +247,9 @@ class UsbtmcTransport(Transport):
         self._ifnum = 0
         self._ep_out, self._ep_in = 0x01, 0x81
         self._mps = 64  # measured: 64-byte bulk-IN packets (a descriptor that says more is used when opening)
-        self._lock = _FileLock(lock_timeout)
-        self._lock.acquire()
+        self._lock = lock or _FileLock(lock_timeout)  # `lock`: already held by the caller, who releases it if this fails
+        if lock is None:
+            self._lock.acquire()
         try:
             if device is not None:
                 self._dev = device
@@ -250,7 +257,8 @@ class UsbtmcTransport(Transport):
             else:
                 self._open(serial)
         except Exception as e:
-            self._lock.release()
+            if lock is None:
+                self._lock.release()
             if isinstance(e, TransportError):
                 raise
             raise TransportError(f"cannot open the scope on USB: {e}") from e
@@ -579,7 +587,7 @@ class SocketTransport(Transport):
 
     def __init__(self, host: str, port: int = DEFAULT_LAN_PORT, serial: str | None = None, timeout: float = DEFAULT_TIMEOUT_S,
                  lock_timeout: float = 10.0, max_message: int = DEFAULT_MAX_MESSAGE,
-                 after_lock: Callable[[], None] | None = None):
+                 after_lock: Callable[[], None] | None = None, lock: "_FileLock | None" = None):
         if not isinstance(host, str) or not host or any(c.isspace() or ord(c) < 32 for c in host):
             raise TransportError("the LAN host must be a host name or an address, without spaces")
         if not isinstance(port, int) or isinstance(port, bool) or not 1 <= port <= 65535:
@@ -595,8 +603,9 @@ class SocketTransport(Transport):
         self._data_query = False  # the query written last is `:WAV:DATA?` (the one reply observed with two LF)
         self._suspect = False  # a reply may be on its way (or here) that nobody waits for any more
         self._idn_line: bytes | None = None  # the identity line this session received at connect, without its LF: the result sentinel
-        self._lock = _FileLock(lock_timeout)
-        self._lock.acquire()  # BEFORE the connect: the scope serves one client, so nobody else may be connected from here
+        self._lock = lock or _FileLock(lock_timeout)  # `lock`: already held by the caller, who releases it if this fails
+        if lock is None:
+            self._lock.acquire()  # BEFORE the connect: the scope serves one client, so nobody else may be connected from here
         try:
             if after_lock is not None:
                 after_lock()  # whatever must be checked under the lock and BEFORE anything is sent (connect(): the self-cal gate)
@@ -604,18 +613,26 @@ class SocketTransport(Transport):
             self._identify(serial)
         except BaseException:
             self._close_socket("the connection failed")
-            self._lock.release()
+            if lock is None:
+                self._lock.release()
             raise
 
     # -- opening ---------------------------------------------------------
     def _connect(self, host: str, port: int) -> None:
-        # The connect timeout bounds each connection attempt, NOT the name lookup before it (`getaddrinfo` has no timeout of its own, and
-        # the lookup is not moved to a thread): a host name that the resolver is slow to answer can take longer than `timeout`. An
-        # address given as digits needs no lookup.
+        # The name lookup has its own bound (`discovery.lookup`: this session's timeout, at least `HOST_LOOKUP_S`); the connect
+        # timeout bounds each attempt on each address after it.
         try:
-            sock = socket.create_connection((host, port), timeout=self.timeout)
+            addresses = discovery.lookup(host, port, max(self.timeout, discovery.HOST_LOOKUP_S))
+            for i, address in enumerate(addresses):
+                try:
+                    sock = socket.create_connection((address, port), timeout=self.timeout)
+                    break
+                except OSError:
+                    if i == len(addresses) - 1:
+                        raise
         except OSError as e:
-            raise TransportError(f"cannot connect to the scope over LAN (port {port}): {e.strerror or type(e).__name__}") from e
+            raise LanConnectError(f"cannot connect to the scope over LAN (port {port}): "
+                                  f"{e.strerror or str(e) or type(e).__name__}") from e
         try:
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         except OSError:
@@ -639,11 +656,11 @@ class SocketTransport(Transport):
         if len(parts) < 4 or "siglent" not in parts[0].lower() or parts[1].replace(" ", "").upper() != _MODEL:
             model = parts[1][:40] if len(parts) >= 4 else "no model field"
             self._close_socket("the instrument is not an SDS2354X HD")
-            raise TransportError(f"the instrument on the LAN port does not identify as a Siglent SDS2354X HD ({model!r}): the "
+            raise IdentityMismatch(f"the instrument on the LAN port does not identify as a Siglent SDS2354X HD ({model!r}): the "
                                  "connection was closed and nothing else was sent")
         if serial and parts[2] != serial:
             self._close_socket("the serial does not match")
-            raise TransportError("the serial number in the scope's *IDN? reply does not match the configured serial "
+            raise IdentityMismatch("the serial number in the scope's *IDN? reply does not match the configured serial "
                                  "(SDS2354XHD_SERIAL or --serial): the connection was closed and nothing else was sent")
         self._idn_line = raw[:-1] if raw.endswith(_LF) else raw  # kept byte for byte: `query_lf_result` looks for exactly this line
 
@@ -967,14 +984,160 @@ class SocketTransport(Transport):
             self._lock.release()
 
 
+# How the last successful `open_transport` of this thread came to its transport: "explicit host", "explicit usb", "auto: usb",
+# "auto: lan via mDNS", "auto: lan via default name", "explicit lan: via ...". Read once, by `connect()`.
+_selection = threading.local()
+
+
+def take_selection() -> str:
+    """The note of the last successful `open_transport` in this thread, and forget it ("" if there is none)."""
+    how, _selection.how = getattr(_selection, "how", ""), ""
+    return how
+
+
+def _chosen(opened: Transport, how: str) -> Transport:
+    _selection.how = how
+    return opened
+
+
+def resolve_mode(mode: str | None, host: str | None) -> str:
+    """The selection mode in force: `auto`, `usb` or `lan`. None means LAN when a host is given (as before there were modes), else
+    auto. An explicit host is always LAN to that host, so it contradicts `usb`."""
+    if mode is not None and mode not in TRANSPORT_MODES:
+        raise TransportError(f"the transport must be one of {', '.join(TRANSPORT_MODES)} (--transport or "
+                             f"SDS2354XHD_TRANSPORT), not {mode!r}")
+    if host is not None:
+        if mode == "usb":
+            raise TransportError("contradictory settings: the transport is usb (--transport or SDS2354XHD_TRANSPORT) and a LAN "
+                                 "host is also given (--host or SDS2354XHD_HOST). Drop one of them")
+        return "lan"
+    return mode or "auto"
+
+
+def usb_hint(selected_by: str) -> str:
+    """For a refusal that exists only over LAN: how to get the tool, when the LAN was chosen automatically."""
+    if selected_by.startswith("auto"):
+        return (" (The LAN was chosen automatically because no matching scope was on USB: connect USB and the next session uses "
+                "it.)")
+    return ""
+
+
+def _on_usb(serial: str | None) -> bool:
+    """Is there a matching scope on USB? A scope that is there but cannot be identified is an error, never "not there"."""
+    try:
+        devices = list_usb()
+    except Exception as e:
+        raise TransportError(f"cannot look for the scope on USB: {e}. Nothing was tried on the LAN; --transport lan "
+                             "(SDS2354XHD_TRANSPORT=lan) skips USB") from e
+    if not serial:
+        return bool(devices)
+    if any(d.serial == serial for d in devices):
+        return True
+    if any(not d.serial for d in devices):
+        raise TransportError("a scope is on USB but its serial number cannot be read (permissions, or it is busy), so it cannot "
+                             "be compared with the configured serial. Nothing was tried on the LAN")
+    return False
+
+
+def _discover(serial: str | None, port: int, usb_tried: str) -> discovery.Endpoint:
+    """One LAN endpoint: the mDNS browse, then (only if no SDS2354X HD announced itself) the default announced name."""
+    started = time.monotonic()
+    announced, problem = discovery.browse(_MODEL, serial)
+    browsed = time.monotonic() - started
+    signals.checkpoint()
+    family = [a for a in announced if discovery.is_family(a.model, _MODEL)]
+    if family:
+        wanted = [a for a in family if a.serial == serial] if serial else family
+        if not wanted:
+            raise IdentityMismatch(f"found on the LAN, but not the configured unit: {len(family)} SDS2354X HD announced by mDNS, "
+                                   "none with the serial set in SDS2354XHD_SERIAL or --serial. Nothing was connected to")
+        if len(wanted) > 1:
+            listing = "; ".join(f"{a.model} '{a.instance}'" for a in sorted(wanted, key=lambda a: a.instance))
+            raise TransportError("several SDS2354X HD on the LAN: set SDS2354XHD_SERIAL (or --serial) to the wanted unit, or "
+                                 f"name it with --host / SDS2354XHD_HOST. Found: {listing}. Nothing was connected to")
+        return discovery.Endpoint(wanted[0].addresses[0], wanted[0].port, "mDNS")
+    name = discovery.DEFAULT_NAME
+    try:
+        discovery.lookup(name, port, discovery.NAME_LOOKUP_S)
+    except OSError as e:
+        signals.checkpoint()
+        browse_text = problem or f"no SDS2354X HD answered the mDNS browse for {discovery.SERVICE.rstrip('.')} in {browsed:.1f} s"
+        raise ScopeNotFound(
+            f"no SDS2354X HD found. USB: {usb_tried}. LAN: {browse_text}; {name}: {e} (limit {discovery.NAME_LOOKUP_S:g} s). "
+            "mDNS does not cross network segments, and macOS can deny a program Local Network access (System Settings > Privacy "
+            "& Security > Local Network). Connect USB, or name the scope with --host / SDS2354XHD_HOST") from None
+    signals.checkpoint()
+    return discovery.Endpoint(name, port, "default name")
+
+
+def _open_found(endpoint: discovery.Endpoint, serial: str | None, timeout: float, lock: _FileLock) -> SocketTransport:
+    """The socket to a discovered endpoint; every failure says that the scope was found, and how."""
+    found = f"found on the LAN (via {endpoint.via})"
+    try:
+        return SocketTransport(endpoint.host, endpoint.port, serial=serial, timeout=timeout, lock=lock)
+    except LanSilent as e:
+        raise LanSilent(f"{found}, connected, but {e}") from None
+    except LanConnectError as e:
+        raise LanConnectError(f"{found}, but the socket connection failed (the unit may be off or restarting, or refusing "
+                              f"the connection): {e}") from e
+    except IdentityMismatch as e:
+        raise IdentityMismatch(f"{found}, but {e}") from None
+
+
+def _open_discovered(serial: str | None, port: int, timeout: float, lock: _FileLock, usb_tried: str) -> SocketTransport:
+    """The endpoint that worked last in this process, else discovery. A remembered endpoint that cannot be connected to, or turns
+    out to be something else, is dropped and discovery is run once. Any other transport failure (silence, the connection closed
+    or reset, a reply that is not a line) drops it too but is NOT retried in this call (no second `*IDN?` to a port that may be
+    held by another client): the next call discovers again."""
+    last = discovery.remembered(serial)
+    if last is not None:
+        try:
+            return _open_found(last, serial, timeout, lock)
+        except (LanConnectError, IdentityMismatch):
+            discovery.forget(serial)
+            signals.checkpoint()
+        except TransportError:
+            discovery.forget(serial)
+            raise
+    endpoint = _discover(serial, port, usb_tried)
+    opened = _open_found(endpoint, serial, timeout, lock)
+    discovery.remember(serial, endpoint)
+    return opened
+
+
 def open_transport(serial: str | None = None, lock_timeout: float = 10.0,
                    timeout: float = DEFAULT_TIMEOUT_S, host: str | None = None,
-                   port: int = DEFAULT_LAN_PORT, after_lock: Callable[[], None] | None = None) -> Transport:
-    """Open the scope. USB (the default, and the only choice unless `host` is given): the given USB serial, else
-    $SDS2354XHD_SERIAL, else the only SDS2000X HD on USB. LAN: `host` (and `port`) given explicitly, never discovered and never
-    a fallback: the same file lock, then `after_lock()` (a check that must pass before anything is sent), then the socket, then an
-    `*IDN?` that must identify an SDS2354X HD with the serial (given or $SDS2354XHD_SERIAL) if there is one."""
+                   port: int = DEFAULT_LAN_PORT, after_lock: Callable[[], None] | None = None,
+                   mode: str | None = None) -> Transport:
+    """Open the scope. The serial is the given one, else $SDS2354XHD_SERIAL.
+
+    `host` given: LAN to that host and port, nothing else. Otherwise `mode` (`resolve_mode`): `usb` is USB only; `auto` (the
+    default) takes a matching scope on USB if there is one and only otherwise discovers one on the LAN; `lan` discovers on the LAN
+    only. A scope that is on USB and fails to open is an error, never a reason to try the LAN. In every case the cross-process
+    file lock comes first, then (LAN) `after_lock()`, a check that must pass before anything is sent, then the link; a LAN link
+    opens with an `*IDN?` that must identify an SDS2354X HD with the serial, if there is one."""
     serial = serial or os.environ.get("SDS2354XHD_SERIAL") or None
+    mode = resolve_mode(mode, host)
     if host is not None:
-        return SocketTransport(host, port, serial=serial, timeout=timeout, lock_timeout=lock_timeout, after_lock=after_lock)
-    return UsbtmcTransport(serial, timeout=timeout, lock_timeout=lock_timeout)
+        opened: Transport = SocketTransport(host, port, serial=serial, timeout=timeout, lock_timeout=lock_timeout,
+                                            after_lock=after_lock)
+        return _chosen(opened, "explicit host")
+    if mode == "usb":
+        opened = UsbtmcTransport(serial, timeout=timeout, lock_timeout=lock_timeout)
+        return _chosen(opened, "explicit usb")
+    lock = _FileLock(lock_timeout)
+    lock.acquire()  # held across the USB look, the discovery and the open, and handed to the transport
+    try:
+        if mode == "auto" and _on_usb(serial):
+            opened = UsbtmcTransport(serial, timeout=timeout, lock_timeout=lock_timeout, lock=lock)
+            return _chosen(opened, "auto: usb")
+        if after_lock is not None:
+            after_lock()
+        usb_tried = ("no Siglent SDS2000X HD scope found on USB" + (" with the configured serial" if serial else "")
+                     if mode == "auto" else "not looked at (the transport is lan)")
+        opened = _open_discovered(serial, port, timeout, lock, usb_tried)
+        how = discovery.remembered(serial).via
+        return _chosen(opened, f"auto: lan via {how}" if mode == "auto" else f"explicit lan: via {how}")
+    except BaseException:
+        lock.release()
+        raise

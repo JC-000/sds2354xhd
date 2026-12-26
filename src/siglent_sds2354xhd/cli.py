@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 
 from .errors import SdsError, with_notes
@@ -12,6 +13,7 @@ from .files import check_waveform_output, resolve_output, save_png, save_wavefor
 from .safety import check_raw
 from . import signals
 from .scope import Scope, connect
+from .transport import TRANSPORT_MODES
 
 
 def _print(obj) -> None:
@@ -20,11 +22,13 @@ def _print(obj) -> None:
 
 def _build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="sds2354xhd", description=__doc__)
-    ap.add_argument("--serial", help="USB serial number (default $SDS2354XHD_SERIAL, else the only scope); with --host the serial in the *IDN? reply must match it")
-    ap.add_argument("--host", help="use the scope's LAN socket at this host name or address instead of USB (explicit: nothing is "
-                    "discovered, there is no fallback; the SCPI port is plain text and unauthenticated: trusted networks only; the scope "
-                    "serves one network client at a time)")
-    ap.add_argument("--port", type=int, default=5025, help="TCP port for --host (default 5025)")
+    ap.add_argument("--serial", help="the unit's serial number (default $SDS2354XHD_SERIAL, else the only scope found): the USB serial, "
+                    "the serial announced on the network and the one in the *IDN? reply")
+    ap.add_argument("--transport", dest="mode", choices=TRANSPORT_MODES, help="how to reach the scope (default $SDS2354XHD_TRANSPORT, else auto): "
+                    "auto = USB if a scope is there, else discover it on the network; usb = USB only; lan = network only")
+    ap.add_argument("--host", help="use the scope's LAN socket at this host name or address (no discovery, no fallback); the SCPI "
+                    "port is plain text and unauthenticated: trusted networks only; the scope serves one network client at a time")
+    ap.add_argument("--port", type=int, default=5025, help="TCP port for --host, or for the default announced name (default 5025)")
     ap.add_argument("--timeout", type=float, default=5.0, help="reply timeout in seconds (default 5)")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("devices", help="list SDS2000X HD scopes on USB without opening them")
@@ -71,10 +75,11 @@ def _channel(text: str) -> str:
 
 def _run(args, scope: Scope) -> int:
     if args.cmd == "idn":
-        _print({**scope.identify().to_dict(), "options": scope.options()})
+        _print({**scope.identify().to_dict(), "options": scope.options(), "transport": scope.transport.name, "selected_by": scope.selected_by})
     elif args.cmd == "status":
         cleared = scope.clear_leftover() if args.clear_leftover else None
         snap = scope.snapshot(check_acquisition=not args.no_acquisition_check)
+        snap["link"] = {"transport": scope.transport.name, "selected_by": scope.selected_by}
         if cleared is not None:
             snap["leftover"]["cleared"] = cleared
         _print(snap)
@@ -156,7 +161,12 @@ def _main(args) -> int:
             resolve_output(args.output, "screenshot", "png", args.overwrite)
         elif args.cmd == "waveform":
             check_waveform_output(args.output, f"waveform-{_channel(args.channel)}", args.format, args.overwrite)
-        lan = {"host": args.host, "port": args.port} if args.host is not None else {}  # no --host: the USB call, unchanged
+        lan = {"host": args.host, "port": args.port} if args.host is not None else {}
+        if args.host is None and args.port != 5025:
+            lan["port"] = args.port
+        mode = args.mode or (os.environ.get("SDS2354XHD_TRANSPORT") or "").strip().lower() or None
+        if mode:
+            lan["mode"] = mode
         with connect(serial=args.serial, timeout=args.timeout,
                      selfcal="finish" if args.cmd == "self-cal-finish" else "refuse", **lan) as scope:
             return _run(args, scope)

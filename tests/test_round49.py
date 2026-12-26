@@ -245,9 +245,9 @@ def test_the_hook_is_not_used_for_the_close_out_and_not_for_usb(monkeypatch):
         return FakeScope()
 
     monkeypatch.setattr(scope_mod, "open_transport", spy)
-    with connect(timeout=0.05):
+    with connect(timeout=0.05, mode="usb"):
         pass
-    assert seen == [{}]  # USB: the call is the old one, no keyword at all
+    assert seen == [{"mode": "usb"}]  # USB only: no LAN keyword and no hook
 
 
 # ------------------------------------------------------------------------------------------------------------ R49-3

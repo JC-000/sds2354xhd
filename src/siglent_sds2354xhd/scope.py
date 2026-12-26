@@ -44,7 +44,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Any, Callable, ClassVar, Iterator
 
 from .blocks import extract_png, parse_block
-from .errors import (TransportError, WriteTimeout, hang_guidance, BlockError, CommandRejected, InstrumentUnresponsive, NoReply, NotAllowed, NotApplicableNow,
+from .errors import (IdentityMismatch, TransportError, WriteTimeout, hang_guidance, BlockError, CommandRejected, InstrumentUnresponsive, NoReply, NotAllowed, NotApplicableNow,
                      NotConfirmed, ScopeError, SdsError)
 from .safety import check_raw, is_cursor_mitem, is_cursor_value_query, require_one_line
 from .scpi import (MEASURE_ITEMS, ScpiError, canon_reply, choose, fmt_num, onoff, parse_bool, parse_error,
@@ -58,7 +58,8 @@ from . import selfcal as _selfcal
 from . import signals as _signals
 from .selfcal import SelfCalMixin
 from .state import PROCESS as _PROCESS_STATE, RECOVERY, SharedState
-from .transport import DEFAULT_LAN_PORT, Transport, is_decode_result_query, open_transport
+from .transport import (DEFAULT_LAN_PORT, Transport, is_decode_result_query, open_transport, resolve_mode,
+                        take_selection, usb_hint)
 from .wavedesc import decode_preamble
 from .waveform import Waveform, decode_samples
 
@@ -331,6 +332,7 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
     # Over a transport that keeps late replies (LAN) the "`*ESE` does not work here" verdict belongs to THIS session, not to the process
     # (`_disable_ese`): a later session tries the route again, because without it a missed reply ends the LAN session (`_realign`).
     _ese_off: str | None = field(default=None, init=False, repr=False)
+    selected_by: str = field(default="", init=False)  # how `connect()` came to this transport (`open_transport`), "" if built directly
     sync_mode: str = field(default_factory=lambda: os.environ.get("SDS2354XHD_SYNC", "auto").strip().lower())
     sync_info: dict = field(default_factory=dict, init=False)
     wallclock: Callable[[], float] = field(default=time.time, repr=False)  # wall clock for the shared settle state (tests inject one)
@@ -575,7 +577,13 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
             # LAN: the table of what was observed (bus, protocol, number format, CAN signal, a stopped acquisition) is checked HERE, from the
             # unit, right before the result query, so that no caller (and no `allow_unverified`) reaches the sentinel path with a state the
             # 2026-12-11 run did not cover (`SurfaceMixin._lan_decode_gate`)
-            self._lan_decode_gate(command)
+            try:
+                self._lan_decode_gate(command)
+            except NotAllowed as e:
+                hint = usb_hint(self.selected_by)
+                if not hint:
+                    raise
+                raise NotAllowed(f"{e}{hint}") from None
         if getattr(self.transport, "stream_suspect", False):
             self._realign()  # LAN only: put the stream in step before the query goes into one that may hold a late reply
         try:
@@ -1281,12 +1289,18 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
         self._idn_text = text.strip()
         return Identity(*parts)
 
-    def verify_identity(self) -> Identity:
-        """Refuse to talk to anything that is not a Siglent in its own SCPI
-        mode (Tektronix emulation, for one, changes the dialect)."""
+    def verify_identity(self, serial: str | None = None) -> Identity:
+        """Refuse to talk to anything that is not a Siglent SDS2354X HD in its own SCPI mode (Tektronix emulation, for one,
+        changes the dialect), and, when `serial` is given, not that unit. The same rule on every transport."""
         ident = self.identify()
         if "siglent" not in ident.manufacturer.lower():
             raise ScopeError(f"not a Siglent in native mode: *IDN? says {ident.manufacturer!r}")
+        if ident.model.replace(" ", "").upper() != "SDS2354XHD":
+            raise IdentityMismatch(f"the instrument does not identify as a Siglent SDS2354X HD ({ident.model[:40]!r}): nothing "
+                                   "more was sent")
+        if serial and ident.serial != serial:
+            raise IdentityMismatch("the serial number in the scope's *IDN? reply does not match the configured serial "
+                                   "(SDS2354XHD_SERIAL or --serial): nothing more was sent")
         return ident
 
     def options(self) -> dict:
@@ -3356,15 +3370,21 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
 @contextmanager
 def connect(serial: str | None = None, lock_timeout: float = 10.0,
             timeout: float = DEFAULT_TIMEOUT_S, selfcal: str = "refuse", host: str | None = None,
-            port: int = DEFAULT_LAN_PORT) -> Iterator[Scope]:
-    """Open the scope (USB, or the raw SCPI socket on the LAN when `host` is given: explicit, never discovered, never a fallback
-    from one to the other), check it is a Siglent in native SCPI mode, and close it again, releasing the cross-process lock. Over
+            port: int = DEFAULT_LAN_PORT, mode: str | None = None) -> Iterator[Scope]:
+    """Open the scope (over USB, or the raw SCPI socket on the LAN), check it is the wanted Siglent in native SCPI mode, and close
+    it again, releasing the cross-process lock. `host` given: LAN to that host. Otherwise `mode` (`auto`, `usb`, `lan`; default
+    `auto`): `auto` takes a scope on USB and only if none is there discovers one on the LAN (`open_transport`). Over
     the LAN the first thing sent is an `*IDN?` that must identify an SDS2354X HD (`SocketTransport`); everything after it (sync,
     guards, gates, refusals) is the same code as on USB. The close-out of a self-calibration is USB only.
 
     While a self-calibration is recorded in the shared state every session is refused, before the USB interface is opened and again
     once the lock is held. `selfcal="finish"` is the one exception (used to close the calibration out): it skips the session sync and
     the identity check, because those send commands and the scope may still be busy; the finishing step sends the one `*IDN?`."""
+    mode = resolve_mode(mode, host)
+    if selfcal == "finish" and host is None:
+        if mode == "lan":
+            raise ScopeError("the close-out of a self-calibration is USB only and the transport is lan. Nothing was opened or sent")
+        mode = "usb"
     if host is not None and selfcal == "finish":
         # the LAN session opens with its own `*IDN?`, which must not precede the close-out's one `*IDN?` (selfcal.py: no second one)
         raise ScopeError("the close-out of a self-calibration is USB only: it was never tried over the LAN, and the LAN session's "
@@ -3373,12 +3393,17 @@ def connect(serial: str | None = None, lock_timeout: float = 10.0,
         _selfcal.gate()
     elif selfcal == "finish":
         _selfcal.precheck_finish(time.time(), _selfcal.monotonic())  # nothing to finish / too early: refuse before ANY USB access
-    if host is None:
-        transport = open_transport(serial, lock_timeout=lock_timeout, timeout=timeout)  # USB, exactly as before
+    serial = serial or os.environ.get("SDS2354XHD_SERIAL") or None
+    # the self-calibration gate runs under the lock and BEFORE the LAN socket's first `*IDN?` (USB sends nothing between the lock and it)
+    gate = _selfcal.gate if selfcal == "refuse" else None
+    if host is not None:
+        transport = open_transport(serial, lock_timeout=lock_timeout, timeout=timeout, host=host, port=port, after_lock=gate)
+    elif mode == "usb":
+        transport = open_transport(serial, lock_timeout=lock_timeout, timeout=timeout, mode=mode)
     else:
-        # the self-calibration gate runs under the lock and BEFORE the socket's first `*IDN?` (USB sends nothing between the lock and it)
-        transport = open_transport(serial, lock_timeout=lock_timeout, timeout=timeout, host=host, port=port,
-                                   after_lock=_selfcal.gate if selfcal == "refuse" else None)
+        extra = {} if port == DEFAULT_LAN_PORT else {"port": port}  # for the default announced name only
+        transport = open_transport(serial, lock_timeout=lock_timeout, timeout=timeout, after_lock=gate, mode=mode, **extra)
+    chosen_by = take_selection()
     debug = debug_target() is not None and selfcal == "refuse"  # the opt-in remote-lock bracket (docs/safety.md)
     if debug:
         transport = RecordingTransport(transport)
@@ -3390,11 +3415,12 @@ def connect(serial: str | None = None, lock_timeout: float = 10.0,
         if selfcal == "refuse":
             _selfcal.gate()  # again, now that the lock is held (another process may have started one meanwhile)
         scope = Scope(transport, timeout=timeout)
+        scope.selected_by = chosen_by
         scope.session_opened()  # the marker of an open session, BEFORE the first command (leftover.py)
         if selfcal != "finish":
             try:
                 scope.sync()
-                scope.verify_identity()
+                scope.verify_identity(serial)
             except WriteTimeout as e:
                 raise WriteTimeout(f"the scope is not accepting commands: {e}. {hang_guidance()}") from None
         if debug:

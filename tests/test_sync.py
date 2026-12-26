@@ -23,7 +23,7 @@ def rig(monkeypatch, strays=(), **fake_kw):
     dev.outq.extend(s if isinstance(s, bytes) else s.encode() for s in strays)
     made = []
 
-    def open_transport(serial=None, lock_timeout=10.0, timeout=5.0):
+    def open_transport(serial=None, lock_timeout=10.0, timeout=5.0, **_):
         t = UsbtmcTransport(device=dev, timeout=0.05, lock_timeout=lock_timeout)
         made.append(t)
         return t

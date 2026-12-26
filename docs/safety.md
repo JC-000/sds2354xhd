@@ -663,6 +663,7 @@ shell, stays ignored: the entry point does not take it over.
   read returns or times out: a read's timeout (5 s by default, `PREAMBLE_TIMEOUT_S` 10 s, `WAVEFORM_TIMEOUT_S` 30 s per page) is the usual
   bound, but not the only one. **Waits that remain long** (the one list; README.md and docs/mcp-tools.md refer to it):
   - the patient read of the self-calibration close-out (up to the calibration deadline, 1800 s by default and up to 3600 s);
+  - before a LAN session: the mDNS browse (at most 3 s plus socket set-up) and a name lookup (2 s for the default name, at least 10 s for a named host), then the connect;
   - a read that is itself a patient wait (the session sync's `*IDN?` check on a silent scope, about 22 s);
   - the LAN decode result read (`DECODE_RESULT_LAN_TIMEOUT_S`, 30 s for the result and its sentinel, plus the few state reads before it; one reply took 8.1 s to start): no checkpoint inside it, a stop waits for it, and a concurrent tool call gives up after its 20 s lock wait with the "busy" message;
   - a liveness check that has already started when the signal comes (after a missed reply, on a silent scope): it runs to its end,
@@ -715,9 +716,35 @@ set `SDS2354XHD_DEBUG_REMOTE=1` (stderr) or to a file path: every session then l
 close=<state> sent=[<headers>]` (the lock read at open and at close, and the headers sent in between; no serial). It adds two
 `:SYSTem:REMote?` queries per session and is skipped while a self-calibration is recorded and in the close-out session.
 
+## Choosing the transport
+
+A selection made before the session, without a command to the instrument: `open_transport` (`transport.py`), `discovery.py`.
+
+- **Modes.** `auto` (the default), `usb`, `lan` (`--transport`, `SDS2354XHD_TRANSPORT`, `connect(mode=...)`). A host (`--host`,
+  `SDS2354XHD_HOST`, `connect(host=...)`) means the LAN socket of that host and nothing else; together with `usb` it is refused.
+  The library reads neither environment variable (only `SDS2354XHD_SERIAL`): the entry points do.
+- **Order in `auto`.** USB first. Only if no matching unit is listed on USB is the network used. A unit that is listed and fails to
+  open or sync, a listing that fails, and a unit whose serial cannot be read while one is configured are errors: no fall-through.
+- **Discovery** sends nothing to the scope's SCPI port: an mDNS browse for `_scpi-raw._tcp` (at most 3 s; SDS2354X HD instances
+  only; the configured serial only), then, only if no SDS2354X HD announced itself, one lookup of `SDS2354XHD.local` (2 s).
+  Several units seen and no serial: refused and listed, none picked. The limit of that: with no serial the browse ends at 1.5 s
+  once a unit has resolved and no other announced instance is still unresolved (otherwise it goes on, to 3 s at most), so a unit
+  that first shows itself after 1.5 s is not seen. With more than one unit on the network, set the serial.
+- **Identity on every path.** The first `*IDN?` of the session must name an SDS2354X HD, with the configured serial if there is
+  one, before any tool traffic. On LAN it is the first thing sent; on USB it is the check after the session sync, as before.
+- **Remembered endpoint.** A process keeps the last LAN endpoint that answered correctly and uses it without a browse; if it cannot
+  be connected to, or is something else, discovery runs once. After any other transport failure of the first exchange (silence,
+  the connection closed or reset, a reply that is not a line) it is forgotten and nothing more is tried in that call: the next
+  one discovers again. USB is still looked at first on every session.
+- **Three failures, three messages:** nothing found on USB or LAN (what was tried, for how long); found on the LAN but the socket
+  could not be opened, or was silent (another client may hold it); found but not the wanted unit.
+- **The same guards.** The lock is taken before the USB look and held through discovery and the session. Gates, the sync, the hang
+  latch and the LAN-only refusals are unchanged. The MCP server's latches are per process, not per transport: after "not
+  answering" on one link, plugging in the other does not clear it; `sds_health_check` does.
+
 ## The LAN socket (a second way to carry the same bytes)
 
-`connect(host=...)`, `sds2354xhd --host H [--port P]` and, for the MCP server, `SDS2354XHD_HOST` (and `SDS2354XHD_PORT`) carry SCPI over the scope's raw TCP socket
+A LAN session, whether its host was named or discovered ("Choosing the transport"), carries SCPI over the scope's raw TCP socket
 (port 5025) instead of USB. What was observed and what the transport does with it: docs/protocol-notes.md, "LAN socket". What this changes and what it does not:
 
 - **Nothing above it changes.** `Scope` and everything over it is the same code: every guard, gate, refusal, status row, allow-list, the session sync, the cursor and
@@ -725,8 +752,8 @@ close=<state> sent=[<headers>]` (the lock read at open and at close, and the hea
   the same text as over USB, with ONE difference: the waveform byte order pointer (`:WAV:BYT`) is not written over LAN when the unit already reports the wanted order, and
   `:WAV:BYT?` is read in the restore (see "A waveform fetch is NOT refused" below). (A test compares the text of about 850 commands from a broad sample of tool calls, over the real USB transport against the fake USB device
   and over the socket against a fake TCP server). The one extra command of a clean LAN session is the `*IDN?` that opens it; after a missed reply a LAN session sends a second token and its `*ESE?` (two more commands), and a `sync()` that began on a suspect stream one `*ESE?` more (the read-back).
-- **Explicit, never automatic.** Without a host, behaviour is exactly the USB one. Nothing discovers or scans, and there is no fallback from one transport to the
-  other: a LAN failure is a LAN error, a USB failure is a USB error. The library never reads `SDS2354XHD_HOST`; only the MCP server does.
+- **No change of transport inside a session.** A session is USB or LAN from start to end: a LAN failure is a LAN error, a USB failure is a USB
+  error, and the choice is made again only when the next session opens.
 - **One lock.** The same lock file as USB is taken before the socket is opened and held until it is closed, so the CLI, the MCP server, USB and LAN cannot be in use on the
   instrument together from one machine. The scope serves ONE TCP client at a time (a second connection is accepted and left waiting, silently): a client on another
   machine is not covered by the lock and shows up as silence (next point).
@@ -740,7 +767,7 @@ close=<state> sent=[<headers>]` (the lock read at open and at close, and the hea
   reply keeps its meaning (liveness, error queue to its end, one short `*IDN?`; silence on any step is the hang signature, nothing retried); the readers of the error queue and of the
   `*IDN?` discard strays. A session without an `*ESE` route (`SDS2354XHD_SYNC=idn`, or the route failed in THIS session: over LAN the verdict is per session, a new session tries the route
   again) cannot do this: after a missed reply its next send closes the LAN connection with an error instead, and a fetch that ends there says which restores (the `:WAV:` pointers, the run) were not sent. The
-  host name of the LAN address is looked up before the connect timeout starts and that lookup is not bounded by it. Where a missed reply can occur and what follows is listed in docs/protocol-notes.md, "LAN socket".
+  host name of the LAN address is looked up before the connect timeout starts, in a lookup bounded by the session's timeout, at least 10 s (2 s for the default announced name). A `.local` name is asked for its IPv4 addresses first (both families together took 5.0 s on macOS, IPv4 alone 0.0 s). Where a missed reply can occur and what follows is listed in docs/protocol-notes.md, "LAN socket".
 - **Identity first, and silence on the first exchange.** The self-calibration gate runs under the lock before anything is sent. The first thing sent is `*IDN?`. The reply must be a Siglent SDS2354X HD, and when a serial is configured
   (`SDS2354XHD_SERIAL` or `--serial`) the serial in the reply must equal it; otherwise the connection is closed and refused (neither serial is shown). That first
   exchange waits at least 5 s whatever the query timeout (after a close with a screenshot render pending, the next connection's first reply came 1.4 s late in 4 trials and 2.4 s late in 1). If it
@@ -755,4 +782,4 @@ close=<state> sent=[<headers>]` (the lock read at open and at close, and the hea
   A waveform fetch is NOT refused: it is the same code as on USB (stop first, the status re-checks) with a LAN branch for the byte order pointer, and it was run over LAN on the instrument on 2026-12-10 (on one stopped capture the BYTE and WORD sample arrays, 5M samples each, were identical over LAN and USB, the unit reporting LSB; the MSB branch was never exercised; docs/protocol-notes.md, "Waveform fetch over LAN"). Over LAN `:WAV:BYT <value>` is written only when the byte order the unit reports differs from the value wanted (the unit answered the same-value write with -200 over the socket and not over USB, in 68 of 70 trials with a pause of 0 to 500 ms before the write and 70 of 70 before a burst, and in 5 of 5 as the first command of a connection, on 2026-12-11, 0 of 20 over USB; `:WAV:BYT MSB` drew -200 too and the read-back stayed LSB, so the MSB branch stays unexercised; the 2026-12-10 pause observation did not reproduce and nothing depends on a pause; cause not established), a write that was sent is read back, and the data is decoded by the order the unit reports. After a non-empty error queue at the pointer restore, on either transport, the pointers are read back (each behind a status read of Stop or FStop) and the warning names the ones that do not read as found; the run goes out only if the LAST status read answered Stop or FStop: a read-back cut short by a running or unknown status (or a missed reply) ends the restore with no run, and the result says what was read, not that the unit is left stopped. The data decode as MSB (when the unit reports MSB) is TODO-VERIFY: it was never observed.
 - **Network settings.** Nothing network-related is configurable beyond host, port and timeout. The `:SYSTem:COMMunicate` setters stay refused on every path.
 - **The SCPI socket has no authentication and sends plain text.** Anyone who can reach port 5025 can run any SCPI command the scope accepts, bypassing every rule in this file, which only
-  binds this driver. Use it on a trusted network only. The unit's address is a setting of the caller (`--host`, an environment variable), never in a file of this repository.
+  binds this driver. Use it on a trusted network only. The unit's address is discovered or is a setting of the caller (`--host`, an environment variable), never in a file of this repository.

@@ -38,6 +38,7 @@ import tempfile
 import time
 from typing import Any, Callable
 
+from .transport import usb_hint
 from .errors import InstrumentUnresponsive, NoReply, NotAllowed, ScopeError
 from .state import SharedState, lock_path
 
@@ -319,7 +320,7 @@ class SelfCalMixin:
             # a refusal only (nothing is sent): the close-out is USB only (`connect`), and a socket idle for 15+ minutes while the unit is
             # busy was never observed (the longest idle seen over the LAN was 60 s)
             raise NotAllowed("self-calibration is refused over the LAN: its close-out is USB only and was never tried over a socket. "
-                             "Nothing was sent; start it over USB")
+                             "Nothing was sent; start it over USB" + usb_hint(self.selected_by))
         if not confirm:
             raise NotAllowed("self-calibration makes the scope ignore everything for minutes: pass confirm=true")
         if not inputs_disconnected:

@@ -22,7 +22,11 @@ classifiers = [
     "Topic :: System :: Hardware",
 ]
 
-dependencies = ["pyusb>=1.2", "libusb-package>=1.0.26"]
+dependencies = [
+    "pyusb>=1.2",
+    "libusb-package>=1.0.26",
+    "zeroconf>=0.130",
+]
 
 [project.optional-dependencies]
 mcp = ["mcp>=2.3,<3"]

@@ -551,7 +551,7 @@ def test_the_lock_is_held_for_the_whole_session_and_released_by_connect(lan):
 
 
 # ------------------------------------------------------------------------------- selection: explicit, USB by default
-def test_no_host_means_usb_and_no_socket_is_created(monkeypatch):
+def test_the_usb_transport_mode_creates_no_socket(monkeypatch):
     def boom(*a, **k):
         raise AssertionError("a socket was created")
 
@@ -565,23 +565,23 @@ def test_no_host_means_usb_and_no_socket_is_created(monkeypatch):
 
     monkeypatch.setattr(transport_mod, "UsbtmcTransport", FakeUsb)
     monkeypatch.setenv("SDS2354XHD_SERIAL", "ENVSERIAL")
-    t = open_transport(timeout=1.5, lock_timeout=2.5)
+    t = open_transport(timeout=1.5, lock_timeout=2.5, mode="usb")
     assert isinstance(t, FakeUsb) and made == [("ENVSERIAL", {"timeout": 1.5, "lock_timeout": 2.5})]
     monkeypatch.setenv("SDS2354XHD_HOST", "127.0.0.1")  # the library never reads it: only the MCP server does
-    assert isinstance(open_transport(), FakeUsb)
+    assert isinstance(open_transport(mode="usb"), FakeUsb)
 
 
-def test_connect_without_host_calls_open_transport_exactly_as_before(monkeypatch):
+def test_connect_in_usb_mode_passes_no_lan_argument_to_open_transport(monkeypatch):
     seen = []
 
-    def old_open_transport(serial=None, lock_timeout=10.0, timeout=5.0):  # the three-argument form: a host argument would break it
+    def old_open_transport(serial=None, lock_timeout=10.0, timeout=5.0, mode=None):  # no host, port or hook: one would break it
         seen.append((serial, lock_timeout, timeout))
         return FakeScope()
 
     monkeypatch.setattr(scope_mod, "open_transport", old_open_transport)
-    with connect(timeout=0.05, serial="S"):
+    with connect(timeout=0.05, serial="FAKE0000000001", mode="usb"):
         pass
-    assert seen == [("S", 10.0, 0.05)]
+    assert seen == [("FAKE0000000001", 10.0, 0.05)]
 
 
 def test_connect_with_host_passes_host_and_port_and_nothing_else_changes(monkeypatch):

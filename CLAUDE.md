@@ -1,7 +1,8 @@
 # sds2354xhd
 
 Python driver, CLI and MCP server for the Siglent SDS2354X HD oscilloscope over
-USB (USBTMC via libusb) or, only when a host is given explicitly, over its LAN socket. README.md covers usage. Read docs/protocol-notes.md
+USB (USBTMC via libusb) or its LAN socket: by default USB if the scope is there, else the scope discovered on the network
+(mDNS); a host given explicitly is used as given (docs/safety.md, "Choosing the transport"). README.md covers usage. Read docs/protocol-notes.md
 (what the hardware does, and what is not yet verified) and docs/safety.md before
 changing `src/siglent_sds2354xhd/scope.py`, `transport.py` or `safety.py`; keep
 docs/safety.md, docs/mcp-tools.md and the MCP tool docstrings in step with the code.

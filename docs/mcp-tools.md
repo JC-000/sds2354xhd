@@ -6,8 +6,10 @@ with your MCP client, with `SDS2354XHD_SERIAL` set if more than one scope is on
 USB. Every tool opens the scope, does its work and releases it. Results are
 JSON objects; failures are tool errors with an explanatory message.
 
-Transport: USB unless the server is started with `SDS2354XHD_HOST` (and optionally `SDS2354XHD_PORT`, default 5025), which selects the scope's LAN socket for every tool;
-`sds_identify` reports it as `transport: "lan"` (never the address). The tools, their guards and refusals are the same on both; over LAN `sds_decode_result` is
+Transport: chosen anew for every tool call. By default USB if the scope is there, else the scope discovered on the LAN by mDNS. `SDS2354XHD_TRANSPORT`
+(`auto`, `usb`, `lan`) limits the choice; `SDS2354XHD_HOST` (and optionally `SDS2354XHD_PORT`, default 5025) names a host and uses that for every call
+(docs/safety.md, "Choosing the transport"). `sds_identify` reports `transport` (`"lan"`, never the address) and `selected_by` (`explicit host`, `auto: usb`,
+`auto: lan via mDNS`, `auto: lan via default name`, `explicit usb`, `explicit lan: via ...`); `sds_status` and `sds_health_check` carry the same under `link`. The tools, their guards and refusals are the same on both; over LAN `sds_decode_result` is
 read for bus 1 UART, IIC, SPI, CAN, LIN, Manchester, SENT, I2S, CAN FD and FlexRay and bus 2 UART (parity NONE), IIC, SPI and CAN (a sentinel `*IDN?` behind the result query ends it, up to 30 s; observed 2026-12-11 in two runs: 840 of 840 in order, LAN bytes identical to USB) and is refused for every other pair, bus 2 LIN, I2S, Manchester, SENT, CAN FD and FlexRay and MIL-STD-1553 (its state reads go out, never the result query); a failed read closes the LAN connection and the next call reconnects, and the
 self-calibration tools (`sds_self_cal_start`, and `sds_self_cal_finish`, which cannot open a LAN session) are refused, and a waveform fetch was run over LAN on
 the instrument on 2026-12-10 (on one stopped capture fetched over LAN and then over USB the sample arrays were identical for BYTE width and for WORD width, 5M samples each, the unit reporting LSB; the MSB branch was never exercised). Over LAN `sds_waveform` sends `:WAV:BYT <value>` only when the byte order

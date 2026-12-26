@@ -1496,6 +1496,15 @@ State for every read: decode ON, bus 1 ON, that protocol selected, number format
 
 `sds_decode_result(1)` is allowed for CAN FD and FlexRay in HEX in the state above (decode ON, bus ON, protocol selected, every source channel on, acquisition STOPPED; each read right before). Replies are parsed only in the full shapes above; partial rows, the constant record, cut rows and anything else come back raw with a note (a partial-row note naming the timebase observation, a garbage-record note, a "not a CRC check" note on every parsed or unparsed reply, a cut warning). Bus 2, other number formats and a running acquisition are refused as before, with the result not queried. The CAN FD baud setter takes the values above on bus 1 (the nominal baud on bus 1 only, the data baud `5Mbps` and `10Mbps` on bus 2).
 
+## mDNS announcement (observed 2026-12-26, one unit)
+
+Seen with `dns-sd` from a host on the same network segment: the service `_scpi-raw._tcp` (the unit also announces `_lxi._tcp`), SRV
+port 5025, target `SDS2354XHD.local`; instance name of the form `Siglent Technologies Oscilloscope SDS2354X HD - <start of the
+serial>`; TXT keys `txtvers`, `Manufacturer`, `Model` (`SDS2354X HD`), `SerialNumber` (the full serial), `FirmwareVersion`,
+`Address` (a VISA resource string). The driver reads `Model` and `SerialNumber`. The system resolver on macOS took 5.0 s for
+the `.local` name when asked for IPv4 and IPv6 together and 0.0 s for IPv4 alone (two runs each). Not established: the
+announcement while the unit boots, after its address changes, or on another firmware; two units on one segment.
+
 ## LAN socket (observed 2026-12-10, one unit, one run, 16:26-16:29 host time; TCP 5025 from the same LAN segment)
 
 What the `SocketTransport` (`transport.py`) rests on. The probe used plain sockets, one connection at a time except where stated, and

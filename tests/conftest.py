@@ -22,6 +22,17 @@ def _isolated_env(monkeypatch, tmp_path):
     monkeypatch.setitem(state_mod.PROCESS, "write_failed", {})
     monkeypatch.setattr(Scope, "_ese_disabled", None)  # the "ESE does not work here" verdict is per process
     monkeypatch.setenv("SDS2354XHD_DATA_DIR", str(tmp_path / "data"))
+    import siglent_sds2354xhd.discovery as discovery_mod
+
+    def no_network(*a, **k):
+        raise discovery_mod.LookupFailed("no network in the tests")
+
+    # no test touches the real network: discovery finds nothing unless a test injects its own browser and resolver
+    monkeypatch.setattr(discovery_mod, "_LAST", {})
+    monkeypatch.setattr(discovery_mod, "browse", lambda *a, **k: ([], ""))
+    real_lookup = discovery_mod.lookup
+    monkeypatch.setattr(discovery_mod, "lookup", lambda host, port, timeout: no_network() if host == discovery_mod.DEFAULT_NAME
+                        else real_lookup(host, port, timeout))
 
 
 @pytest.fixture

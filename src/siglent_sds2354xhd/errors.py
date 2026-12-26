@@ -23,6 +23,18 @@ class LanSilent(TransportError):
     the `Scope` follow-up does not apply. The MCP server latches on it as it does on a hang, until `sds_health_check` passes."""
 
 
+class ScopeNotFound(TransportError):
+    """No scope was found: nothing on USB and nothing on the network. The message says what was tried and for how long."""
+
+
+class LanConnectError(TransportError):
+    """The LAN socket could not be opened (the name did not resolve, the connection was refused or timed out). Nothing was sent."""
+
+
+class IdentityMismatch(TransportError):
+    """What was found is not the wanted scope: another model, or not the configured serial."""
+
+
 class NoReply(TransportError):
     """A query got no answer. This firmware stays silent on queries it does not
     recognise (and logs -113 in its error queue), so every misspelt query costs

@@ -1,8 +1,8 @@
 # sds2354xhd
 
 Python driver, command-line tool and MCP server for the Siglent SDS2354X HD
-oscilloscope (4 channels, 350 MHz, 12-bit), over USB, or over the scope's LAN socket when you
-ask for it (see "LAN" below). Pure USBTMC through
+oscilloscope (4 channels, 350 MHz, 12-bit), over USB or over the scope's LAN socket, whichever
+it is connected by (see "USB or LAN" below). Pure USBTMC through
 libusb (pyusb + `libusb-package`): no VISA install, aimed at macOS, where there
 is no kernel USBTMC driver (and Linux).
 
@@ -67,11 +67,33 @@ is acted on when the read returns (usually at most its timeout later; the patien
 self-calibration can last up to its deadline). A second signal does not shorten a wait; only SIGKILL ends the
 process at once. A signal that was ignored when the command started stays ignored. See docs/safety.md, "Signals".
 
-## LAN
+## USB or LAN
 
-The scope also serves raw SCPI on TCP port 5025. It is a second way to carry the same bytes: every guard, gate and refusal of the driver applies unchanged
-(docs/safety.md, "The LAN socket"), and the commands sent are the same text as over USB, except the waveform byte order pointer (`:WAV:BYT`: over LAN it is written only when the order the unit reports differs, and read back; see below). It is used only when you name a host, never discovered, and there is
-no fallback between it and USB:
+By default nothing has to be said about how the scope is connected. Each session (for the MCP server: each tool call) takes the
+scope on USB if there is one, and otherwise finds it on the network, so the cable can be moved without restarting or
+re-registering anything. `sds_identify` (CLI `idn`) reports `transport` and `selected_by`.
+
+| Setting | What is used |
+|---|---|
+| nothing (`auto`) | USB; if no matching scope is on USB, the LAN scope found by discovery |
+| `--transport usb` / `SDS2354XHD_TRANSPORT=usb` | USB only |
+| `--transport lan` / `SDS2354XHD_TRANSPORT=lan` | discovery on the network only |
+| `--host NAME` (CLI) / `SDS2354XHD_HOST=NAME` (MCP server) | the LAN socket of that host only (a name or an address; `--port`, `SDS2354XHD_PORT`) |
+
+A scope that is on USB but cannot be opened is an error, not a reason to try the network. A host together with `usb` is refused.
+
+**Discovery.** The scope announces itself by mDNS (Bonjour): service `_scpi-raw._tcp` (and `_lxi._tcp`), port 5025, host name
+`SDS2354XHD.local`, with the model and serial number in the TXT record. The driver browses `_scpi-raw._tcp` for at most 3 s and
+accepts only an SDS2354X HD (with the serial of `SDS2354XHD_SERIAL` / `--serial` if set); several without a serial are listed
+and none is picked. If none answers, `SDS2354XHD.local` is tried once through the system resolver. The MCP server remembers the
+address that worked and browses again only when it cannot connect there. mDNS stays on one network segment (across subnets,
+name the host), and macOS may deny a program Local Network access (System Settings > Privacy & Security > Local Network), which
+shows as "nothing found".
+
+## The LAN socket
+
+The scope serves raw SCPI on TCP port 5025. It is a second way to carry the same bytes: every guard, gate and refusal of the driver applies unchanged
+(docs/safety.md, "The LAN socket"), and the commands sent are the same text as over USB, except the waveform byte order pointer (`:WAV:BYT`: over LAN it is written only when the order the unit reports differs, and read back; see below).
 
 ```
 uv run sds2354xhd --host 192.0.2.10 idn                # CLI (--port for another port; --timeout as usual)
@@ -121,8 +143,9 @@ with connect() as scope:
 
 | Variable | Meaning |
 |---|---|
-| `SDS2354XHD_SERIAL` | USB serial to open (needed only when several scopes are attached; several matches are refused); over LAN the serial in the `*IDN?` reply must equal it |
-| `SDS2354XHD_HOST` | MCP server only: use the scope's LAN socket at this host instead of USB (unset: USB, always) |
+| `SDS2354XHD_SERIAL` | the unit's serial number (needed only when several scopes are found; several matches are refused): the USB serial, the serial announced by mDNS, and the one in the `*IDN?` reply |
+| `SDS2354XHD_TRANSPORT` | CLI and MCP server: `auto` (default), `usb` or `lan` (see "USB or LAN") |
+| `SDS2354XHD_HOST` | MCP server only: use the scope's LAN socket at this host, nothing else |
 | `SDS2354XHD_PORT` | MCP server only: the TCP port for `SDS2354XHD_HOST` (default 5025) |
 | `SDS2354XHD_LOCK` | cross-process lock file (default `/tmp/sds2354xhd.lock`) |
 | `SDS2354XHD_DATA_DIR` | the only place captured data is written |

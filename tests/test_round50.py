@@ -359,7 +359,7 @@ def test_the_texts_claim_no_more_than_was_observed():
     assert "25 of 25" not in safety + notes + scope_src and "2.4 s twice" in notes
     assert "drains before the identity read" not in transport_src
     assert "not raw pyusb or a raw socket" in (REPO / "CLAUDE.md").read_text()
-    assert "not bounded by it" in safety and "NOT the name lookup" in transport_src
+    assert "in a lookup bounded by the session's timeout" in safety and "The name lookup has its own bound" in transport_src
 
 
 # ------------------------------------------------------------------------------------------------- first exchange (live probe)
