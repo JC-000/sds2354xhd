@@ -89,7 +89,8 @@ ERES_BITS = (0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0)
 WIDTHS = ("BYTE", "WORD")
 STOPPED_STATES = ("STOP", "FSTOP")
 # The trigger statuses that mean "not stopped" (`trigger_status`), lower case. A stop entry of the leftover record is dropped only on one
-# of these. TODO-VERIFY: the full vocabulary of `:TRIG:STAT?` on this unit was not collected (docs/protocol-notes.md).
+# of these. Each of these, `stop` and `fstop` has been seen on this unit; TODO-VERIFY: whether `:TRIG:STAT?` has further strings
+# (docs/protocol-notes.md).
 RUNNING_STATES = ("auto", "arm", "ready", "trig'd", "roll")
 STOPPED_STATES_LOWER = ("stop", "fstop")
 POST_RUN_CHECK_S = 2.0  # after the driver's own run in AUTO: how long to watch for the acquisition to restart
@@ -481,8 +482,8 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
         execution error (-200; X1?, X2?, XDELta?, IXDelta?, Y1?, 2026-12-09 15:08:20 to 15:08:34, the unit alive after each): it costs a
         timeout and leaves an error in the queue, it does not hang the unit (only `:CURSor:MITem?` does, and that is refused by name,
         before this guard; docs/protocol-notes.md). Not atomic: a person at the front panel can switch cursors off between
-        this read and the query. Cursor value queries with cursors ON were answered in `MANual,X` only (one unit, 2026-12-09);
-        TODO-VERIFY: every other cursor mode."""
+        this read and the query. Cursor value queries with cursors ON were answered in all five cursor modes (one unit, 2026-12-09 15:20),
+        SOURce2? in TRACk and MEASure only."""
         # A real request-reply pair: no write can leave a reply queued (`_send` refuses every query), and `_guard()` has just refused
         # a Scope that is dead or out of step after an interrupt. Anything but a clean ON (silence, text that is not ON/OFF, a stale
         # or foreign reply) refuses, and nothing more is sent: NoReply goes up as it is, with the driver's usual liveness check only.

@@ -478,7 +478,7 @@ class SurfaceMixin(GroupMixin):
         if list_view is not None:
             self._require_verified("decode.list_view")
             if lv == "D2":
-                self._require_verified("decode.list_view.d2")  # D1 and OFF were set, D2 never
+                self._require_verified("decode.list_view.d2")  # D2 was set at 15:40:40 (D1 and OFF earlier)
             # observed with decode ON and bus 1 ON; judged on the state AFTER this call's own switches
             if not (decode_after and will_be_on and n == 1):
                 self._require_verified("decode.list_view.other_state")
@@ -526,7 +526,7 @@ class SurfaceMixin(GroupMixin):
             self.write(f":DEC:LIST {lv}")
         st = self.decode_state()
         if settings and any("threshold" in k for k in settings):
-            # a threshold the unit stores one step (about 1/60 V) away from the value asked: both values are reported
+            # a threshold the unit stores off the value asked (steps of about 1/60 V; the tolerance is HALF a step, groups.THRESHOLD_TOLERANCE_V): both values are reported
             proto_now = (st["buses"][n - 1].get("settings") or {})
             anotes += self._gcheck(f"decode.{proto.lower()}", {k: v for k, v in settings.items() if "threshold" in k}, proto_now)
         merge_applied(st, applied, anotes)
@@ -1168,7 +1168,7 @@ class AreasMixin(SurfaceMixin):
 
         check_fields(settings, op)
         if want_op is not None and op.upper() not in {o.upper() for o in MATH_SET_OPERATIONS}:
-            self._require_verified("math.operation.other_values")  # only ADD, FFT and FILTer were ever set
+            self._require_verified("math.operation.other_values")  # all 22 values of the guide were set: this stops only a value that is not one of them
         if n != 1 and "source1" in settings and _math_canon(op if want_op is not None else cur_op) != "ADD":
             # F2-F4: source1 was set under ADD only (2026-12-09 15:31:44-15:31:49); the other F2-F4 fields are limited by the index rows of the status table
             self._require_verified("math.source1.other_operation")

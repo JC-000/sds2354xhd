@@ -6,6 +6,10 @@ to the remote-readout pointer `:WAV:SOUR C1` (which was already `C1`, so
 nothing changed). No settings, autoset, calibration, self-test or save/recall
 commands were sent. Serials, addresses and local paths are redacted.
 
+> Note added 2026-12-26: this is the record of the first probe (2026-12-07). The LAN socket, untried here, was used later, and a
+> spelling listed here as not recognised does not mean the feature is absent (`:HIST?` got no reply; `:HISTory?` answers). Current
+> state: ../surface-status.md, ../protocol-notes.md and ../safety.md.
+
 ## Identity
 
 ```

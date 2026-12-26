@@ -1,8 +1,9 @@
 """Self-calibration (`:SYSTem:SELFCal`), the one operation that makes the scope unreachable for minutes.
 
 What was observed on this unit (docs/protocol-notes.md): with every input open the command was accepted without any reply, the
-scope then answered `*IDN?` again within 900 s (the exact duration is unknown: nothing is sent during the quiet period), the error
-queue was empty and no setting had changed. The scope showed a "Self Cal finished" dialog that wants a touch or key at the panel,
+scope then answered `*IDN?` again after the 900 s quiet period (nothing is sent during it), the error queue was empty and no setting
+had changed. On a second run, on a healthy warm unit, the person at the screen saw it finish in about 6 minutes or less (one
+observation; the 300 s minimum quiet period is probably shorter than that). The scope showed a "Self Cal finished" dialog that wants a touch or key at the panel,
 and it answered SCPI while that dialog was still up. The status query `:SYSTem:SELFCal?` was NEVER sent (the guide's own example
 text blurs the command and the query form, and the same header might start a second calibration): it is refused everywhere.
 

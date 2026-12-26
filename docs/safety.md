@@ -16,9 +16,8 @@ forced power cycle resets" in protocol-notes.md). The driver's own USBTMC abort 
 clear-halt after the timeout did not help, so there is no software recovery. **`:CURSor:MITem?`
 is never sent by any path, in any cursor state** (`Scope.query`, `_query_bytes` and `_send` refuse
 it, query or set form, before anything is written, not even the guard's `:CURSor?` read).
-The other cursor value queries need cursors ON to answer: with cursors ON in `MANual,X` the reads of mode,
-source 1, X1, X2, X delta and 1/delta were seen answering (one unit, one mode; every other
-mode is unverified); with cursors OFF X1, X2, X delta, 1/delta and Y1 got **no reply and `-200`** and the
+The other cursor value queries need cursors ON to answer: with cursors ON the reads of mode,
+source 1, X1, X2, X delta and 1/delta answered in all five modes (one unit, 2026-12-09); with cursors OFF X1, X2, X delta, 1/delta and Y1 got **no reply and `-200`** and the
 unit answered the next query (2026-12-09 15:08:20 to 15:08:34): they do not hang it.
 - **No reply plus `-200`, with the unit answering everything after it, is not the hang signature.** What was OBSERVED (not a
   cause): a query got no reply, the unit logged `-200` (execution error) and then answered the follow-up, every time. On this unit that
@@ -168,7 +167,9 @@ unit answered the next query (2026-12-09 15:08:20 to 15:08:34): they do not hang
    refused in every spelling. Going back to 1 Mohm needs no flag.
 3. **Confirmation flags** for operations that replace the user's setup:
    `autoset` (3.5 s), `reset` (`*RST`, 8.3 s) and `recall_factory_default` (9.0 s) raise
-   `NotConfirmed` without `confirm=True`. Raw `:AUToset` is refused.
+   `NotConfirmed` without `confirm=True`, and so do `save_setup`, `recall_setup` and `save_waveform` (the
+   scope's internal storage; with the flag they are still refused, as unverified, for now). Raw `:AUToset` is refused. The generator
+   output, self-calibration and its `clear` have their own flags (below).
 4. **Raw policy** (`safety.py`), parsed structurally and default-deny. A raw
    command is split into header mnemonics (letters with an optional numeric
    suffix) and arguments; the decision is made on the parsed form and anything
@@ -176,7 +177,7 @@ unit answered the next query (2026-12-09 15:08:20 to 15:08:34): they do not hang
    at most one leading colon).
    - Queries must match an entry of the allow-list exactly: the short or the long
      form of every mnemonic (no other abbreviation), a numeric suffix only where
-     the entry has one and inside its range (`CHANnel1`-`4`, `FUNCtion1`),
+     the entry has one and inside its range (`CHANnel1`-`4`, `FUNCtion1`-`4`, `BUS1`-`2`),
      no leading zeros, no arguments. The entries are queries the probe saw
      answered while idle (state and setting queries: acquisition, timebase,
      channel, trigger mode/type/status, waveform pointers, DVM/counter/measure
@@ -270,7 +271,7 @@ self-calibration status query `:SYSTem:SELFCal?` were never exercised on this un
   slopes RISing (read right before it goes out); the stored partner limit for a time limit under INNer or OUTer (a single `tupper` or `tlower`, and `tupper` against the stored `tlower` when both are given for a search mode: the unit clamped an upper limit
   below the stored lower one, observed on the interval trigger and on search INTerval; with both in one interval call the stored pair decides the write order). For search INTerval (2026-12-10 13:03) the unit stores a separate pair per limit mode and writing the limit mode swaps it in, so a
   call that writes the limit mode (and has both limits) reads the pair after that write, and the order is chosen from it, `tupper` first or `tlower` first, with the second limit sent only against a first one that read back as asked;
-  with ONE limit, a call that also changes the limit mode, the search mode or switches search on is refused before any write (the partner stored for the new mode cannot be read before it); for the other search modes the old rules stand (a read after the mode or limit write can only refuse with a message that lists what was written); the advanced item setters (items, statistics, reset, style) only with measurement ON and mode ADVanced (both read first), and `reach` only from the
+  with ONE limit under INNer or OUTer, a call that also changes the limit mode, the search mode or switches search on is refused before any write (the partner stored for the new mode cannot be read before it); for the other search modes the old rules stand (a read after the mode or limit write can only refuse with a message that lists what was written); the advanced item setters (items, statistics, reset) only with measurement ON and mode ADVanced (both read first), the style only with measurement OFF, and `reach` only from the
   states its steps were observed in (read first, nothing sent otherwise): `enter` from OFF+SIMPle (both steps) and ON+SIMPle (the mode step only), `leave` from ON+ADVanced (both steps), ON+SIMPle (the OFF step only) and OFF+ADVanced (the mode step only), the other combinations
   already there or refused; for the interval, runt and dropout triggers the source is written and read back before the level, and before a limit or hold-off write of the same call; channel C1 for pattern and delay levels; the SPI type selected and DLENgth 8 for the SPI data trigger (read before any write and again before the data; a list of eight 0/1/X values only); decode ON, that bus ON and CAN selected for the CAN signal type (bus 1 or bus 2; bus 2 does not need bus 1 on). docs/protocol-notes.md, "States the setters were observed in", lists the evidence.
 - **Second event (measured):** setting a 20-value X/L/H list, `:TRIGger:PATTern:INPut`, on a unit with four
@@ -318,17 +319,17 @@ self-calibration status query `:SYSTem:SELFCal?` were never exercised on this un
     observation, on a healthy, running unit with open inputs. Two readings from two clocks: the command went out at 20:11:47 by the runner's
     (host) clock; the owner reported "Self Cal finished" with relay clicks "by about 20:17:30" (an approximate reading of their own clock,
     not a timing). The earliest finish is not known. The 900 s default quiet period is conservative against this observation. **The 300 s
-    minimum is SHORTER than this one observed duration**: a 300 s quiet period would probably have reached a calibration still running. This
+    minimum is probably SHORTER than this one observed duration**: a 300 s quiet period would probably have reached a calibration still running. This
     text promises no code change.
   - **Run it on a warm, healthy unit (a precaution, not a shown requirement).** The 30-minute warm-up is the manual's figure; the second run
     was on a unit about 10.5 hours after power-on, acquiring normally (trace on screen, `acquiring` not false), every input open. The two
-    calibrations of this unit differ in health, not in warmth: both units were warm, but the first calibration ran while the unit was in the
+    calibrations of this unit differ in health, not in warmth: the unit was warm both times, but the first calibration ran while the unit was in the
     dead-acquisition state. After the first, the 5 V/div offset-step slope was found 0.25 to 0.85 % off on all four channels (three low,
     one high); after the second it was back towards the 2026-12-07 values
     (docs/function-check/part-a-no-signal.md, "Follow-ups on 2026-12-08"). One observation each, not a shown cause: the re-measurement after
     the first calibration was also made on a cold unit after a `*RST`, a factory-default recall and a power cycle, and a warm re-measurement
     of the slope (7 h after power-on) did not change it.
-  - `sds_self_cal_finish` is refused until the quiet period (default 900 s, minimum 300 s: the only figure proven on this unit)
+  - `sds_self_cal_finish` is refused until the quiet period (default 900 s, the only figure proven on this unit; minimum 300 s)
     is over, before even opening the USB device. The time since the start is the SMALLER of the wall-clock and the monotonic
     elapsed time (the monotonic clock is one that counts through host sleep, and it is believed only within the boot that wrote the
     record: the record carries the boot id, Linux `boot_id` or macOS `kern.bootsessionuuid`, and a different boot is read by the wall clock
@@ -388,8 +389,10 @@ self-calibration status query `:SYSTem:SELFCal?` were never exercised on this un
 ## System commands that are never exposed
 
 `:SYSTem:REBoot`, `:SHUTdown`, `:PON`, `:EDUMode`, `:NSTorage` (and CONNect/DISConnect), `:REMote`, `:TOUCh`, `:CLOCk`,
-`:LANGuage` and `:COMMunicate` (network) are refused by the raw path in every spelling and are not settings of any tool
-(the system tool offers only the buzzer and the screen saver). The exception is the read-only `:REMote?` / `:TOUCh?` queries and `:REMote OFF` through `sds_release_panel` (see below). Reasons: a reboot or shutdown ends the session and may need
+`:LANGuage` and `:COMMunicate` (network) are never set by the raw path, in any spelling, and are not settings of any tool
+(the system tool offers only the buzzer and the screen saver). The exceptions: the read-only queries `:REMote?`, `:TOUCh?`,
+`:LANGuage?` and `:COMMunicate:LAN:IPADdress?` / `SMASk?` / `GATeway?` / `MAC?` are on the raw query allow-list (the LAN
+ones return the unit's address and MAC), and `:REMote OFF` goes out through `sds_release_panel` (see below). Reasons: a reboot or shutdown ends the session and may need
 the owner at the bench; `:REMote` and `:TOUCh` lock the front panel; `:NSTorage` and `:COMMunicate` can lock this link out or
 reconfigure the network; `:CLOCk` changes the clock source; `:EDUMode` changes the instrument mode; `:PON` the power-on
 behaviour; `:LANGuage` the owner's interface language. Tests: `tests/test_safety.py` (raw, long and short forms, with
@@ -397,7 +400,7 @@ arguments) and the system-area test.
 
 ## What to do when the scope stops answering (one text, `errors.hang_guidance`)
 
-Two states have been observed: (a) display and clock frozen, front panel dead (after cursor value queries with cursors off; a single `:CURSor:MITem?` did it, and the abort did not help):
+Two states have been observed: (a) display and clock frozen, front panel dead (a single `:CURSor:MITem?` did it, and the abort did not help):
 only a forced power-off recovered it; (b) front panel alive, USB writes time out (after the list-valued pattern-input
 setter): the USB interface was stuck; unplugging and replugging the USB cable at the scope (no power-cycle) recovered it once,
 waiting alone did not (one observation; the single place to update is `errors.USB_STUCK_RECOVERY`). Both messages tell the model and the user to stop and not retry; the first USB write timeout
@@ -427,15 +430,15 @@ stop, not even a pointer query. **Fail closed:** only a status the driver knows 
 empty, garbled or unknown reply is refused with nothing waveform-related sent. Already stopped (`Stop`/`FStop`): the fetch reads and leaves it stopped. Running in AUTO or NORMal trigger mode: the driver stops it,
 confirms by a status read that it reads Stop/FStop, reads (any page count) and sets it running again, and the result says so in `notes` (also when the stop itself is reported rejected: it may have taken effect, and a run
 that then fails is added to the error and the note says it was left stopped), except after silence (a missed reply, a transport error: no `:TRIG:RUN`) or an interrupt (next section). A missed reply that the unit explained with `-200` (`NotApplicableNow`) sends nothing at all afterwards, as when it was latched: no pointer restore and no run, whatever the error queue held (the error says the pointers may be left changed and the acquisition probably stopped). The restore after the fetch starts with a status read of its own:
-the pointer restore and the run go out only if it reads Stop/FStop; otherwise nothing is sent and the result or error says what was read and what was left. In AUTO the status is
+the pointer restore and the run go out only if it reads Stop/FStop; otherwise nothing is sent and the result or error says what was read and what was left. No run goes out either when the pointer restore could not be completed or confirmed (a missed reply in it, or a read-back cut short): the result says the acquisition was not set running again. In AUTO the status is
 then watched for up to 2 s and the result says whether it reached Auto or Trig'd; if it stays Arm the result says that the acquisition has not been seen to restart: that is how the dead state looked on this unit at 200 us/div, and at a slow timebase Arm can simply mean that the next acquisition is still filling (inferred, not observed); no retry and no second run.
 Any other running state (SINGle armed and waiting, forced trigger, roll), and sequence mode ON while running (untested), is refused before anything waveform-related is sent and before any stop, with the reason and the way out (stop it
 first, or wait for the single to complete). `stop_first` stops and leaves it stopped (and its stop is confirmed by a status read too). **The status is read again** before the first `:WAV:` command, before `:WAV:MAXP?`, before the pointer
 settings, before `:WAV:PRE?`, before every `:WAV:DATA?` page and at the top of the restore; if it no longer reads stopped (the front panel or another client restarted it), the fetch is abandoned before that command: no further `:WAV:` command
 (the pointer restore included) and no run are sent, and the error says what was left. **The window that remains:** a key press between a status read and the command that follows it (the `:WAV:STAR`/`:WAV:POIN`
 writes of a later page and the data query: milliseconds), and a restart during the transfer of a page (up to about 1 s for a 1M-point page) until the next page's check (after the last page: until the restore's check), are not caught. The controls that stayed alive were separate calls
-(stop, fetch, run each a session of their own); the driver's own stop, read and run in one call, milliseconds apart, was then run on the unit on 2026-12-09 (a 20,000-point and a full-record fetch of a running acquisition in AUTO, and later one in NORMal: the acquisition restarted each time and the remote lock stayed off). The history read's stop and run follow the stop-and-run rule, without the
-trigger-mode condition (a history read is not a waveform read; it was not part of the finding). The earlier refusal of a fetch within 5 s of a memory-depth change
+(stop, fetch, run each a session of their own); the driver's own stop, read and run in one call, milliseconds apart, was then run on the unit on 2026-12-09 (a 20,000-point and a full-record fetch of a running acquisition in AUTO, and later one in NORMal: the acquisition restarted each time and the remote lock stayed off). The history read sends no `:WAV:` command and was not part of the finding; its stop and run
+do not have the checks above. **Known gap:** any status other than Stop or FStop counts as running, an empty or unknown one and an armed single included, and gets a stop; the run afterwards goes out without a status read right before it, also when the status read after the stop did not read stopped (the call then ends in an error). To avoid it, stop the acquisition first (`sds_control stop`). The earlier refusal of a fetch within 5 s of a memory-depth change
 is gone: its only reason was a suspicion that the running fetch explains better, and with no running fetch it guards nothing.
 
 ## The leftover record
@@ -638,7 +641,8 @@ shell, stays ignored: the entry point does not take it over.
   left changed and exits with 128 + the signal number (130, 143).
 - **MCP server:** the tool call runs in a worker thread that cannot be interrupted, so the handler only records the signal and starts a
   stop thread. The call in flight stops at its next CHECKPOINT: the start of the next request-reply exchange (`Scope._guard`), the top of
-  the session sync (so a signal during the lock wait or the USB open stops before the sync writes anything), and a missed reply (after it
+  the session sync (so a signal during the lock wait or the USB open stops before the sync writes anything), between the steps of a LAN
+  discovery (after the browse, after the name lookup, after a remembered address is dropped), right after the session has opened, and a missed reply (after it
   is noted and before the liveness check is sent), never inside an exchange, so no reply is left unread by the stop itself. The
   confirmation of a write is part of the write's exchange and has no checkpoint: the error-queue read after it, `slow_write`'s `*OPC?`
   wait, and the error-queue read of the panel release (its read-back of the lock is a new exchange, and a checkpoint). It then ends exactly as an interrupted CLI command does (`StopRequested` through the same
@@ -660,18 +664,18 @@ shell, stays ignored: the entry point does not take it over.
   by then ends the call there, nothing more is sent, and the object ends out of step with "reply outstanding" on record for the
   reply that was missed (the unit had answered the earlier steps).
 - **In the middle of an exchange (a pending read):** the read is never cut short. A signal is acted on at the next checkpoint, after the
-  read returns or times out: a read's timeout (5 s by default, `PREAMBLE_TIMEOUT_S` 10 s, `WAVEFORM_TIMEOUT_S` 30 s per page) is the usual
+  read returns or times out: a read's timeout (5 s by default, `PREAMBLE_TIMEOUT_S` 10 s, `SCREENSHOT_TIMEOUT_S` 20 s, `WAVEFORM_TIMEOUT_S` 30 s per page, `SLOW_TIMEOUT_S` 30 s for the `*OPC?` wait after autoset, reset, recall default and a memory-depth change) is the usual
   bound, but not the only one. **Waits that remain long** (the one list; README.md and docs/mcp-tools.md refer to it):
   - the patient read of the self-calibration close-out (up to the calibration deadline, 1800 s by default and up to 3600 s);
-  - before a LAN session: the mDNS browse (at most 3 s plus socket set-up) and a name lookup (2 s for the default name, at least 10 s for a named host), then the connect;
+  - before a LAN session: the mDNS browse (3 s, waited for at most 5 s) and the name lookups (at least 10 s each for a named host; for the default name, used when the browse finds nothing, 2 s and then at least 10 s again at the connect), then the connect;
   - a read that is itself a patient wait (the session sync's `*IDN?` check on a silent scope, about 22 s);
   - the LAN decode result read (`DECODE_RESULT_LAN_TIMEOUT_S`, 30 s for the result and its sentinel, plus the few state reads before it; one reply took 8.1 s to start): no checkpoint inside it, a stop waits for it, and a concurrent tool call gives up after its 20 s lock wait with the "busy" message;
   - a liveness check that has already started when the signal comes (after a missed reply, on a silent scope): it runs to its end,
     about 45 to 50 s in the offline model (a dozen commands, two `*ESE` writes; a figure from the fake scope, not a property of the
     instrument). The call then ends with the hang report (the server latches) and the session is closed normally, not as
     "interrupted";
-  - a call that waits for the cross-process lock: it waits until it gets it or gives up, up to its 20 s limit (no checkpoint in that
-    wait).
+  - a call that waits for the cross-process lock: it waits until it gets it or gives up, up to its limit (20 s in the MCP server, 10 s
+    in the CLI; no checkpoint in that wait).
 
   Further signals do not shorten any wait; only SIGKILL ends such a process at once, and the next session then
   finds a record that says "killed or crashed" (for the self-calibration, `asking`: fail closed) and syncs first. Observed once (stage 3, run 3a2, one unit): a SIGINT 1 s into a 5 s wait for a query the scope
@@ -722,14 +726,23 @@ A selection made before the session, without a command to the instrument: `open_
 
 - **Modes.** `auto` (the default), `usb`, `lan` (`--transport`, `SDS2354XHD_TRANSPORT`, `connect(mode=...)`). A host (`--host`,
   `SDS2354XHD_HOST`, `connect(host=...)`) means the LAN socket of that host and nothing else; together with `usb` it is refused.
+  A port (`--port`, `port=`) applies to a named host and to the default name `SDS2354XHD.local`. It is
+  ignored over USB and for a unit found by mDNS, whose announced port is used; no warning says that it was ignored.
   The library reads neither environment variable (only `SDS2354XHD_SERIAL`): the entry points do.
 - **Order in `auto`.** USB first. Only if no matching unit is listed on USB is the network used. A unit that is listed and fails to
   open or sync, a listing that fails, and a unit whose serial cannot be read while one is configured are errors: no fall-through.
-- **Discovery** sends nothing to the scope's SCPI port: an mDNS browse for `_scpi-raw._tcp` (at most 3 s; SDS2354X HD instances
-  only; the configured serial only), then, only if no SDS2354X HD announced itself, one lookup of `SDS2354XHD.local` (2 s).
+- **Discovery** sends nothing to the scope's SCPI port: an mDNS browse for `_scpi-raw._tcp` (3 s, waited for at most 5 s;
+  SDS2354X HD instances only; the configured serial only), then, only if no SDS2354X HD announced itself, one lookup of
+  `SDS2354XHD.local` (2 s; the connect then looks the name up again, with at least 10 s). Of several addresses one unit
+  announces, only the first is tried (IPv4 before IPv6). A name lookup drops the zone of a link-local IPv6 address, so a host
+  name that resolves only to such addresses will probably not connect (read from the code, not tried); an address given with its
+  zone (`fe80::...%en0`) is used as given.
   Several units seen and no serial: refused and listed, none picked. The limit of that: with no serial the browse ends at 1.5 s
-  once a unit has resolved and no other announced instance is still unresolved (otherwise it goes on, to 3 s at most), so a unit
-  that first shows itself after 1.5 s is not seen. With more than one unit on the network, set the serial.
+  once a unit has resolved and no other announced instance is still unresolved (otherwise it goes on, to 3 s or the end of the round then running, at most the 5 s wait), so a unit
+  that first shows itself after 1.5 s is not seen. Unresolved names are asked one after another, up to 0.5 s each, and the 3 s
+  limit is checked only between rounds, so about ten names that do not resolve use up the 5 s wait, and a unit listed behind them is then
+  not found. With more than one unit on the network, set the serial. Without it a
+  remembered address (below) that passes to another SDS2354X HD is accepted, and a unit that joins later is not noticed.
 - **Identity on every path.** The first `*IDN?` of the session must name an SDS2354X HD, with the configured serial if there is
   one, before any tool traffic. On LAN it is the first thing sent; on USB it is the check after the session sync, as before.
 - **Remembered endpoint.** A process keeps the last LAN endpoint that answered correctly and uses it without a browse; if it cannot
@@ -767,7 +780,7 @@ A LAN session, whether its host was named or discovered ("Choosing the transport
   reply keeps its meaning (liveness, error queue to its end, one short `*IDN?`; silence on any step is the hang signature, nothing retried); the readers of the error queue and of the
   `*IDN?` discard strays. A session without an `*ESE` route (`SDS2354XHD_SYNC=idn`, or the route failed in THIS session: over LAN the verdict is per session, a new session tries the route
   again) cannot do this: after a missed reply its next send closes the LAN connection with an error instead, and a fetch that ends there says which restores (the `:WAV:` pointers, the run) were not sent. The
-  host name of the LAN address is looked up before the connect timeout starts, in a lookup bounded by the session's timeout, at least 10 s (2 s for the default announced name). A `.local` name is asked for its IPv4 addresses first (both families together took 5.0 s on macOS, IPv4 alone 0.0 s). Where a missed reply can occur and what follows is listed in docs/protocol-notes.md, "LAN socket".
+  host name of the LAN address is looked up before the connect timeout starts, in a lookup bounded by the session's timeout, at least 10 s (discovery first tries the default announced name with a 2 s lookup of its own). A `.local` name is asked for its IPv4 addresses first (both families together took 5.0 s on macOS, IPv4 alone 0.0 s). Where a missed reply can occur and what follows is listed in docs/protocol-notes.md, "LAN socket".
 - **Identity first, and silence on the first exchange.** The self-calibration gate runs under the lock before anything is sent. The first thing sent is `*IDN?`. The reply must be a Siglent SDS2354X HD, and when a serial is configured
   (`SDS2354XHD_SERIAL` or `--serial`) the serial in the reply must equal it; otherwise the connection is closed and refused (neither serial is shown). That first
   exchange waits at least 5 s whatever the query timeout (after a close with a screenshot render pending, the next connection's first reply came 1.4 s late in 4 trials and 2.4 s late in 1). If it

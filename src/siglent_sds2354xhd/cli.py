@@ -63,7 +63,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--owner-checked-screen", action="store_true", help="the person at the instrument has looked at the screen and "
                    "confirms no calibration is in progress (required with --clear)")
     sub.add_parser("release-panel", help="give the front panel and touch screen back if the remote lock is ON (sends REMote OFF only)")
-    p = sub.add_parser("raw", help="send one SCPI line (the deny-list applies); prints the reply to a query")
+    p = sub.add_parser("raw", help="send one SCPI line (only what the raw allow-list permits); prints the reply to a query")
     p.add_argument("line")
     return ap
 

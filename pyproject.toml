@@ -1,7 +1,7 @@
 [project]
 name = "sds2354xhd"
 version = "0.1.0"
-description = "USB driver, CLI and MCP server for the Siglent SDS2354X HD oscilloscope"
+description = "USB and LAN driver, CLI and MCP server for the Siglent SDS2354X HD oscilloscope"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]

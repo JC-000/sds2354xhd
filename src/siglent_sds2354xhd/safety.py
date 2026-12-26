@@ -25,8 +25,8 @@ decision is made on the parsed form, and anything ambiguous is refused:
   on (or the trigger type is the one the field belongs to) before sending, so the
   reply means something. Computed values, results, lists, statistics and binary
   replies (waveform, screenshot) are not on the list, and neither is any cursor
-  value query (X1, Y1, MODE, SOURce, ...: answered only with cursors ON, in `MANual,X`; the typed
-  `sds_cursor_values` reads them); `:CURSor:IXDelta?` and
+  value query (X1, Y1, MODE, SOURce, ...: answered with cursors ON in all five modes, SOURce2 only in TRACk and
+  MEASure; the typed `sds_cursor_values` reads them); `:CURSor:IXDelta?` and
   `:CURSor:MITem?` are denied by name.
 - **Writes** must match an entry of `WRITE_ALLOW` the same way. These are the
   configuration setters the driver itself uses, except impedance, autoset,
@@ -231,7 +231,7 @@ READ_ALLOW: tuple[tuple[str, str | None], ...] = (
     ("FUNCtion<1>", None), ("FUNCtion<1>:OPERation", None), ("FUNCtion<1>:SOURce", None),
     # Cursors: only the four that answered with cursors OFF. NO cursor value query is here (X1, X2, XDELta, Y1, Y2, YDELta, MODE,
     # SOURce1/2, ...): with cursors OFF all but MODE? and SOURce1? got no reply and -200 (the unit stayed alive); the others were
-    # answered only with cursors ON in `MANual,X` (the typed `sds_cursor_values` reads them).
+    # answered only with cursors ON, in all five modes, SOURce2? only in TRACk and MEASure (the typed `sds_cursor_values` reads them).
     # `Scope.query` still reads `:CURSor?` before any cursor value query as defence in depth for the typed methods.
     ("CURSor", None), ("CURSor:TAGStyle", None), ("CURSor:XREFerence", None), ("CURSor:YREFerence", None),
     # (TRIGger:PATTern:INPut and TRIGger:DELay:SOURce are readable through the generated, type-gated entries;

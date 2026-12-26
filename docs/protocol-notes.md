@@ -1,9 +1,9 @@
 # Protocol notes: SDS2354X HD over USBTMC
 
-What the instrument does, as observed by a read-only probe of one unit
-(`docs/research/probe-findings.md` has the full command log), and what the
-driver assumes beyond that. Where the programming guide and the probe
-disagree, the probe wins.
+What the instrument does, as observed on one unit, first by a read-only probe
+(`docs/research/probe-findings.md` has the full command log) and then in live
+sessions, and what the driver assumes beyond that. Where the programming guide
+and the unit disagree, the unit wins.
 
 ## Link
 
@@ -60,7 +60,7 @@ disagree, the probe wins.
     flaky test: 2 failures in 20 runs observed; 1 in 16 is the computed chance) (a scope that does not implement bits 1 and 6 still reads them
     back). If the original value is one a crashed sentinel could have left, it is
     noted and restored as found.
-  - **The `*ESE` route is switched off for the whole PROCESS** (a class attribute) by the first problem it meets: a later session of
+  - **Over USB the `*ESE` route is switched off for the whole PROCESS** (a class attribute; over LAN only for that session) by the first problem it meets: a later session of
     the same process, or a later sync in the same session, makes no `*ESE` exchange and its note says so ("`*ESE` sentinel not tried in
     this sync: it was disabled earlier in this process (<reason>); this sync made no `*ESE` exchange"). No safety reason for the process-wide scope
     is written down anywhere; it is the plain "do not retry a method that failed". The error-queue reason is worded as what is
@@ -90,7 +90,7 @@ disagree, the probe wins.
   - The `*ESE` method **never declares the scope hung by itself**. A rejection, an
     error-queue entry, a token that does not read back, an unexpected shape or
     silence puts the original back, disables the method for the rest of the
-    process (reason in `sync_info["notes"]`) and falls back to "idn"; this is also
+    process (over LAN: of the session; reason in `sync_info["notes"]`) and falls back to "idn"; this is also
     how a missed reply later in the session is handled. Only silence for the
     whole patient `*IDN?` check (2 s, then up to 20 s more in re-sent tries of at most 5 s: a reply whose request timed out is lost) latches
     `InstrumentUnresponsive`. `SDS2354XHD_SYNC=ese` forbids the fallback and
@@ -202,16 +202,17 @@ enough. (Live-run logs of the three runs; not committed.)
   `7.00E-04`; `:CURSor:IXDelta?` -> `1.429E+03`; `:CURSor:Y1?`, `Y2?` and
   `YDELta?` -> `***` (not applicable in X mode). These six reads are verified in
   that mode only; other modes (track, measure, manual Y and XY) and the Y values
-  were never tried. Of the cursor setters only on/off and the X positions were sent later the same day
-  (13:22:40, "Verified live on 2026-12-09"); mode, axis, source and Y were not.
+  were never tried at that point. Of the cursor setters only on/off and the X positions were sent at 13:22:40
+  ("Verified live on 2026-12-09"). The other modes, their values and the mode, axis, source and Y setters were run
+  at 15:20 ("The 2026-12-09 probe sweep").
   - **`:CURSor:SOURce2?` in the MANual modes: no reply and `-200`, seven times, and the unit
     stayed alive; it answered in TRACk and MEASure modes** (probe log 2026-12-09, 15:2x, the lines around 1554 to 1580; the other five
     silences were 15:20:04 in `MANual,X`, 15:20:13 in `MANual,Y` and 15:20:17, :28 and :32 in `MANual,XY`). The two at 12:13:36 and 12:15:58 in `MANual,X` (once through `sds_cursors` at 12:13:36, once alone at
     12:15:55; the clock kept counting, traces stayed live, the owner's keys
     worked, `*IDN?` answered; the exact time of the second is 12:15:58 in the probe log). It is not a hang. The driver had called it one
     ("probably hung", the old `-200` rule) and stopped; that rule was replaced on 2026-12-09 (see "No reply plus execution error").
-    The query is still never sent (it only costs a timeout): the state read
-    sends `:CURSor:SOURce2?` in no mode (source 2 is reported as null with a note).
+    The driver sends the query only in the TRACk and MEASure modes (the state read and the value read); in the
+    MANual modes it is not sent (it only costs a timeout) and source 2 is reported as null with a note.
     The guide documents the query without saying in which modes it applies.
   - **`:CURSor:MITem?` with cursors ON (`MANual,X`), 2026-12-09 12:16: no reply, then
     `:SYST:ERR?` and `*IDN?` silent: hung, forced power-off.** With the three
@@ -228,10 +229,11 @@ enough. (Live-run logs of the three runs; not committed.)
   `:CURSor:XREFerence?` and `:CURSor:YREFerence?` (docs/research/command-matrix.md), and, on
   2026-12-09 15:08:17, `:CURSor:MODE?` (`MANual,X`) and `:CURSor:SOURce1?` (`C1`). With cursors off `X1?`, `X2?`, `XDELta?`, `IXDelta?` and `Y1?`
   each got no reply and `-200`, and the unit was alive after each (see "No reply plus execution error"). They all still
-  count as value queries (guarded: the guard saves the timeout). TODO-VERIFY:
-  what any cursor value query answers in a mode other than `MANual,X`.
+  count as value queries (guarded: the guard saves the timeout). With cursors ON they
+  were answered in all five modes at 15:20 ("The 2026-12-09 probe sweep").
 - **Guard in the driver:** the raw path (`sds_raw_query`, CLI `raw`) carries no
-  cursor value query at all, only the four that answered with cursors off. The
+  cursor value query at all, only `:CURSor?`, `TAGStyle?`, `XREFerence?` and `YREFerence?`
+  (`MODE?` and `SOURce1?` are not on it, although they answered with cursors off). The
   typed methods go through `Scope.query`, which reads `:CURSor?` immediately
   before every cursor value query and sends nothing unless the answer is exactly
   ON (silence, OFF, or anything else: nothing more is sent). No flag, no
@@ -314,7 +316,7 @@ in the queue, and the unit answering the next queries normally (error-queue read
 That is 34 observations on 2026-12-09 in the three logs (6 at 15:08, 1 pattern level, 5 `SOURce2?` at 15:20, 17 `INVert?` from 15:29 to 15:31, 2
 `HFRequency?`, `SOURce2?` at 12:13:36 and 12:15:58, `INVert?` at 13:27:37), 36 with the two of 2026-12-07, none followed by a hang. A separate case, with a
 different cause, is the 11:15:01 `:TRIG:STAT?` on a unit that was still booting (see "Just after power-on"); it is not counted. `:CURSor:SOURce2?` ANSWERED in TRACk
-and MEASure modes (probe log 15:2x, lines 1554 to 1580), so the earlier statement that it never answered is withdrawn; the driver still sends it in no mode.
+and MEASure modes (probe log 15:2x, lines 1554 to 1580), so the earlier statement that it never answered is withdrawn; the driver sends it in those two modes only.
 (An earlier note counted `:CURSor:SOURce2?` three times for 12:13 to 12:15; the
 logs read for this section show two in that window, 12:13:36 and 12:15:58.) What the cases have in common is only what was observed: no reply, `-200`, and
 a unit that answered afterwards. The cause is not shown: it was a query that does not exist in the current state in every case but one (the booting unit).
@@ -440,8 +442,9 @@ is off is not selected again when the pointers are restored.
    advances by the points that actually arrived.
 5. The channel must be on first (a waveform read of a disabled channel is not
    attempted). `:WAV:INT 1` is set (and restored) so the preamble interval is
-   1; WORD also sends `:WAV:BYT LSB` (measured: accepted) and carries on with a warning if
-   the scope ever rejects it.
+   1; over USB, WORD also sends `:WAV:BYT LSB` (measured: accepted) and carries on with a warning if
+   the scope ever rejects it. Over LAN it sends the byte order only if the unit reads a different one
+   ("Waveform fetch over LAN").
 6. Time of sample `i`: `t0 + i*dt`, `t0 = delay - timebase*10/2 + start*dt`
    (guide EN11G p.759). `dt` = data interval / `:ACQ:SRAT?`, not the float32
    preamble interval (which drifts by 0.57 sample over 20 Mpts); a disagreement
@@ -472,7 +475,7 @@ on C1. Every setter was read back and restored; the final state matched the foun
   `:TIM:WIND:SCAL` and `:TIM:WIND:DEL` accepted. A scale write was **silently ignored** (no
   error) twice in a row right after autoset, and once at the start of an unrelated session;
   `*OPC?` does not prevent it. The driver reads the scale and delay back after `*OPC?` and
-  re-sends up to three times.
+  re-sends up to twice (three reads).
 - **Acquisition:** `NORMal`, `PEAK` accepted. **`AVERage` and `ERES` are rejected (`-200`)
   without their argument** and read back as `AVERage,16` / `ERES,1.0` with it (`AVERage,4`,
   `AVERage,64`, `ERES,1.0`, `ERES,2.5` tried). Memory depth `2M` accepted (0.89 s including
@@ -487,10 +490,10 @@ on C1. Every setter was read back and restored; the final state matched the foun
   **`:TRIG:EDGE:HOLD OFF` was then sent live (2026-12-09, one unit), twice:** at 12:54:06 as a single command
   (`:TRIG:EDGE:HOLD?` read `TIME` before, `OFF` after, the error queue stayed empty and the unit kept triggering), and at 13:06:15
   through `sds_set_trigger(holdoff=0)` (`holdoff_mode` read back `OFF`). So `holdoff=0` switches the mode back to OFF (observed twice);
-  `sds_trigger_config(settings={"holdoff": "OFF"})` had been refused as unverified (12:36:33) and still is: the status table
-  keeps the edge `holdoff` row unverified, because it cannot limit a setter to some of its values and EVENts was never sent on the
-  edge trigger. `holdoff=0` in `sds_set_trigger` rests on the two OFF sends above (it has no table gate and only ever sends OFF or
-  TIME). The tool reports `holdoff_mode_before` and `holdoff_mode` and says so in a note.
+  `sds_trigger_config(settings={"holdoff": "OFF"})` had been refused as unverified (12:36:33), and the row stayed
+  unverified after the two OFF sends because EVENts had not been sent on the edge trigger. EVENts, TIME and OFF were each set and read back at 15:10:41; the edge `holdoff` row is verified and
+  `sds_trigger_config` now sends all three. `sds_set_trigger` has no table gate and only ever sends OFF (`holdoff=0`) or
+  TIME. It reports `holdoff_mode_before` and `holdoff_mode` and says so in a note.
   Edge trigger source: switching off the channel that is the edge trigger source was accepted once, no error,
   nothing odd seen afterwards (12:40:49, C3, one unit; nothing was read between the switch-off and the next trigger move, and it is not documented as safe anywhere else), and the driver now refuses
   it as a consistency rule (the trigger tool already requires a source that is on).
@@ -500,8 +503,9 @@ on C1. Every setter was read back and restored; the final state matched the foun
   `:TRIG:MODE SING`) -> mode `SINGle`, status `Ready`, and with an open input it never triggers.
   `:TRIG:MODE FTRIG` is a mode that stays: from SINGle the status goes `Ready` and then
   `FStop` about a second later, the mode reads `FTRIG` (not re-armed, left for the caller);
-  from AUTO the driver puts AUTO back. While armed (`Ready`) `:WAV:PRE?` has a non-finite
-  horizontal interval, so the driver reports "armed and waiting for a trigger" instead.
+  from AUTO or NORMal the driver puts that mode back. While armed (`Ready`) `:WAV:PRE?` has a non-finite
+  horizontal interval. The driver now refuses a fetch of an armed single before any `:WAV:` command ("Fetch policy"
+  below); it reports "waiting for a trigger" only if the acquisition is re-armed during a read.
 - **DVM, counter, measure:** `:DVM ON` + all five modes and `:COUN ON` read `0.0` with the
   input open; `:MEAS?` answers `OFF`; `sds_measure` with measurement switched on for the read (then `enable=True`) returned
   `0.000000E+00` for PKPK/MEAN/FREQ/RMS (the reply has six decimals) and the restore left
@@ -556,8 +560,9 @@ allows only what was observed and refuses the rest as unverified (named in each 
   `:MEAS:ADV:P1:STAT? MEAN` answered the text `OFF`** (12:53:45.588; no hang). Marked: `advanced.statistics` (ON, OFF, RESet);
   `advanced.config` (widened by the 13:37 run below); `query.advanced_value` and `query.advanced_statistics` (widened below); the statistics
   query with statistics off, for P1 MEAN only. The code refuses (rows `advanced.config.other_types|source2`, `advanced.other_state`,
-  `advanced.statistics.reset_when_off`, `query.advanced_value.other_type`, `query.advanced_statistics.when_off`): `SOURce2`, `STYLe`, a setter
+  `advanced.statistics.reset_when_off`, `query.advanced_value.other_type`, `query.advanced_statistics.when_off`): `SOURce2`, a setter
   with measurement off or the mode not ADVanced, a reset with statistics off, any statistics query with statistics off other than P1 MEAN.
+  `STYLe`, not sent in that run, was set at 15:15 and is sent with measurement OFF only (row `measure.setup.other_state`).
 - **Advanced measurement, 13:37:32-13:37:41 (one unit; measurement ON, mode ADVanced, statistics ON, a 1 kHz square wave on C2).** `:MEAS:ADV:P3:SOUR1 C2`
   and `:P3 ON`, then `:MEAS:ADV:P3:TYPE <t>` was set and read back for fifteen types, in this order: PKPK, MAX, MIN, AMPL, TOP, BASE, MEAN, RMS, FREQ, PER,
   RISE, FALL, PWID, NWID, DUTY (13:37:34.004-13:37:39.020); after each, `:P3:VAL?` and `:P3:STAT? MEAN` answered numbers (for example PKPK
@@ -569,10 +574,12 @@ allows only what was observed and refuses the rest as unverified (named in each 
   `advanced.config` allows any item number the driver validates (1-12; P3 and P4 were set), exactly those fifteen types as set values (OVSP and ALL were only
   read: still refused as a set value), source1 any of C1-C4 that is on (C1 and C2 were set; C3 and C4 by extension, never sent); value and statistics reads
   are allowed for any item that is on and whose type reads as one of the fifteen or PKPK/OVSP, all six statistics kinds, with statistics ON. A `****` (or `***`)
-  value or statistic is returned as null with a note. Still refused: other types (CMEAN, RISE20T80, ...), `SOURce2`, `STYLe`, other states, and every
+  value or statistic is returned as null with a note. Still refused: other types (CMEAN, RISE20T80, ...), `SOURce2`, other states (`STYLe` goes out with measurement OFF only), and every
   statistics query with statistics off but P1 MEAN (with P1 on and of type PKPK, the type being read, not assumed). Not sent: types other than the fifteen, C3/C4 as an
   advanced source, items 1, 2 and 5-12 as setters (allowed by extension), values and statistics of items 5-12 (allowed by extension). Of the 13:37 setters only the
   `TYPE` writes on P3, `SOUR1 C1` and `P4 OFF` were read back; the other setters (`P3:SOUR1 C2`, `P3 ON`, `P3 OFF`, `P4:TYPE/SOUR1/ON`) were followed by value answers.
+  Note added 2026-12-26: the record above is as of these runs. The value and all six statistics of item 5 were read later (2026-12-10 11:47):
+  docs/mcp-tools.md, "Value queries verified on this unit (exactly these)".
 - **Search event (12:54:07).** With search ON, mode EDGE and the acquisition stopped (`:TRIG:STOP` 12:54:07.189), `:SEARch:COUNt?` answered `2`
   and `:SEARch:EVENt?` answered `1` (12:54:07.206). Marked: `query.search_event`. The code refuses it while the acquisition is running
   (row `query.search_event.running`: never sent; the tool does not stop the acquisition) and in any mode other than EDGE (the count row).
@@ -588,28 +595,30 @@ allows only what was observed and refuses the rest as unverified (named in each 
   setter with `1.65` (13:05:50): the read-back showed rx 1.65 AND tx 1.65, so setting rx also changed tx (both sources were C1); the tx threshold setter with
   `1.65` then read back rx 1.65, tx 1.65. With the acquisition stopped, `:DEC:BUS1:RES?` (13:06:02) answered
   `uart,rx,rx_err;\nS,;\nD,;\nS,;\n2,;\nuart,tx,tx_err;\nS,;\nD,;\nS,;\n2,;` (63 characters, the line feeds inside the reply). Marked:
-  `decode.uart` `rxthreshold` and `txthreshold` (bus 1 only, as the table already limits that group); `query.decode_result` for bus 1, UART, number
-  format ASCii and a stopped acquisition (rows `query.decode_result.other_bus|other_protocol|other_format|running` refuse the rest; widened to the other protocols on 2026-12-09 16:18-16:38, see "The 2026-12-09 serial decode runs"). `sds_decode_result` keeps the
+  `decode.uart` `rxthreshold` and `txthreshold` (bus 1 in that run; bus 2 was set on 2026-12-10, "Decode bus 2"); `query.decode_result` for bus 1, UART, number
+  format ASCii and a stopped acquisition (rows `query.decode_result.other_bus|other_protocol|other_format|running` refuse the rest; widened to the other protocols on 2026-12-09 16:18-16:38, see "The 2026-12-09 serial decode runs", and to bus 2, CAN FD and FlexRay on 2026-12-10, see the sections below). `sds_decode_result` keeps the
   raw text and adds `uart` (the rx and tx characters as lists, and their text) only when the reply has exactly that shape; anything else is returned raw with a
   note. Not sent: the results of other protocols, bus 2, the result with decode or the bus OFF (the tool still refuses it).
 - **Cursor setters (13:22:40, `MANual,X`).** `:CURSor OFF` (13:22:40.384) read OFF; `:CURSor ON` (13:22:40.702) read ON and the mode still read `MANual,X`;
   `:CURSor:X1 -2.00E-04` (13:22:41.029) read back `-2.00E-04`; `:CURSor:X2 3.00E-04` (13:22:41.351) read back `3.00E-04`; `:CURSor:XDELta?` `5.00E-04`;
   `:CURSor OFF` again at 13:22:50. Marked: `cursor.enable` and `cursor.positions` (X1 and X2, numeric). After switching cursors ON, `sds_cursors` reads the mode and sets
-  positions only if it reads `MANual,X`; with cursors already ON it reads the mode first. Not sent, still refused with nothing sent (row `cursor.config`):
-  mode, axis, source and the Y setters. Every cursor read stays behind the `:CURSor?` gate and `:CURSor:MITem?` is never sent.
+  positions only if the mode accepts them; with cursors already ON it reads the mode first. Not sent in that run: mode, axis, source and the
+  Y setters. They were set at 15:20 ("The 2026-12-09 probe sweep"), and `sds_cursors` now sends each only where it was seen: mode and
+  axis (MEASure only with measurement OFF); source 1 in `MANual,XY` and TRACk; source 2 in TRACk; Y in `MANual,XY`; X in `MANual,X`
+  and `MANual,XY`, and X1 only in TRACk. Every cursor value read stays behind the `:CURSor?` gate and `:CURSor:MITem?` is never sent.
 
 - **Trigger, math and decode setters, 13:38:32-13:38:34 (one unit; sent through the driver's own `trigger_config`, `math_config` and `decode_config` with
   `allow_unverified`, so the command spellings are the driver's for those fields, not quoted wire lines; each step was read back with an empty error queue, unit alive).**
   Pulse trigger: `source` C1 then C2, `tlower` 1.8e-4 (read back 0.00018, limit INNer, tupper 0.00024). Slope trigger: `source` C2 then C1. UART trigger: `ttype` TX then RX.
   Math F1 switched ON, operation ADD: `source1` C2 then C1. Decode ON with bus 1 ON: list view D1 then OFF (log lines 336-373). Marked: `trigger.pulse` `source` and
-  `tlower`, `trigger.slope` `source` (C3 and C4 by extension), `trigger.uart` `ttype` (the whole enum RX|TX), `function` `source1` (index rule: function 1 only; the tool also
-  refuses it under any operation but ADD and FFT, see the 13:57 entry), `decode.list_view` (D1 and OFF; D2 refused; allowed only with decode and bus 1 on). `tlower` was observed
+  `tlower`, `trigger.slope` `source` (C3 and C4 by extension), `trigger.uart` `ttype` (the whole enum RX|TX), `function` `source1` (function 1 at the time; F2-F4 were added at 15:31,
+  under ADD only; on F1 the tool refuses it under any operation but ADD and FFT, see the 13:57 entry), `decode.list_view` (D1 and OFF; D2 was added at 15:40:40; allowed only with decode and bus 1 on). `tlower` was observed
   under limit INNer here, under GREATerthan at 13:57 and under OUTer at 15:22:06 with the upper limit set first (below). The list view is also allowed after this call's own `:DEC ON` and `:DEC:BUS1 ON` (stated extension).
-  Not sent: pulse and slope sources C3/C4, `source2` of a function, functions 2-4, a list view D2.
+  Not sent in that run: pulse and slope sources C3/C4, `source2` of a function, functions 2-4, a list view D2.
 - **Math, 13:27:17 and 13:27:37 (through the tool).** `operation` FFT sent while F1 was OFF was accepted and read back ADD (ignored): `sds_math` now refuses settings while the
   function is off, before sending. With F1 ON, FFT was applied (13:27:37), but the read-back then sent `:FUNCtion1:INVert?`, which got no reply and `-200` with the unit alive
-  (clock, FFT trace and touch fine, health check clean at 13:29:46); the driver then latched a probable hang (the old rule; today it would be `NotApplicableNow`, nothing latched). `sds_math` no longer reads invert, position, scale and
-  source2 under FFT (the guide gives the last three for arithmetic and algebra operations; TODO-VERIFY, only INVert was observed). Operation ADD set again with F1 ON (13:29:48) was applied.
+  (clock, FFT trace and touch fine, health check clean at 13:29:46); the driver then latched a probable hang (the old rule; today it would be `NotApplicableNow`, nothing latched). `sds_math` does not read invert
+  under FFT. Position, scale and source2 were left unread too until the 15:25-15:32 sweep saw them answer under every operation tried; they are read again with the function on. Operation ADD set again with F1 ON (13:29:48) was applied.
   (The 13:27:37 call itself ended in the old probable-hang error; that FFT was applied is known from the owner's screen. FFT then ADD through the tool, each read back: 13:57:06-07, below.)
 - **Round 35 evidence, 13:57:01-13:57:07 (probe log; one unit; single-command probes of three open points).** (1) Measurement ON, mode ADVanced, **statistics OFF**
   (`:MEAS:ADV:STATistics?` OFF): `:MEAS:ADV:P3:TYPE PKPK`, `:P3:SOUR1 C2` and `:P3 ON` each read back, `:P3:VAL?` answered `3.56042E+00`, then `:P3 OFF`; the unit alive.
@@ -621,16 +630,14 @@ allows only what was observed and refuses the rest as unverified (named in each 
   arrive in one call `tupper` is written first; `tlower` is read back and the result says so if it was not applied; the row `trigger.pulse.tlower.outer` was removed on 2026-12-09 after the 15:22:06 observation); under LESSthan (never sent) and
   when a different trigger type is selected in the same call without `limit` (the limit cannot be read first) it refuses as `trigger.pulse.tlower.other_limit`. (3) Math F1
   ON, operation **FFT**: `:FUNCtion1:SOURce1?` answered `C1`; `:FUNCtion1:SOURce1 C2` read back `C2`, then `C1` was set; `:FUNCtion1:LABel?` answered `OFF`;
-  `:FUNCtion1:LABel:TEXT?` answered `"F1"`; then operation ADD (read back ADD) and F1 OFF. Consequences in `sds_math`: the read sends, per operation IN FORCE (read first, function
-  on or off alike): under **ADD** the generic fields (invert, label, label text, position, scale, source1, source2: all answered, many times); under **FFT** with the function
-  on, operation, source1, label, label text and the fft_* fields, and nothing else (invert got no reply and -200 at 13:27:37; position, scale and source2 were never asked
-  under FFT and are listed in `not_read`, TODO-VERIFY); under FFT with the function OFF only the operation (nothing was observed under FFT with it off: the choice is
-  deliberately stricter than the evidence needs; every `sds_math` call sends `:FUNC1:OPER?` first to know the operation, and that query with F1 OFF under FFT or FILTer was never
-  observed, TODO-VERIFY: every earlier run set ADD before switching F1 off); under **FILTer** the operation and the filter_* fields (the generic set was never read under it); under any other operation only the
-  operation. `source1` is allowed when the operation in force (read just before) is ADD or FFT, on function 1 with the function on; a call that changes the operation and
-  `source1` together applies the operation first, re-reads it and judges `source1` on that (and refuses before sending if the requested operation is neither). The `operation`
-  setter is narrowed to the values that were ever set: ADD, FFT (13:57:06-07 and 13:29:48) and FILTer (stage 4b, 2026-12-07 16:00:05, set and read back with F1 ON); the other 19
-  values are refused as `math.operation.other_values` before anything is sent. Allowed by extension and never sent: `source1` C3 and C4, `tlower` values other than 1.8e-4,
+  `:FUNCtion1:LABel:TEXT?` answered `"F1"`; then operation ADD (read back ADD) and F1 OFF. What `sds_math` reads today (widened by the 15:25-15:32 sweep, "Math" below) follows
+  the operation IN FORCE: with the function on, under any operation, the generic fields (label, label text, position, scale, source1, source2), `invert` only under ADD,
+  SUBTract, MULTiply and DIVision, and the fields of the operation in force where they were read (FILTer's `filter_hfrequency` only under BPASs and BREJect; on F2-F4 only the FFT and
+  filter fields); with the function off, the generic fields under ADD and otherwise only the operation. Every `sds_math` call sends `:FUNC<n>:OPER?` first to know the operation,
+  and that query with a function OFF under FFT or FILTer is not recorded as observed (TODO-VERIFY). `source1` is allowed with the function on when the operation in force is ADD or
+  FFT on function 1, ADD on functions 2-4; a call that changes the operation and `source1` together applies the operation first, re-reads it and judges `source1` on that (and refuses
+  before sending if the requested operation does not allow it). The `operation` setter was narrowed at that time to ADD, FFT (13:57:06-07 and 13:29:48) and FILTer (stage 4b,
+  2026-12-07 16:00:05, set and read back with F1 ON); all 22 values were set later the same day and are all allowed. Allowed by extension and not sent at that time: `source1` C3 and C4, `tlower` values other than 1.8e-4,
   1.5E-04 (numeric), advanced items 1, 2 and 5-12 as setters and their values (numeric item number), history frames other than 1, 24 and 48, cursor X positions other than
   -2e-4 and 3e-4, UART thresholds other than 1.65 V on bus 1.
 
@@ -680,7 +687,6 @@ allows only what was observed and refuses the rest as unverified (named in each 
 - Whether the scope locks its front panel during transfers.
 - Measurement values with signals other than the ones tried: with open inputs only zeros were seen on 2026-12-07; on 2026-12-09 a 1 kHz square wave read 1000.0002 Hz and a duty of 49.999 %.
 - Why timebase writes are sometimes ignored (settling after autoset is the only hint).
-- Open (round 34, present before the cursor change): the raw write path passes any argument to `:TRIGger:EDGE:HOLDoff`, so it can send `:TRIG:EDGE:HOLD EVENts`, which was never sent on the edge trigger.
 - Open (round 34): prefixed forms such as `C1:CURS:MIT?` are not recognised by the cursor matcher; they are reachable only from library `Scope.query` (the raw path refuses them, no typed method builds them).
 
 ## Exercised only offline
@@ -739,26 +745,25 @@ did no harm).
   back 2e-09; on SLOPe with INNer, `tlower` 1e-6 read back 2e-09 while `tupper` 2e-6 took. The tools report the
   read-back and a note when it differs from the request.
 - Setters verified live (before the hang): PULSe polarity, limit, tupper, level, coupling, nreject; SLOPe slope,
-  limit, tupper, tlower, hlevel, llevel. Everything else is listed as unverified in docs/surface-status.md.
+  limit, tupper, tlower, hlevel, llevel. More were verified in later runs (sections below); the current status of every
+  setter is docs/surface-status.md.
 - **The edge trigger level is clamped by the unit (observed once, 2026-12-09):** with CH1 at 1 V/div, 0 V offset and a probe factor of 10, in NORMal mode,
   a level of 5.0 V read back 4.1 V (11:01:09); 1.5 V read back 1.5 V. The tool returns the read-back, so the result shows the clamp; the rule behind 4.1 V was not
   investigated.
 
 ## Implemented from the guide, not yet verified on hardware (status table: docs/surface-status.md)
 
-Everything below is refused by the tools until it has been sent live once (accepted, read back, health check):
-the setters of every spec-driven group except the verified fields; decode on/off, protocol and
-settings; math on/off and settings; measurement setup and advanced items and statistics beyond what "Verified live on 2026-12-09" lists; search, mask test, history,
-digital, counter and DVM settings beyond it; cursor mode, axis, sources and Y positions; references; mask creation; storage (internal setup slots, local
-waveform files); `:SYSTem:DATE` and `:SYSTem:TIME` (assumed `YYYYMMDD` and `HHMMSS`, the shapes of the replies;
-the guide's text for TIME says 8 digits); the generator (`C1:BSWV`, `C1:OUTP`). Value and result queries beyond those in "Verified live on 2026-12-09" are
-gated and were not sent at all: advanced measurement values of other items, types and statistics,
-the list view and other protocols' decode results, cursor values in any mode other than `MANual,X` (in that mode MODE, SOURce1, X1, X2, XDELta and
-IXDelta were read with cursors ON on 2026-12-09, one unit: see "The hang"; `MITem?` is never sent by any tool, in any cursor state, it hung
-the unit every time it was sent: four single sends, three with cursors off and one with cursors on, plus the 2026-12-07 sequence;
-`SOURce2?` is never sent either). TODO-VERIFY: every other cursor mode (the state read sends nothing more there); the driver's `:CURSor?` read before each cursor value query is the protection, and an
-unverified tool refuses until one has been verified live. The reply shapes of the unobserved queries are unknown; the fake invents plausible ones
-(marked assumed in tests/fake_scope.py).
+Anything unverified is refused by the tools until it has been sent live once (accepted, read back, health check). The list is
+the `unverified` rows of docs/surface-status.md, which is generated from the code. The `withheld` and `known-hang` rows there
+are different: they are never to be sent, by any tool, raw path or live test. Later sections of this file record what was
+verified since this section was first written. Among what is still unverified: the digital channel on/off and
+settings; reference settings and saving into a reference; internal storage (setup slots, local waveform files); clearing the
+sweeps; the generator (`C1:BSWV`, `C1:OUTP`); advanced-measurement `source2`; and the states named by the `.other_*` rows.
+Cursor values were read with cursors ON in `MANual,X` first and in all five modes on 2026-12-09 at 15:20 (see "The 2026-12-09
+probe sweep"). `MITem?` is never sent by any tool, in any cursor state: it hung the unit every time it was sent (four single
+sends, three with cursors off and one with cursors on, plus the 2026-12-07 sequence). `SOURce2?` is not sent in the MANual
+modes. TODO-VERIFY: a cursor mode other than the five (the state read sends nothing more there). The reply shapes of the
+queries never observed are unknown; the fake invents plausible ones (marked assumed in tests/fake_scope.py).
 Self-calibration: see "Self-calibration (observed)" below.
 
 ### Outcome of the second event (observed)
@@ -832,7 +837,7 @@ were not written.
 With the feature switched on first, then its mode, then its settings (restored in reverse order): DVM alarm, auto-range and hold; measure gate (on) and its
 GA/GB window; mask-test buzzer, SOF and the invert display option; search mode (SLOPe, PULSe, INTerval, RUNT read back) and the slope/pulse/interval/runt
 settings; decode on, bus 1 on, protocol UART, format HEX and the UART settings: accepted and read back. Still not accepted with the feature on:
-`:MTESt:FUNCtion:COF ON` (rejected `-200`), `:MTESt:FUNCtion:FTH ON` (ignored), and the search PULSe and RUNT polarity (read back unchanged).
+`:MTESt:FUNCtion:COF ON` (rejected `-200`), `:MTESt:FUNCtion:FTH ON` (ignored), and the search PULSe and RUNT polarity (read back unchanged; on 2026-12-09 15:32 these two were found to read back inverted and are now verified, "The 2026-12-09 probe sweep").
 **Side effect:** switching decode and bus 1 on and the protocol to UART rewrote the decode thresholds of bus 1 from 0.2 V to 0.041 V (UART RX/TX and
 IIC SCL/SDA read 0.041 V afterwards), and restoring the protocol and switching decode off did not undo it; the stage stopped at its end-of-stage
 re-read with that as LEFT CHANGED. The threshold steps of the plan were skipped (the values had changed since the plan).
@@ -856,7 +861,8 @@ With the feature on, in the matching mode and with the source channel on, on an 
   mask (or a signal) first. (Cursor values, the UART decode result, `:SEARch:EVENt?` and the mask counts were sent in later runs: see "The hang" and
   "Verified live on 2026-12-09".)
 - Setters accepted but ignored even with the feature on: `:MTESt:FUNCtion:FTH ON`, `:MTESt:OPERate ON`, the search PULSe and RUNT polarity; rejected with `-200`: `:MTESt:FUNCtion:COF ON`.
-  These need a signal or a precondition not known yet.
+  These needed a signal or a precondition not known then. Later, on 2026-12-09, `:MTESt:OPERate ON` applied with a mask made (12:55), and the search polarities were found to read back inverted (15:32);
+  `FTH` and `COF` are still not verified.
 - FFT stage (F1 on, operation FFT, 14 fields, FILTer, back): no slowdown, health checks 4-16 ms.
 
 ### Recall factory default as the baseline (measured on hardware)
@@ -874,7 +880,7 @@ The filter HF/LF frequency queries and `fft_unit` were not sent. No rejection, n
 ### Correction: search settings (round 12)
 
 The feature-on stage verified the search mode and the settings of the SLOPe, PULSe, INTerval and RUNT groups **except the two slope settings (`search.slope.slope` and
-`search.interval.slope`), which were skipped by the runner as changed since the plan and never sent**, and except the pulse and runt polarity (ignored). Values read
+`search.interval.slope`), which were skipped by the runner as changed since the plan and never sent**, and except the pulse and runt polarity (ignored). All four were set on 2026-12-09 at 15:32 and are verified (they read back inverted). Values read
 while search is off may not be the ones in force: a search slope read RISing with search off and FALLing with search on, so the tools do not read the mode
 settings while search is off. Several verifications are same-value-only; the status table lists them as `verified_same_value`.
 
@@ -957,7 +963,7 @@ trigger-mode calls went through the typed driver methods.
 - Distinct strings seen: `Auto`, `Stop`, `Ready`, `Arm`, `FStop`. `Trig'd` and `Roll` (in the guide) were not seen: with no signal nothing triggered, and no roll
   timebase was tried. **Update 2026-12-09: `Trig'd` has now been seen**, for the first time, with a real signal (a probe on the 1 kHz probe-compensation
   output, AUTO, 200 us/div): the first read of it was 10:59:33, and a running unit with a signal read `Trig'd` on the status calls and the trigger waits that day (the driver's own acquisition check gave the
-  verdict "unknown" with the counter flat at 48 on those runs). `Roll` was still not seen.
+  verdict "unknown" with the counter flat at 48 on those runs). `Roll` had not been seen then; it was seen later that day, in ROLL mode.
 - `Arm` and `Ready` can be one-read transients. `Arm` was the first read after a run in NORMal, after `single()` and after a forced trigger; `Ready` was the first
   read after a run in AUTO, before `Auto` took over. In the same session `Arm` was also the status in proof-of-life reads taken moments after a run in
   AUTO (during the offset sweeps). A single status read right after an action therefore does not identify the settled state.
@@ -1005,7 +1011,7 @@ calibration equalled those measured before the move (docs/function-check/part-a-
 - **Duration: about 6 minutes or less, one observation.** Two readings from two clocks, so no difference is quoted: the command went out at 20:11:47 by the
   runner's (host) clock; the owner's observations were a progress percentage on screen (9 % at about 20:12:30) and "Self Cal finished" with relay clicks "by about
   20:17:30", an approximate reading of their own clock, not a timing. The earliest finish is not known. The 900 s quiet period is conservative against this one
-  observation. The driver's 300 s minimum quiet period (`quiet_s`) is shorter than this one observed duration; this text promises no change to it.
+  observation. The driver's 300 s minimum quiet period (`quiet_s`) is probably shorter than this one observed duration; this text promises no change to it.
 - The dialog text read "touch screen or press any key to exit". At the end of the quiet period (about 15 minutes after the command) it was still on screen,
   no `Remote` text was shown, and one touch cleared it. So `*IDN?`, the error queue and the remote-lock read were answered with the dialog still up, and in this
   run the front panel was not locked (compare "Remote lock (observed)": the lock seen after the first run was on before it).
@@ -1095,10 +1101,10 @@ Scope of the finding: one unit, one firmware, one signal (a probe on the 1 kHz p
   exit status 130 about 0.5 s after the signal; MCP server SIGTERM -> 143 after about 0.45 s; CLI SIGINT -> 130 and CLI SIGTERM -> 143 within about 0.01 s. The next session synced by
   the `*ESE` route with an empty error queue, the leftover record showed the interrupted sessions and the `:WAV:` pointers left, the next fetch restored the pointers, and a
   run then read `Arm` (12:08:21) and the liveness check a moment later read `Trig'd` (12:08:22).
-- **What the driver does about it.** No driver path sends a waveform command, or the pointer restore, to an acquisition that does not read stopped at that moment, and none sends
-  a run unless the unit reads stopped right before it (a restart inside the window between a status read and the command after it is not caught, below): the status and trigger mode are read first, a running AUTO or NORMal acquisition is stopped, the stop is confirmed by a status read, the fetch is made (any page
+- **What the driver does about it.** No driver path sends a waveform command, or the pointer restore, to an acquisition that does not read stopped at that moment, and no waveform
+  path sends a run unless the unit reads stopped right before it (the history read does not check that: docs/safety.md, "Acquisition liveness"; a restart inside the window between a status read and the command after it is not caught, below): the status and trigger mode are read first, a running AUTO or NORMal acquisition is stopped, the stop is confirmed by a status read, the fetch is made (any page
   count) and the acquisition is set running again, and every other running state is refused before anything is sent (below). Whether that is enough rests on the finding above:
-  the driver's own stop, read and run inside one call was not tried on the unit (the fix is tested offline against a fake that models the finding, including the lock).
+  the driver's own stop, read and run inside one call was run on the unit later that day and the acquisition restarted each time (above); it is also tested offline against a fake that models the finding, including the lock.
 
 The driver now checks the one reading that showed it, with the following caution. `:ACQ:NUMACq?` read 9644 on a live unit in the mapping scan and
 `:HISTory:FRAMe?` read 9644 hours later: the counter may SATURATE at the history-frame capacity, so a healthy, long-running unit may read flat at a
@@ -1174,7 +1180,7 @@ sent, nothing stopped and no run. Then:
 - **What a fetch of a running acquisition costs:** the acquisition restarts (the counter and any averaging start over, and in NORMal trigger mode there is a blind window for the length
   of the read: 6 to 7 s for 4M points). Reading several times from one frozen record is `stop_first=true` plus an explicit `sds_control run` afterwards.
 - Limits of all this: it is derived from one unit, one firmware, one signal and one timebase, and from a fake that models the finding. The controls were separate calls; the driver's
-  own stop, read and run inside one session, milliseconds apart, was not tried on the unit. The fix itself was not run on the unit.
+  own stop, read and run inside one session, milliseconds apart, was run on the unit afterwards (12:37 and 13:27, "Reproduced cause" above).
 
 ## The 2026-12-09 probe sweep (five runs, 15:10 to 15:48, one unit)
 
@@ -1353,7 +1359,8 @@ not fire on another): IIC (START; 7-bit address 80 write vs 81), SPI (see above)
   LATChedge variants were not tried. The cause is open; the mechanism (fires on a matching value, not on another) works. The tool does not correct the value.
 - **SENT trigger did not fire** on a signal that decodes (LENGth 8, CRC correct): status `Ready` after 4 s and 6 s with source C1, threshold 1.65 and 1.2, and with source C2 (no signal).
   The SENT trigger has only `SOURce` and `THReshold` (`TRIG:SENT:CLOCk`, `TOLerance`, `FORMat`, `LENGth` and `CONDition` are undefined headers). Possible causes (untested): the trigger takes its
-  tick time from somewhere that was not set, or needs the pause pulse or another frame length. Open.
+  tick time from somewhere that was not set, or needs the pause pulse or another frame length. Open: that the SENT trigger ever fires stays unverified
+  (only its `SOURce` and `THReshold` setters are verified), and no condition for it can be set over SCPI.
 - **MIL-STD-1553 was not tried** (no frame could be generated with confidence: a 1 Mbit/s Manchester word at +-1 V); its result stays refused (`query.decode_result.other_protocol`). CAN FD and FlexRay were tried the next day (2026-12-10, see "The 2026-12-10 CAN FD and FlexRay results"). There is no Manchester trigger type in the driver (not tried).
 - **Not explained in the CAN row**: fields 2, 3, 4 and 8 of a record (read `0`, empty, `0` and `1`); the observer's guesses (remote-frame bit, extended-id bit, a CRC-ok flag) are not evidence and are not used.
 - **Not explained elsewhere**: the LIN `parity` column (above), the SENT `sync` field `0000`, the Manchester STARt and IBITs settings (`STARt 0` is not applied and reads 1; `STARt 2` gave `err,err,`; DSIZe 2 changed nothing).
@@ -1378,7 +1385,7 @@ described in "SPI data trigger" above. The driver sends nothing outside the stat
   The tool reads the limit mode right before and refuses a time field under any other limit than the one it was observed applied under (`trigger.time_limit.other_limit`).
 - Qualified sources: the edge source set equal to the qualifier source is accepted without error and ignored (`ESource C1` with `QSource C1` read back C3, as on 2026-12-09), while the qualifier source set equal to the edge source applied (`QSource C3` over `ESource C3` read back C3, and the hand restore `QSource C1` over `ESource C1` read back C1: two observations). The tool refuses the first before sending and allows the second. Setup/hold keeps both directions refused.
 - UART `TXTHreshold`: 5.0 applied (read back 5.00E+00, found 5.60E+00); 5.9 was accepted without error and read back 5.60E+00 (unchanged, the rx threshold stayed 1.65). The cause is not established; a value that reads back unchanged is reported as not applied.
-- Threshold storage: thresholds were stored in steps of about 1/60 V on the decode bus (0.41 V read back 0.417, 0.71 read 0.717, 0.11 read 0.117; found 0.410 could not be written back, every restore read 0.417); the trigger thresholds that were set (1.95, 0.3, 0.5 V) are whole steps. The driver compares a DECODE threshold read-back with a tolerance of one step only while every channel that is on reads 1 V/div, reports both values and does not name a cause; trigger thresholds compare exactly.
+- Threshold storage: thresholds were stored in steps of about 1/60 V on the decode bus (0.41 V read back 0.417, 0.71 read 0.717, 0.11 read 0.117; found 0.410 could not be written back, every restore read 0.417); the trigger thresholds that were set (1.95, 0.3, 0.5 V) are whole steps. The driver compares a DECODE threshold read-back with a tolerance of HALF a step (0.0083 V, plus a fixed 0.0005 V) only while every channel that is on reads 1 V/div, reports both values and does not name a cause; trigger thresholds compare exactly.
 - `QUALified` write order: after `ESource C3` the restore `ESource C1` was ignored (qualifier source C1); restored by writing `QSource C2`, `ESource C1`, `QSource C1`.
 
 ### Decode bus 2 (part 2; decode ON, bus 2 ON, bus 1 OFF)
@@ -1455,7 +1462,7 @@ Setup: search ON, mode INTerval (two calls: enabled, then mode). First read: lim
 - INNer and OUTer behave alike, with the stored pair in order: tlower written first below the stored tupper applied (`TLOWer 1.00E-05` over 9.00E-04 / 1.10E-03, then `TUPPer 2.00E-05`: both applied; the same under OUTer; also steps 34-35 and 37-38, `TLOWer 2.00E-09` then `TUPPer 3.00E-09`, which also shows a tupper 1E-9 above the stored tlower applied under INNer and OUTer); an up move written upper then lower applied (`TUPPer 1.10E-03` then `TLOWer 9.00E-04`); a `TUPPer 2.00E-05` written below the stored tlower 9.00E-04 was accepted without error and STORED as 9.01E-04 (just above the lower limit: +1E-6 here; one value, the rule at other values is not established), and a following `TLOWer 1.00E-05` applied while the tupper stayed at 9.01E-04; a `TLOWer 1.00E-05` written above the stored tupper 3.00E-09 (OUTer) was accepted without error and NOT applied.
 - LESSthan and GREATerthan: both limits independent, no ordering and no clamp (`TUPPer 5.00E-06` below tlower 1.00E-05 applied).
 - Search slope reads inverted in INTerval mode (already known; unrelated).
-- What the driver does (search INTerval only; the other search modes were not run this way and keep the old logic): with BOTH limits in the call under INNer or OUTer, the call's limit mode or search mode is written first, the pair stored for the mode then in force is read, and `tupper` goes first when it is above the stored `tlower`, otherwise `tlower` first and `tupper` only if `tlower` read back as asked, so no state has the upper limit at or below the lower one. This makes `mode` INTerval, `limit` INNer or OUTer and both limits work in one call. With ONE limit and a limit-mode, search-mode or switch-on change in the same call the call is refused before any write (the stored partner of the new mode cannot be read before the write); two calls work. A lone `tlower` under INNer or OUTer stays refused. Under LESSthan and GREATerthan no order is checked. The interval TRIGGER was not part of this run and is unchanged.
+- What the driver does (search INTerval only; the other search modes were not run this way and keep the old logic): with BOTH limits in the call under INNer or OUTer, the call's limit mode or search mode is written first, the pair stored for the mode then in force is read, and `tupper` goes first when it is above the stored `tlower`, otherwise `tlower` first and `tupper` only if `tlower` read back as asked, so no state has the upper limit at or below the lower one. This makes `mode` INTerval, `limit` INNer or OUTer and both limits work in one call. Under INNer or OUTer, with ONE limit and a limit-mode, search-mode or switch-on change in the same call the call is refused before any write (the stored partner of the new mode cannot be read before the write); two calls work. A call that changes the search mode or switches search on and gives a time limit without `limit` is refused too. A lone `tlower` under INNer or OUTer stays refused. Under LESSthan and GREATerthan no order is checked. The interval TRIGGER was not part of this run and is unchanged.
 - Never sent, so refused or unmodelled: a limit equal to the stored partner, a stored pair that is not in order under INNer or OUTer, a lone `TLOWer` below the stored tupper through the tool.
 
 ## The 2026-12-10 CAN FD and FlexRay results (one unit, 14:38-15:10 host time, nothing hung, error queue empty after every item)
@@ -1686,7 +1693,7 @@ Query `:DEC:BUS1:RES?`, decode on, bus 1 on, the acquisition STOPPED, a stopped 
 - Nine of ten cases end with `;` LF LF with ONE LF between rows; the populated CAN reply ends with ONE LF, the same as every row separator, so nothing in the reply tells its end from an internal LF. A LF LF never occurred before the end in the 360 saved replies of the first nine cases. LIN, Manchester and SENT (reported to end without `;`) were not tried over LAN in this run (the second run did: see "Second run" below; they end with a single LF).
 - A sentinel `*IDN?` sent right behind the result query, as a second write or in the same write, was answered AFTER the complete result, as the next bytes in the stream, in 20 of 20 trials in each of the 10 cases (200 of 200), with exactly one LF-terminated identity line and nothing else after the result part; the result part was byte-identical to the standalone reply every time. No error in the queue, no hang.
 - What the driver does with it: the sentinel path of "What the transport does with that" above, for exactly the pairs of the table. The reply is complete when the buffer ENDS with LF + the identity line of the session's own first `*IDN?` + LF. The result is everything before the identity line, kept with its own closing LF and then stripped, as the USB path strips. The query and the sentinel go out in one write (observed 10 of 10 per case). A reply with NO bytes before the identity line was never observed (the empty tables are a header line and LF LF) and is not accepted as complete.
-  The total wait is the call's timeout from the write: 30 s for `decode_result` over LAN (`DECODE_RESULT_LAN_TIMEOUT_S`; USB keeps its 10 s read timeout), because one bus 2 UART reply took 8104 ms to its first byte (complete and correct, cause not established; the only reply in 1360 over 0.6 s), which a 10 s deadline passes with 1.9 s to spare and 30 s with about 3.7 times that. A caller's shorter timeout is honoured and fails closed (below), never as a truncated result. The cap on the result is 32 KiB (`MAX_RESULT`): 3.5 times the largest reply seen (9226 bytes, I2S, 560 rows), more than the 20000 characters the tool can hand back, half of the 64 KiB text limit. Without the sentinel by the deadline, over the cap, or or when the peer closes or the read fails mid-reply, the LAN socket is CLOSED at once and `DecodeResultIncomplete` is raised (an interrupt closes the socket too and is re-raised as the interrupt) (a `ScopeError`, not a `TransportError`: not counted toward the MCP "not answering" latch; the message says the result query and the identity query went out, how many bytes had arrived and why it failed). NOTHING IS RE-ALIGNED after a failed result read: a late result is many rows (a row such as `#,;` reads as a block header, and the re-alignment reads only a handful of strays), so the stream cannot be shown to be in step again. The next MCP tool call opens a new connection through the normal connect path (lock, self-calibration gate, identity check, first-exchange wait); a library user opens a new session. A partial result is never returned as complete. This failure path was exercised only against the fake server; the live runs had no late or incomplete result apart from the one 8104 ms first byte, which completed.
+  The total wait is the call's timeout from the write: 30 s for `decode_result` over LAN (`DECODE_RESULT_LAN_TIMEOUT_S`; USB keeps its 10 s read timeout), because one bus 2 UART reply took 8104 ms to its first byte (complete and correct, cause not established; the only reply in 1360 over 0.6 s), which a 10 s deadline passes with 1.9 s to spare and 30 s with about 3.7 times that. A caller's shorter timeout is honoured and fails closed (below), never as a truncated result. The cap on the result is 32 KiB (`MAX_RESULT`): 3.5 times the largest reply seen (9226 bytes, I2S, 560 rows), more than the 20000 characters the tool can hand back, half of the 64 KiB text limit. Without the sentinel by the deadline, over the cap, or when the peer closes or the read fails mid-reply, the LAN socket is CLOSED at once and `DecodeResultIncomplete` is raised (an interrupt closes the socket too and is re-raised as the interrupt) (a `ScopeError`, not a `TransportError`: not counted toward the MCP "not answering" latch; the message says the result query and the identity query went out, how many bytes had arrived and why it failed). NOTHING IS RE-ALIGNED after a failed result read: a late result is many rows (a row such as `#,;` reads as a block header, and the re-alignment reads only a handful of strays), so the stream cannot be shown to be in step again. The next MCP tool call opens a new connection through the normal connect path (lock, self-calibration gate, identity check, first-exchange wait); a library user opens a new session. A partial result is never returned as complete. This failure path was exercised only against the fake server; the live runs had no late or incomplete result apart from the one 8104 ms first byte, which completed.
 - Enforced in the Scope right before the query (`Scope.query_lf_result` over LAN, so `allow_unverified` cannot widen it): the table, the number format the pair was read in (bus 1 UART ASCii, the other bus 1 protocols HEX; bus 2 HEX; the report text states the format only for the bus 2 UART, but the B1 batch files show it was set explicitly: 32 of the 36 batches set `"format": "HEX"` through `sds_decode`, the UART ones ASCii), bus 2 UART with parity NONE (set explicitly in the three bus 2 UART batches; the bus 1 UART batches set EVEN, which is not gated), for CAN the signal type CANH (set explicitly in the five CAN batches, dominant HIGH), decode on, the bus on, every source channel on, and the trigger status exactly `Stop`. The reads for that go out right before the query.
 - Not established, so refused over LAN with the result query not sent: bus 2 LIN, I2S, Manchester, SENT, CAN FD and FlexRay (not run) and MIL-STD-1553 (never read); a running acquisition and `FStop` (only `Stop` is accepted: see the second run's raw running read below, an observation only); CAN with the signal type CANL; a sentinel other than `*IDN?` (`*ESE?` was also observed, 40 of 40, and is not used). Not established but NOT refused: replies larger than 9.3 KB (the driver accepts up to the 32 KiB cap, and over it is the incomplete-result error above); CAN FD with bit-rate switching, FlexRay at 10 Mbit/s and a screen content that really differs between reads (not run). TODO-VERIFY: extend `DECODE_RESULT_LAN` only after a live run covers a pair.
 - STATED LIMIT: a result that ends with the identity line, or contains it followed by more bytes, cannot be told from the sentinel. No guard is added beyond requiring the sentinel to be the final bytes.

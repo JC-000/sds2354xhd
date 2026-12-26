@@ -85,7 +85,7 @@ CMDS: dict[str, tuple[str, str]] = {
     "storage.recall_setup": ("unverified", ":RECall:SETup INTernal,<n>"),
     "storage.save_waveform": ("unverified", ":SAVE:BINary/CSV/REFerence to the internal local path"),
     "system.set_clock": ("verified", ":SYSTem:DATE <YYYYMMDD> then :SYSTem:TIME <HHMMSS>: accepted, read back, health ok"),
-    "system.self_calibrate": ("verified", ":SYSTem:SELFCal (no argument, a set with no reply), once, every input open: accepted; the scope answered `*IDN?` again before 900 s (exact duration unknown), error queue empty, no setting changed. Only through sds_self_cal_start/finish"),
+    "system.self_calibrate": ("verified", ":SYSTem:SELFCal (no argument, a set with no reply), every input open: accepted; the scope answered `*IDN?` again after the 900 s quiet period, error queue empty, no setting changed; a second run (2026-12-08, healthy warm unit) was seen to finish in about 6 minutes or less (one observation). Only through sds_self_cal_start/finish"),
     "system.remote_state": ("verified", ":SYSTem:REMote? and :SYSTem:TOUCh? answer ON/OFF (REMote read ON while the panel was dead; TOUCh read ON)"),
     "system.remote_release": ("verified", ":SYSTem:REMote OFF, sent once while the lock read ON: accepted, read back OFF, error queue empty, panel and touch came back. Only through sds_release_panel"),
     "system.remote_on": ("withheld", ":SYSTem:REMote ON was never sent (it locks the panel); refused by every tool and raw path"),
@@ -97,7 +97,7 @@ CMDS: dict[str, tuple[str, str]] = {
     "wavegen.config": ("unverified", "C1:BSWV waveform, frequency, amplitude, offset"),
     "wavegen.output": ("unverified", "C1:OUTP ON|OFF (any state, including OFF); needs confirm_output_load to switch on"),
     # value / result queries: never sent to this unit yet (the matrix did not send them). Refused like setters.
-    "query.advanced_value": ("verified", ":MEASure:ADVanced:P<n>:VALue? answered a number in NR3 form (7.708E-04 on an open input) with measurement on, ADVanced mode, item on, source on; 2026-12-09 13:37 a number for each of the fifteen types on P3 and for FREQ on P4; a flat input (C1, type DUTY) answered `****`, returned as null with a note. Values were read on items 1-4 only; items 5-12 (and their :TYPE?, :SOUR1?, :SOUR2? state reads) are allowed by extension, never queried"),
+    "query.advanced_value": ("verified", ":MEASure:ADVanced:P<n>:VALue? answered a number in NR3 form (7.708E-04 on an open input) with measurement on, ADVanced mode, item on, source on; 2026-12-09 13:37 a number for each of the fifteen types on P3 and for FREQ on P4; a flat input (C1, type DUTY) answered `****`, returned as null with a note. Values were read on items 1-5 (item 5: the value and all six statistics, 2026-12-10 11:47); the values of items 6-12 are allowed by extension, never queried"),
     "query.advanced_value.other_type": ("unverified", "an item whose measurement type is none of PKPK, OVSP, MAX, MIN, AMPL, TOP, BASE, MEAN, RMS, FREQ, PER, RISE, FALL, PWID, NWID, DUTY (observed 2026-12-09: P3, P4 and P1/P2 at the panel): never queried"),
     "query.advanced_value.with_source2": ("unverified", "an item with a second source: never queried"),
     "query.advanced_statistics.when_off": ("unverified", ":MEASure:ADVanced:P<n>:STATistics? with statistics off, for anything but P1 MEAN with P1 ON and of type PKPK: never sent (P1 MEAN answered the text OFF with P1 PKPK, 2026-12-09 12:53, one observation)"),
@@ -155,6 +155,11 @@ NOTES: dict[tuple[str, str], str] = {
     ("trigger.slope", "tlower"): "accepted; clipped or ignored depending on limit mode and tupper",
 }
 
+# the known-hang rows of the status page (its legend says "see the note")
+NOTES[("trigger.pattern", "input")] = ("a set of 20 comma-separated X/L/H values was followed by USB write timeouts "
+                                       "(docs/protocol-notes.md, \"Second event\")")
+NOTES[("trigger.delay", "source")] = ("takes the same list as trigger.pattern input; never sent as a set, denied by analogy "
+                                      "(docs/protocol-notes.md, \"Second event\")")
 
 # Groups whose verification covers only some indices (decode bus 1, math F1): the same setting of bus 2 / F2-F4 was never sent.
 VERIFIED_INDEX: dict[str, set[int]] = {"decode.bus": {1}, "decode.uart": {1}, "function": {1}}
@@ -352,7 +357,7 @@ for _k in ['fft_hcenter', 'fft_mode', 'fft_points', 'fft_rlevel', 'fft_scale', '
     NOTES.setdefault(("function", _k), "verified with a same-value write only")
 NOTES[("function", "operation")] = "verified (FFT, FILTer, ADD) only while the function is ON: ignored while it is off"
 
-# 2026-12-09, one unit: `:TRIG:EDGE:HOLD TIME` and `:TRIG:EDGE:HOLD OFF` were each sent live, but the row stays UNVERIFIED: this
+# 2026-12-09, one unit: `:TRIG:EDGE:HOLD TIME` and `:TRIG:EDGE:HOLD OFF` were each sent live, but the row stayed UNVERIFIED until the 15:10:41 sweep below (which verifies all three values and replaces this note): this
 # table cannot limit a setter to some of its values, and EVENts was never sent on the edge trigger. sds_set_trigger has no table
 # gate and sends only TIME (with a hold-off time) and OFF (holdoff=0); sds_trigger_config refuses the setter.
 NOTES[("trigger.edge", "holdoff")] = ("NOT verified: TIME and OFF were each sent live (observed twice each, 2026-12-09) through sds_set_trigger "
@@ -401,8 +406,8 @@ ADV_SET_TYPES = ("PKPK", "MAX", "MIN", "AMPL", "TOP", "BASE", "MEAN", "RMS", "FR
 # Types a value or statistic may be read for: those 15, plus OVSP (P2, set at the panel, read 12:53). Nothing else was read.
 ADV_READ_TYPES = ADV_SET_TYPES + ("OVSP",)
 
-# The only math operations ever SET on this unit (ADD, FFT: 2026-12-09 13:57; FILTer: stage 4b, 2026-12-07 16:00). surface.math_config refuses the
-# other values through the math.operation.other_values row.
+# The math operations SET on this unit: all 22 of the guide (F1 by 2026-12-09 15:29:58, F2-F4 on 2026-12-10). surface.math_config refuses any
+# other value through the math.operation.other_values row.
 MATH_SET_OPERATIONS = ("ADD", "SUBTract", "MULTiply", "DIVision", "INTegrate", "DIFF", "FFT", "SQRT", "ERES", "AVERage", "ABSolute", "SIGN",
                        "IDENtity", "NEGation", "EXP", "TEN", "LN", "LOG", "INTErpolate", "MAXHold", "MINHold", "FILTer")  # all 22 were set
 
@@ -1003,7 +1008,7 @@ _DEC_BUS2 = ("; BUS 2 (one unit, 2026-12-10, decode ON, bus 2 ON, this protocol 
 _DEC_BUS2_SRC = "; the source was set to C3 (found C1) and written back, other channels that are on by extension (never sent)"
 _DEC_BUS2_THR = ("; thresholds were set to 0.5, 0.71, 0.433, 0.3 or 0.11 V with every channel that was on at 1 V/div and read back within one storage step of about 1/60 V (the stored "
                  "values of the found 0.41 V could not be written back: every restore read 0.417; the cause is not established). The tool compares a decode threshold read-back with "
-                 "that tolerance only while every channel that is on reads 1 V/div (read when a difference needs it), and reports both values")
+                 "a tolerance of half a step (0.0083 V, plus a fixed 0.0005 V) only while every channel that is on reads 1 V/div (read when a difference needs it), and reports both values")
 for _g, _keys in _DEC_BUS2_FIELDS.items():
     VERIFIED_INDEX[_g] = {1, 2}
     for _k in _keys:

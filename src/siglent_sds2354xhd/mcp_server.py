@@ -74,7 +74,8 @@ mcp = MCPServer(
         "with a responsive front panel, has also been seen (the tool message explains how to tell them apart); use "
         "sds_health_check afterwards. This firmware also ignores queries it "
         "does not recognise and each one costs a multi-second timeout. sds_autoset, sds_reset and "
-        "sds_recall_default replace the user's setup and need confirm=true: ask first. Tool results "
+        "sds_recall_default replace the user's setup and need confirm=true: ask first (sds_recall_setup is refused as "
+        "unverified today, whatever is confirmed). Tool results "
         "include read-back values; if they differ from what you asked for, the scope clipped or "
         "ignored the request. Tools only send settings that were verified on this unit; others answer "
         "\"unverified on this firmware\" and send nothing."
@@ -239,7 +240,7 @@ async def sds_health_check() -> dict[str, Any]:
     """Check that the scope's SCPI processor answers (`*IDN?` and the error queue).
     Use it after the owner has recovered a scope that stopped answering (see the message the failing tool gave): when
     it passes, the latch that made every other tool refuse is cleared (the latch
-    is per process). A busy scope is given 20 seconds before it is called hung. Also reports `acquiring` (see sds_status) and
+    is per process). A busy scope is given 20 seconds before it is called hung. Also reports
     `link` (the transport and how it was chosen, see sds_identify)."""
     def _check():
         global _unresponsive, _transport_failures
@@ -331,7 +332,7 @@ async def sds_trigger_status(
     wait_seconds: float = Field(default=0.0, ge=0, le=60, description="Wait up to this long for the state"),
     until: Literal["stopped", "triggered"] = "stopped",
 ) -> dict[str, Any]:
-    """Trigger status (Arm, Ready, Auto, Trig'd, Stop, Roll). With wait_seconds
+    """Trigger status (Arm, Ready, Auto, Trig'd, Stop, FStop, Roll). With wait_seconds
     it polls until the acquisition has stopped (as after a single) or triggered."""
     states = ("Stop", "FStop") if until == "stopped" else ("Trig'd", "Stop", "FStop")
 
@@ -569,7 +570,8 @@ async def sds_trigger_config(
     on that bus). X is always sent in upper case (lower case is normalised). A list of any other length is refused; a list or a string such as `10100101` is
     converted to the comma list and then judged. Only with the SPI type selected and DLENgth 8: the tool refuses before any write when the call gives a dlength other than 8, selects the SPI type without dlength 8, or (type already SPI, no dlength in the call) the unit reads DLENgth other than 8; it reads the type and DLENgth again just before the data, and a refusal at that point says what the call already sent. There is no read-back (`DATA?` gets no reply and no
     error): `applied` for `data` is null, and the value is not confirmed. A single value answered -200 and a number or hex string -224. The I2S trigger value was offset by one bit
-    from the decode's word and the SENT trigger did not fire on a signal that decodes: both open (docs/protocol-notes.md)."""
+    from the decode's word and the SENT trigger did not fire on a signal that decodes: both open. That the SENT trigger ever fires is
+    unverified (its condition cannot be set over SCPI); only its source and threshold settings are verified (docs/protocol-notes.md)."""
     return await _run(lambda s: s.trigger_config(type=type, settings=settings, frequency=frequency))
 
 
@@ -604,20 +606,20 @@ async def sds_decode(
     settings are sent, and the message lists what was already written. `decode_enabled=false` cannot be combined with a bus switch, protocol, format,
     settings or list view. The UART rx and tx thresholds of bus 1 were set live (2026-12-09, one unit): setting the rx threshold also changed the
     tx threshold there (both sources were C1), so check both. The event list view D1 and OFF were set live (2026-12-09 13:38:34) with decode
-    and bus 1 on and are allowed only in that state; D2 was set too (15:40:40, same state). Protocol selection: the eleven protocols of the
+    and bus 1 on and are allowed only in that state, in a call with `bus=1`; D2 was set too (15:40:40, same state). Protocol selection: the eleven protocols of the
     tool each read back equal on bus 1 (`MANchester` reads back `MANChester`; `A429` is not offered; `USB20` was accepted and not applied: refused).
     The per-protocol settings of bus 1 were each set to a new value and read back (2026-12-09 15:38-15:40), and so were those of bus 2 (2026-12-10, decode ON,
     bus 2 ON, that protocol selected on bus 2, bus 1 OFF; every protocol of the tool, all its fields except the CAN FD nominal baud, which stays bus 1 only; the number format only
     `BINary` and `HEX` on bus 2, UART parity only `NONE` and `ODD` on bus 2). Bus 2 itself: on, off and its protocol need decode ON (read after this call's own
     switches), not bus 1; the bus-2 protocol, format and settings also need bus 2 on. The bus 2 decode RESULT is read by `sds_decode_result` for UART HEX (parity NONE), IIC, SPI and CAN HEX only. Decode thresholds were seen stored
-    in steps of about 1/60 V (with every channel that was on at 1 V/div): a read-back up to one step from the value asked is reported with both values only while every channel that is on reads 1 V/div (cause not established); anything else compares exactly. UART baud
+    in steps of about 1/60 V (with every channel that was on at 1 V/div): a read-back within HALF a step of the value asked (0.0083 V, plus a fixed 0.0005 V) is reported with both values only while every channel that is on reads 1 V/div (cause not established); anything else compares exactly. UART baud
     takes `19200` or `9600` and stop `2` or `1` (the values set). Baud values need their unit token for CAN (`100kbps`, `50kbps`), FlexRay
-    (`10Mbps`, `5Mbps`) and CAN FD: a bare number answered -224. CAN FD data baud on bus 1 takes `5Mbps`, `10Mbps`, `2Mbps`, `500kbps`, `1Mbps`, `8Mbps` and the nominal baud (bus 1 only)
+    (`10Mbps`, `5Mbps`) and CAN FD: a bare number answered -224. CAN FD data baud on bus 1 takes `5Mbps`, `10Mbps`, `2Mbps`, `500kbps`, `1Mbps`, `8Mbps`; the nominal baud (bus 1 only) takes
     `100kbps`, `1Mbps`, `250kbps`, `50kbps`, `25kbps`, `10kbps` (each set and read back, 2026-12-09/10); the nominal `500kbps` answered -224 and is never sent; on bus 2 only `5Mbps` and `10Mbps` (data baud); LIN takes `19200` or `9600` (bus 1) and `19200bps` or `9600bps` (bus 2).
     Enum-like values that were not set (SPI cstype other than CS/NCS, I2S annotate RIGHt and avariant RJ, SENT format SSERial/ESERial) are refused. The decode thresholds read back
     in steps of about 1/60 V (0.41 reads back 4.17E-01). The decode RESULT is read by `sds_decode_result` (bus 1 and bus 2, the protocols and formats listed there). The CAN
-    `signal` setting (`CANH` = dominant level HIGH on the wire, the found value; `CANL` = dominant LOW) was set and read back on bus 1 (2026-12-09), with
-    decode and the bus on and CAN selected: with the wrong one the unit decodes a CAN frame as garbage of the same shape; RX, TX and differential
+    `signal` setting (`CANH` = dominant level HIGH on the wire, the found value; `CANL` = dominant LOW) was set and read back on bus 1 (2026-12-09) and
+    bus 2 (2026-12-10), with decode and the bus on and CAN selected: with the wrong one the unit decodes a CAN frame as garbage of the same shape; RX, TX and differential
     values answered -224 and are refused. The CAN trigger has no such setting."""
     return await _run(lambda s: s.decode_config(bus, enabled=enabled, protocol=protocol, format=format,
                                                 settings=settings, list_view=list_view,
@@ -688,8 +690,8 @@ _area_tool("sds_history", "history", ["history"],
            "(FORWards, BACKWards, PAUSe) works with history on and runs to the last or first frame within about 0.3 s, so the read-back may already be PAUSe. "
            "Frame and time: sds_history_frames.", True)
 _area_tool("sds_digital", "digital", ["digital"],
-           "Digital (MSO) channels: on/off and settings, read only while on. This unit has no logic probe, so only "
-           "configuration is meaningful.", True)
+           "Digital (MSO) channels: on/off and settings, read only while on. This unit has no logic probe. Every change "
+           "(on/off included) is refused as unverified; only reading works.", True)
 _area_tool("sds_system", "system", ["system"],
            "System settings: buzzer and screen saver. (Language, network, remote lock and clock source are never "
            "exposed.)", False)
@@ -699,12 +701,12 @@ _area_tool("sds_search", "search", ["search", "search.edge", "search.slope", "se
            "(`enabled=true` together with settings is allowed: search is read ON after the switch, then the mode is written and read back, and the mode's settings "
            "are sent only against the mode the unit then reports); a call that switches search OFF and gives a mode or mode settings is refused with nothing sent. "
            "The mode's time limits (tupper, tlower) were set under limit LESSthan (2026-12-09) and GREATerthan, INNer and OUTer (2026-12-10; the lower limit under INNer and OUTer only after the upper "
-           "limit): the upper limit goes first, and the lower limit under INNer or OUTer is refused unless `tupper` is in the same call and above it (the upper limit is then written alone, read back, and the lower limit sent only if it applied; judged before anything is written when the call or the unit's current "
-           "limit says so; a `mode` equal to the mode in force counts as no change; a call that really changes the mode or switches search on and has a time field that needs the limit or the stored partner limit under INNer/OUTer is refused with nothing sent: change the mode in one call, the time limits in the next). The stored partner limit is read before the first write too: a single `tupper` that is not above the stored `tlower` (the unit stores an upper limit written below the stored lower one just above it) "
+           "limit): the upper limit goes first (except a down move in search INTerval, below), and the lower limit under INNer or OUTer is refused unless `tupper` is in the same call and above it (the upper limit is then written alone, read back, and the lower limit sent only if it applied; judged before anything is written when the call or the unit's current "
+           "limit says so; a `mode` equal to the mode in force counts as no change; a call that really changes the mode or switches search on and has a time field that needs the limit or the stored partner limit under INNer/OUTer is refused with nothing sent: change the mode in one call, the time limits in the next). The stored partner limit is read before the first write too: under INNer or OUTer a single `tupper` that is not above the stored `tlower` (the unit stores an upper limit written below the stored lower one just above it) "
            "is refused with nothing written in every search mode, and for SLOPe, PULSe and RUNT also together with `tlower`: writing the lower limit first was never observed there, so lower the limits in steps that were (limit GREATerthan with `tlower`, then INNer or OUTer with `tupper`). "
            "SEARCH INTerval (2026-12-10 13:03; the unit keeps a separate lower/upper pair for each limit mode and writing the limit mode swaps it in; under INNer and OUTer a `tupper` written below the stored `tlower` was stored just above it (2.00E-05 over 9.00E-04 read back 9.01E-04, one value) and a `tlower` written above the stored `tupper` is not applied): "
            "with BOTH limits in the call the limit mode (or search mode) of the call is written first, the pair stored for the mode then in force is read, and `tupper` goes first when it is above the stored `tlower`, otherwise `tlower` goes first (and `tupper` only if `tlower` read back as asked), "
-           "so no state has the upper limit at or below the lower one: `mode` INTerval + `limit` INNer or OUTer + both limits works in one call. With ONE limit, a call that also changes the limit mode, the search mode or switches search on is refused before any write (the partner stored for the new mode "
+           "so no state has the upper limit at or below the lower one: `mode` INTerval + `limit` INNer or OUTer + both limits works in one call. Under INNer or OUTer, with ONE limit, a call that also changes the limit mode, the search mode or switches search on is refused before any write (the partner stored for the new mode "
            "cannot be known before it is written): two calls work, the mode or limit first. Under LESSthan and GREATerthan the two limits are independent (no order check). A lone `tlower` under INNer or OUTer stays refused. "
            "Limit takes all four values (the result reads the limit back); edge slope RISing and FALLing. "
            "Raising the lower level (`llevel`) above the upper one (SLOPe, RUNT) drags the upper level along (observed in SLOPe, 2026-12-10): the result says when the upper level moved without being written. "
@@ -782,8 +784,9 @@ async def sds_measure_advanced(
     item on/off, statistics on/off and reset, with measurement ON and mode ADVanced; the item setters were observed with statistics ON
     and also OFF (2026-12-09 13:57: TYPE, SOUR1 and ON each read back). Items 1, 2 and 5-12 (2026-12-10): type FREQ, source1 C2 and on/off were set and read back. By extension, never sent: source1 C3 and C4. The result reads the touched
     items' enable, type and source1 back; `source2` is read for items 1, 2 and 12 only (the only items it was ever queried on) and is null with a note for the others.
-    A reset only with statistics already on and not in the same call as a statistics switch. Other types (OVSP and ALL were only read),
-    source2, the style and any other state are refused as unverified with nothing sent.
+    A reset only with statistics already on and not in the same call as a statistics switch. Other types (OVSP and ALL are not offered),
+    source2 and any other state are refused as unverified with nothing sent; the style (M1 or M2, in `settings`) is sent only with
+    measurement OFF.
     `reach` gets to and from the state the item setters need (measurement ON, mode ADVanced), each step sent only in a state it was observed in
     (one unit, 2026-12-09 and 2026-12-10). It reads `:MEAS?` and `:MEAS:MODE?` first. `enter`: from OFF+SIMPle it sends `:MEASure ON`, reads `:MEAS?`
     (must be ON), sends `:MEASure:MODE ADVanced`, reads `:MEAS:MODE?` (must be ADVanced); from ON+SIMPle (a unit that ignored the mode step, or a
@@ -862,7 +865,8 @@ async def sds_reference(
     save_from: Literal["C1", "C2", "C3", "C4"] | None = Field(default=None, description="Save this channel (must be on) as the reference"),
 ) -> dict[str, Any]:
     """Reference waveforms A-D: read all four (no arguments) or change one (scale, position, label, or save a channel into it).
-    `label_text` is printable ASCII without ; ? ' or " (refused, nothing sent)."""
+    `label_text` is printable ASCII without ; ? ' or " (refused, nothing sent). Only reading works today: every change is
+    refused as unverified on this unit."""
     return await _run(lambda s: s.reference_config(ref, scale=scale, position=position, label=label,
                                                    label_text=label_text, save_from=save_from)
                       if ref else s.reference_state())
@@ -873,7 +877,7 @@ async def sds_mask_counts() -> dict[str, Any]:
     """Mask test pass/fail counts: `counts` is {fail, pass, total} as integers (the unit answers `FAIL,n,PASS,n,TOTAL,n`, observed
     with the mask test on, one unit, 2026-12-09) and `raw` the text; another shape comes back raw with a note. Refused unless mask
     test is on (with it off the unit answers the stale counts of the earlier run, 2026-12-09 15:08:07) and its source channel is on. Start and stop the test with sds_mask_test (`operate`,
-    verified only with the mask test already on); creating a mask is unverified."""
+    verified only with the mask test already on); creating a mask is sds_mask_create (one margin pair only, no read-back)."""
     return await _run(lambda s: s.mask_counts())
 
 
@@ -906,13 +910,13 @@ async def sds_history_frames(frame: int | None = Field(default=None, ge=1), time
 
 @mcp.tool(annotations=DESTRUCTIVE)
 async def sds_save_setup(slot: int = Field(ge=1, le=10), confirm: bool = False) -> dict[str, Any]:
-    """Save the current setup to internal slot 1-10, overwriting it. Needs confirm=true."""
+    """Save the current setup to internal slot 1-10, overwriting it. Needs confirm=true. Unverified on this unit: currently refused, nothing is sent."""
     return await _run(lambda s: s.save_setup(slot, confirm=confirm))
 
 
 @mcp.tool(annotations=DESTRUCTIVE)
 async def sds_recall_setup(slot: int = Field(ge=1, le=10), confirm: bool = False) -> dict[str, Any]:
-    """Replace the current setup with internal slot 1-10. Needs confirm=true."""
+    """Replace the current setup with internal slot 1-10. Needs confirm=true. Unverified on this unit: currently refused, nothing is sent."""
     return await _run(lambda s: s.recall_setup(slot, confirm=confirm))
 
 
@@ -920,7 +924,7 @@ async def sds_recall_setup(slot: int = Field(ge=1, le=10), confirm: bool = False
 async def sds_save_waveform(source: Literal["C1", "C2", "C3", "C4"], name: str,
                             format: Literal["bin", "csv", "ref"] = "bin", confirm: bool = False) -> dict[str, Any]:
     """Save a channel's waveform to the scope's internal storage as local/<name>.<format> (never USB or network
-    paths). May overwrite a file of that name: needs confirm=true. Use sds_waveform to get data to the host."""
+    paths). May overwrite a file of that name: needs confirm=true. Unverified on this unit: currently refused, nothing is sent. Use sds_waveform to get data to the host."""
     return await _run(lambda s: s.save_waveform(source, name, format, confirm=confirm))
 
 
@@ -958,9 +962,10 @@ async def sds_self_cal_start(confirm: bool = False, inputs_disconnected: bool = 
     and the probe compensation output are disconnected and the scope has been warm for at least 30 minutes. Refused unless every
     channel reads 1 MOhm, the error queue is empty, no calibration is recorded and the record can be written.
 
-    Observed on this unit (once, inputs open): the command was accepted with no reply and the scope answered again before 900 s
-    (the exact duration is unknown). `quiet_s` (default 900, minimum 300) is how long to leave the scope completely alone before
-    calling sds_self_cal_finish. The status query `:SYSTem:SELFCal?` is never sent, by any tool or raw path: it may start a second
+    Observed on this unit (inputs open): the command was accepted with no reply and the scope answered again after a 900 s quiet
+    period; one of the two runs, on a healthy warm unit, was seen to finish in about 6 minutes or less (one observation).
+    `quiet_s` (default 900, minimum 300; 300 s is probably shorter than a calibration takes) is how long to leave the scope
+    completely alone before calling sds_self_cal_finish. The status query `:SYSTem:SELFCal?` is never sent, by any tool or raw path: it may start a second
     calibration."""
     return await _run(lambda s: s.self_cal_start(confirm=confirm, inputs_disconnected=inputs_disconnected, quiet_s=quiet_s,
                                                  deadline_s=max(1800.0, quiet_s + 900.0)))
@@ -1003,7 +1008,7 @@ async def sds_self_cal_finish(clear: bool = False, owner_checked_screen: bool = 
 
 @mcp.tool(annotations=ACTION)
 async def sds_clear_sweeps() -> dict[str, Any]:
-    """Clear the accumulated sweeps (persistence, averaging) and restart the acquisition statistics."""
+    """Clear the accumulated sweeps (persistence, averaging) and restart the acquisition statistics. Unverified on this unit: currently refused, nothing is sent."""
     return await _run(lambda s: s.clear_sweeps())
 
 
@@ -1146,11 +1151,14 @@ async def sds_raw_query(
 
 @mcp.tool(annotations=DESTRUCTIVE)
 async def sds_raw_write(command: str = Field(description="One SCPI command, not a query, e.g. :TIM:SCAL 1e-6")) -> dict[str, Any]:
-    """Send one SCPI command that is not a query. Only measurement-configuration
-    subsystems are allowed (acquire, channel, timebase, trigger, display, DVM,
-    counter, measure, function, decode, digital, search, history, mask test,
-    waveform pointers (sent only while the unit reads Stop or FStop: the status is read first), buzzer); autoset, 50 ohm, reset, recall, save, system,
-    network, firmware and the legacy command dialect are refused. The error queue
+    """Send one SCPI command that is not a query. Only the setters on a short allow-list are
+    sent: *CLS; channel settings except impedance; acquisition type, memory depth, interpolation and sequence; timebase;
+    trigger mode, type, run, stop and the edge level, slope, coupling and hold-off; DVM and counter on/off and mode;
+    measurement on/off and the simple items; the waveform start, points and width pointers (sent only while the unit reads
+    Stop or FStop: the status is read first); the buzzer. Everything else is refused, among it the input impedance (50 ohm
+    goes only through sds_set_channel, with confirmation), every source selection,
+    display, math, decode, search, history, mask test, autoset, reset, recall, save, other system settings, network,
+    firmware and the legacy command dialect. The error queue
     is checked afterwards and any entry is reported as an error. Prefer the
     specific tools."""
     def act(s: Scope):

@@ -15,6 +15,9 @@ follow-up measurements were made on the warm unit, a repeat of the offset steps
 and a second self-calibration: see "Follow-ups on 2026-12-08". They cover only
 the offset-step slopes (at 2, 5 and 10 V/div), not the rest of part A.
 
+Note added 2026-12-26: what this record says the driver does or does not do (in the anomalies list too) describes the driver on the
+days of these runs. It has changed since: `docs/protocol-notes.md`, "Live check of the function-check fixes" and later sections.
+
 ## Method
 
 - Everything went through the typed driver methods, one operation at a time,

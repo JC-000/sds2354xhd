@@ -4,6 +4,10 @@
 > what this instrument answered. Descriptions and prose from the guide are intentionally omitted; see the guide
 > revision named below.
 
+**This is the record of the 2026-12-07 run.** Later findings differ from it: `:CURSor:MITem?` is the only known hanging query
+(the `:TRIGger:PATTern:INPut` setter was followed by USB write timeouts; `:CURSor:IXDelta?` got no reply and `-200` with the unit alive), the cursor value queries answer with cursors on, and many
+queries and setters not sent here have been since. Current state: ../surface-status.md, ../protocol-notes.md and ../safety.md.
+
 Source of truth for the command list: Siglent "SDS Series Digital Oscilloscope Programming Guide",
 revision **EN11G** (855 pp), fetched from
 `https://www.int.siglent.com/u_file/document/SDS5000X_ProgrammingGuide_EN11G.pdf`.

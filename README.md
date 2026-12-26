@@ -8,8 +8,9 @@ is no kernel USBTMC driver (and Linux).
 
 Status: alpha. A first live session on one unit exercised the transport, the sync, the
 read-only tools, BYTE and WORD waveforms up to 20 Mpts, a screenshot, the channel, timebase,
-acquisition and trigger setters, run control, DVM, counter, measure and autoset (everything
-restored afterwards); `*RST`, recall default and sequence mode were not tried. The tests run
+acquisition and trigger setters, run control, DVM, counter, measure, autoset, `*RST` and recall
+default; later sessions on the same unit covered more (which settings were verified:
+[docs/surface-status.md](docs/surface-status.md)). Sequence-mode frames were not tried. The tests run
 offline against a fake scope and a fake USB device that model what was measured. See
 [docs/protocol-notes.md](docs/protocol-notes.md), "Not yet verified on
 hardware".
@@ -32,9 +33,12 @@ is reported once and then left alone (a busy scope is given time first). See
 ## Install
 
 ```
-uv sync                  # driver, CLI, MCP SDK and tests
-uv sync --extra mcp      # the MCP server for a non-development install
+uv sync                        # driver, CLI, MCP SDK and tests
+uv sync --no-dev --extra mcp   # the MCP server for a non-development install
 ```
+
+A plain `uv run` installs the development group again: after the second line use `uv run --no-dev --extra mcp`, or the programs in
+`.venv/bin`.
 
 Linux needs a udev rule that lets your user open `0xf4ec:0x100c`.
 
@@ -47,7 +51,13 @@ uv run sds2354xhd status
 uv run sds2354xhd screenshot -o screen.png
 uv run sds2354xhd waveform C1 --points 20000 -o c1.csv
 uv run sds2354xhd raw ":TIM:SCAL?"
+uv run sds2354xhd errors          # pop the scope's error queue until it is empty
+uv run sds2354xhd release-panel   # give the front panel back if the remote lock is on
 ```
+
+`self-cal` and `self-cal-finish` run and close out a self-calibration (USB only; every input disconnected; read
+docs/safety.md first). `uv run sds2354xhd <command> --help` lists each command's options; `--serial`, `--transport`,
+`--host`, `--port` and `--timeout` go before the command.
 
 Output files go inside the data directory (`SDS2354XHD_DATA_DIR`, default a
 `sds2354xhd` directory under the system temp directory); other paths are refused,
@@ -80,13 +90,17 @@ re-registering anything. `sds_identify` (CLI `idn`) reports `transport` and `sel
 | `--transport lan` / `SDS2354XHD_TRANSPORT=lan` | discovery on the network only |
 | `--host NAME` (CLI) / `SDS2354XHD_HOST=NAME` (MCP server) | the LAN socket of that host only (a name or an address; `--port`, `SDS2354XHD_PORT`) |
 
+A port (`--port`, `SDS2354XHD_PORT`) applies to a named host and to the default name `SDS2354XHD.local`. It is ignored over USB
+and for a unit found by mDNS, whose announced port is used.
+
 A scope that is on USB but cannot be opened is an error, not a reason to try the network. A host together with `usb` is refused.
 
 **Discovery.** The scope announces itself by mDNS (Bonjour): service `_scpi-raw._tcp` (and `_lxi._tcp`), port 5025, host name
-`SDS2354XHD.local`, with the model and serial number in the TXT record. The driver browses `_scpi-raw._tcp` for at most 3 s and
+`SDS2354XHD.local`, with the model and serial number in the TXT record. The driver browses `_scpi-raw._tcp` for up to 3 s (waited for at most 5 s) and
 accepts only an SDS2354X HD (with the serial of `SDS2354XHD_SERIAL` / `--serial` if set); several without a serial are listed
 and none is picked. If none answers, `SDS2354XHD.local` is tried once through the system resolver. The MCP server remembers the
-address that worked and browses again only when it cannot connect there. mDNS stays on one network segment (across subnets,
+address that worked; after a failure to open the link there it drops it and browses again (in the same call if it could not
+connect or found something else there, otherwise on the next call). mDNS stays on one network segment (across subnets,
 name the host), and macOS may deny a program Local Network access (System Settings > Privacy & Security > Local Network), which
 shows as "nothing found".
 
@@ -97,7 +111,7 @@ The scope serves raw SCPI on TCP port 5025. It is a second way to carry the same
 
 ```
 uv run sds2354xhd --host 192.0.2.10 idn                # CLI (--port for another port; --timeout as usual)
-SDS2354XHD_HOST=192.0.2.10 sds2354xhd-mcp               # MCP server (SDS2354XHD_PORT for another port)
+SDS2354XHD_HOST=192.0.2.10 uv run sds2354xhd-mcp        # MCP server (SDS2354XHD_PORT for another port)
 ```
 
 ```python
@@ -150,6 +164,7 @@ with connect() as scope:
 | `SDS2354XHD_LOCK` | cross-process lock file (default `/tmp/sds2354xhd.lock`) |
 | `SDS2354XHD_DATA_DIR` | the only place captured data is written |
 | `SDS2354XHD_SYNC` | session sync method: `auto` (default), `ese` or `idn` (see docs/protocol-notes.md) |
+| `SDS2354XHD_DEBUG_REMOTE` | debugging: `1` (stderr) or a file path logs the remote lock at session open and close (docs/safety.md, "The remote lock") |
 
 ## Design notes
 
@@ -166,7 +181,7 @@ with connect() as scope:
   raises `InstrumentUnresponsive` and the object then refuses to send anything.
 - **No numpy.** The conversions are linear and the statistics are computed on
   the integer codes with C-level builtins and scaled analytically, so the
-  dependency list stays at pyusb and libusb-package. Waveform files are CSV or
+  dependency list stays at pyusb, libusb-package and zeroconf (the mDNS browse). Waveform files are CSV or
   `.npy` (written without numpy) plus a `<file>.json` sidecar.
 - First live session (see docs/protocol-notes.md, "Measured on hardware"): the sync default is
   the `*ESE` token (about 130 ms per session, 1 ms per command), the bulk-IN endpoint delivers
