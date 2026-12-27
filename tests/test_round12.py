@@ -61,23 +61,22 @@ def test_search_count_is_refused_outside_the_verified_mode():
     assert not any("COUN" in c for c in fake.commands()[n:])
 
 
-def test_history_frames_stops_a_running_acquisition_and_puts_it_back():
+def test_history_frames_refuses_a_running_acquisition_and_reads_a_stopped_one():
     fake, s = mk()
     fake.generic[(("HISTORY", ""),)] = "ON"
     assert fake.trigger_status == "Auto"
+    with pytest.raises(ScopeError, match="nothing was stopped or changed"):
+        s.history_frames()
+    assert fake.trigger_status == "Auto"
+    fake.trigger_status = "Stop"
     out = s.history_frames()
     assert out["frame"] == 1 and out["time"] == "07:48:09.253827"
-    assert ":TRIG:STOP" in fake.commands() and fake.commands().index(":TRIG:STOP") < fake.commands().index(":HISTory:FRAMe?")
-    assert fake.trigger_status == "Auto" and "running again" in out["acquisition"]
-    fake.write(":TRIG:STOP")
-    n = len(fake.commands())
-    s.history_frames()
-    assert ":TRIG:RUN" not in fake.commands()[n:]  # it was stopped when found: left stopped
+    assert ":TRIG:STOP" not in fake.commands() and ":TRIG:RUN" not in fake.commands()
 
 
 def test_history_time_reply_shape_is_validated_strictly():
     fake, s = mk()
-    fake.generic[(("HISTORY", ""),)] = "ON"
+    fake.write(":HISTory ON")
     orig = fake.respond
 
     def respond(cmd):
@@ -86,7 +85,7 @@ def test_history_time_reply_shape_is_validated_strictly():
     fake.respond = respond
     with pytest.raises(ScopeError, match="unexpected :HISTory:TIME\\? reply '12:34'"):
         s.history_frames()
-    assert fake.trigger_status == "Auto"  # the acquisition is put back even when the parse fails
+    assert fake.trigger_status == "Stop" and ":TRIG:RUN" not in fake.commands()  # history ON stopped it: left so
 
 
 # --------------------------------------------------------- 3. verified ids carry index / variant
@@ -151,13 +150,13 @@ def test_same_value_only_fields_have_their_own_status_and_a_first_use_caution():
 # ------------------------------------------------------------------------------------ round 13 lows
 def test_history_frames_sends_nothing_after_silence_not_even_run():
     fake, s = mk()
-    fake.generic[(("HISTORY", ""),)] = "ON"
+    fake.write(":HISTory ON")
     orig = fake.respond
     fake.respond = lambda c: None if c.startswith(":HISTory:FRAMe?") else orig(c)
     with pytest.raises(Exception) as ei:
         s.history_frames()
     assert "no reply" in str(ei.value).lower() or "not answering" in str(ei.value).lower() or ei.value.__class__.__name__ in ("NoReply", "InstrumentUnresponsive")
-    assert ":TRIG:STOP" in fake.commands() and ":TRIG:RUN" not in fake.commands()
+    assert ":TRIG:STOP" not in fake.commands() and ":TRIG:RUN" not in fake.commands()
 
 
 def test_decode_protocol_usb20_is_refused_unsent_and_the_others_are_sent():

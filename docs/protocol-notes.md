@@ -643,9 +643,10 @@ allows only what was observed and refuses the rest as unverified (named in each 
 
 ## Not yet verified on hardware
 
-- TODO-VERIFY (extras.py, `history_frames`): the driver's stop and run around a history read. With history ON every recorded status was
-  `Stop`, so history ON with the acquisition running was never observed and the branch was never run on the unit. Not known: whether
-  the unit can run with history ON at all, and what `:TRIG:RUN` does to the history switch.
+- History ON with the acquisition running was never observed. Observed 2026-12-26 (one unit, over LAN, through the MCP tools): `:TRIG:STAT?`
+  `Auto` with history off; after history ON `:TRIG:STAT?` `Stop`, `:TRIGger:MODE?` `AUTO`, history play `PAUSe`; after history OFF `Auto` again, error
+  queue empty. NOT tried: starting a run (panel or SCPI) while history is ON, so it is not known whether the unit can run with history ON. The
+  history read does not depend on it: it sends no stop and no run, and refuses unless the status reads Stop or FStop.
 - TODO-VERIFY, the leftover record (docs/safety.md): it sends nothing, but what it assumes about the unit was not observed. (a) What
   the next session's USB layer meets after a process is KILLED in the middle of a bulk-IN transfer, and that the session sync then
   succeeds (the stop entry and the session marker are only useful if the next session opens). (b) The vocabulary of `:TRIG:STAT?`: the stop entry is dropped only on `Auto`, `Arm`, `Ready`, `Trig'd` or `Roll` (the strings seen or
@@ -1105,7 +1106,7 @@ Scope of the finding: one unit, one firmware, one signal (a probe on the 1 kHz p
   the `*ESE` route with an empty error queue, the leftover record showed the interrupted sessions and the `:WAV:` pointers left, the next fetch restored the pointers, and a
   run then read `Arm` (12:08:21) and the liveness check a moment later read `Trig'd` (12:08:22).
 - **What the driver does about it.** No driver path sends a waveform command, or the pointer restore, to an acquisition that does not read stopped at that moment, and no waveform
-  path sends a run unless the unit reads stopped right before it (the history read follows the same rule: docs/safety.md, "Acquisition liveness"; a restart inside the window between a status read and the command after it is not caught, below): the status and trigger mode are read first, a running AUTO or NORMal acquisition is stopped, the stop is confirmed by a status read, the fetch is made (any page
+  path sends a run unless the unit reads stopped right before it (the history read sends no stop and no run: docs/safety.md, "Acquisition liveness"; a restart inside the window between a status read and the command after it is not caught, below): the status and trigger mode are read first, a running AUTO or NORMal acquisition is stopped, the stop is confirmed by a status read, the fetch is made (any page
   count) and the acquisition is set running again, and every other running state is refused before anything is sent (below). Whether that is enough rests on the finding above:
   the driver's own stop, read and run inside one call was run on the unit later that day and the acquisition restarted each time (above); it is also tested offline against a fake that models the finding, including the lock.
 

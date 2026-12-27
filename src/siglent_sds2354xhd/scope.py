@@ -1624,7 +1624,7 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
         status, data = _leftover.read(now)
         out: dict[str, Any] = {"record": status}
         if status == _leftover.ODD:
-            out["note"] = (_leftover.odd_text() + ". Until it is cleared a waveform read or a history read of a RUNNING "
+            out["note"] = (_leftover.odd_text() + ". Until it is cleared a waveform read of a RUNNING "
                            "acquisition is refused (the driver does not stop an acquisition it cannot record). To clear it: "
                            + _leftover.CLEAR_HOW + ".")
             if self._ese_unrecorded:
@@ -3026,7 +3026,7 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
         return wf
 
     def _autostop_state(self) -> tuple[str, str | None, str | None, str | None]:
-        """What is read before the driver stops an acquisition on its own initiative (waveform fetch, history read):
+        """What is read before the driver stops an acquisition on its own initiative (waveform fetch):
         (status, its `_status_class`, trigger mode if running, why not to go on). The last is None (stopped: read, no stop and no run;
         or running and stoppable: stop, read, run), "unknown" (a status the driver does not know: fail closed), "state" (running in a
         state a plain run would not bring back) or "sequence" (running with sequence mode on). The caller words the refusal."""
@@ -3044,8 +3044,7 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
             return status, kind, mode, "sequence"
         return status, kind, mode, None
 
-    def _require_stopped(self, before: str, *, after_stop: bool = False, raw: bool = False,
-                         nothing: str = "Nothing waveform-related was sent") -> None:
+    def _require_stopped(self, before: str, *, after_stop: bool = False, raw: bool = False) -> None:
         """Read `:TRIG:STAT?` and raise `WaveformStopLost` unless it positively reads Stop or FStop (anything else, an unknown word or an
         empty reply included, counts as not stopped). Called before every waveform command of a fetch: the status is asked here, not
         remembered. The residual window is the exchanges between this read and the command that follows (docs/safety.md)."""
@@ -3061,7 +3060,7 @@ class Scope(LivenessMixin, PanelMixin, SelfCalMixin, ExtrasMixin):
                 "does it is not known. Stop the acquisition first (the stop tool or the Run/Stop key), then send it.")
         elif after_stop:
             e = WaveformStopLost(
-                f"the stop did not take effect: after `:TRIG:STOP` the unit {what}. {nothing}, and no run was "
+                f"the stop did not take effect: after `:TRIG:STOP` the unit {what}. Nothing waveform-related was sent, and no run was "
                 "sent. Look at the screen; stop it (the Run/Stop key or stop) and try again.")
         else:
             e = WaveformStopLost(

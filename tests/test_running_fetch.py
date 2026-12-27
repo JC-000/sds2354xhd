@@ -247,11 +247,13 @@ def test_a_status_that_is_not_known_sends_nothing_waveform_and_no_run(word, stop
     fake.trigger_status = word
     fake.stop_ignored = stop_first  # (stop_first: the stop does nothing, the status stays unknown)
     n = len(fake.commands())
-    with pytest.raises(ScopeError, match="not a status the driver knows"):
+    with pytest.raises(ScopeError, match="not a status the driver knows") as info:
         s.fetch_waveform("C1", points=100, stop_first=stop_first)
     sent = fake.commands()[n:]
     assert not any(c.startswith(":WAV:") for c in sent) and ":TRIG:RUN" not in sent
     assert (":TRIG:STOP" in sent) == stop_first and lock_off(fake)
+    if not stop_first:  # refused on the first status read, by _autostop_state
+        assert "refused, nothing was sent" in str(info.value) and sent.count(":TRIG:STAT?") == 1
 
 
 # ------------------------------------------------------------------------------------------------ nothing is run after silence or an interrupt

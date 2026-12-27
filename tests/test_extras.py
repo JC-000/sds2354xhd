@@ -293,7 +293,7 @@ def test_mask_search_history_results_are_gated_on_their_feature():
     assert not fake.wedged and not any(k in " ".join(fake.commands()) for k in ("COUN?", "EVEN?", "FRAM?", "TIME?"))
     fake.state["MTESt"] = fake.state["SEARch"] = True
     assert s.mask_counts()["counts"] and s.search_results()["count"] == 3
-    fake.generic[(("HISTORY", ""),)] = "ON"
+    fake.write(":HISTory ON")
     assert s.history_frames()["frame"] == 1
     fake.state["CHANnel1:SWITch"] = False
     with pytest.raises(NotAllowed, match="not a channel"):
@@ -399,9 +399,10 @@ def test_wavegen_limits_confirmation_and_unverified_refusal():
 
 def test_history_time_spaces_are_stripped_and_search_event_is_separate():
     fake, s = mk(allow=True)
-    fake.generic[(("HISTORY", ""),)] = "ON"
+    fake.write(":HISTory ON")
     assert s.history_frames()["time"] == "07:48:09.253827"  # the unit answers with spaces after the colons
     fake.state["SEARch"] = True
+    fake.trigger_status = "Auto"  # history ON left it stopped; the refusal below needs a running acquisition
     assert "event" not in s.search_results() and s.search_results(include_event=True)["event"] == 1
     s2 = Scope(fake, sleep=lambda x: None)
     assert s2.search_results()["count"] == 3  # the count is verified on the unit: no live-test switch
@@ -409,13 +410,13 @@ def test_history_time_spaces_are_stripped_and_search_event_is_separate():
         s2.search_results(include_event=True)
 
 
-# ------------------------------------------------------------------------------ history: the stop / run bracket
+# ------------------------------------------------------------------------------ history: a read with no stop and no run
 @pytest.mark.parametrize("exc", [KeyboardInterrupt, SystemExit])
-@pytest.mark.parametrize("where", [":TRIG:STOP", ":HISTory:FRAMe?", ":HISTory:TIME?"])
+@pytest.mark.parametrize("where", [":HISTory:FRAMe?", ":HISTory:TIME?"])
 def test_nothing_is_sent_after_an_interrupt_in_the_history_read(exc, where):
-    """A Ctrl-C is not an Exception: a command may be in flight and its reply unread, so no `:TRIG:RUN` follows it."""
+    """A Ctrl-C is not an Exception: a command may be in flight and its reply unread, so nothing more is sent."""
     fake, s = mk(allow=True)
-    fake.generic[(("HISTORY", ""),)] = "ON"
+    fake.write(":HISTory ON")
     real = fake.write
     fired = []
 
@@ -428,18 +429,18 @@ def test_nothing_is_sent_after_an_interrupt_in_the_history_read(exc, where):
     fake.write = write
     with pytest.raises(exc) as info:
         s.history_frames()
-    assert fired and ":TRIG:STOP" in fake.commands()[:fired[0]] and fake.commands()[fired[0]:] == []
-    assert ":TRIG:RUN" not in fake.commands()
+    assert fired and fake.commands()[fired[0]:] == [] and s.out_of_step
+    assert ":TRIG:STOP" not in fake.commands() and ":TRIG:RUN" not in fake.commands()
     notes = " ".join(getattr(info.value, "__notes__", []))
-    assert "left STOPPED" in notes and "nothing more was sent" in notes
+    assert "nothing more was sent" in notes and "left STOPPED" not in notes
 
 
-def test_no_run_after_the_history_frame_write_whose_error_queue_read_gets_no_answer(monkeypatch):
-    """`_confirm` reports a missed error-queue reply as a ScopeError raised from the NoReply: silence, as in the waveform fetch."""
+def test_a_history_frame_write_whose_error_queue_read_gets_no_answer_reads_no_frame(monkeypatch):
+    """`_confirm` reports a missed error-queue reply as a ScopeError raised from the NoReply."""
     from siglent_sds2354xhd.errors import NoReply
 
     fake, s = mk(allow=True)
-    fake.generic[(("HISTORY", ""),)] = "ON"
+    fake.write(":HISTory ON")
     real = Scope._confirm
 
     def confirm(self, command):
@@ -454,11 +455,4 @@ def test_no_run_after_the_history_frame_write_whose_error_queue_read_gets_no_ans
     monkeypatch.setattr(Scope, "_confirm", confirm)
     with pytest.raises(ScopeError, match="did not answer the error-queue check"):
         s.history_frames(frame=1)
-    assert ":TRIG:STOP" in fake.commands() and ":TRIG:RUN" not in fake.commands()
-
-
-def test_the_history_read_still_sets_a_running_acquisition_running_again():
-    fake, s = mk(allow=True)
-    fake.generic[(("HISTORY", ""),)] = "ON"
-    out = s.history_frames()
-    assert fake.commands().count(":TRIG:STOP") == 1 and fake.commands().count(":TRIG:RUN") == 1 and "running again" in out["acquisition"]
+    assert not any(c in fake.commands() for c in (":HISTory:FRAMe?", ":TRIG:STOP", ":TRIG:RUN"))

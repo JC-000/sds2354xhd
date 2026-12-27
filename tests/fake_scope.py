@@ -671,6 +671,12 @@ class FakeScope(Transport):
             return self._data()
         if header_matches("WAVeform:BYTeorder", mnemonics) and not is_query and not self.byte_order_command:
             return self._undefined(command, is_query)
+        if header_matches("HISTory", mnemonics) and not is_query and args.strip().upper() in ("ON", "OFF"):
+            # observed (2026-12-26, one unit): a running AUTO scope read Stop after history ON and Auto after OFF
+            # not observed: OFF after a scope that was already stopped before ON; the fake answers Auto there too
+            on = args.strip().upper() == "ON"
+            if on != self._on("HISTory"):  # only a change of the switch moves the status
+                self.trigger_status = "Stop" if on else "Auto"  # (no return: the generic setter does the rest)
         if header_matches("MEASure", mnemonics) and not is_query and args.strip().upper() == "ON":
             self._meas_on_vt = self._vt  # (no return: the generic setter below does the rest)
         if header_matches("MEASure:SIMPle:ITEM", mnemonics) and not is_query:

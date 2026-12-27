@@ -33,15 +33,6 @@ def hook(fake, on_write):
     return real
 
 
-def garbled_time(fake) -> None:
-    """`:HISTory:TIME?` answers something the driver cannot parse: an ordinary ScopeError after the stop, not silence."""
-    def on_write(text):
-        if text == ":HISTory:TIME?":
-            fake.replies[-1] = b"garbage\n"
-
-    hook(fake, on_write)
-
-
 def notes_of(info) -> str:
     return " ".join(getattr(info.value, "__notes__", []))
 
@@ -109,7 +100,8 @@ def test_nothing_is_sent_after_an_interrupt_in_the_patient_wait_that_follows_a_m
     """The likeliest moment for a Ctrl-C: the scope went silent on a query and the driver is in its sentinel wait (2 s + 20 s on the real
     unit). The wait is `_alive_ese`; its `finally` used to write `*ESE <original>` after the interrupt."""
     fake, s = mk()
-    fake.generic[(("HISTORY", ""),)] = "ON"
+    if call == "history_frames":
+        fake.write(":HISTory ON")
     assert s.sync() == "ese"  # what every connect() does first
     silent_on = ":WAV:DATA?" if call == "fetch_waveform" else ":HISTory:FRAMe?"
     seen = {"hung": False, "mark": None}
@@ -131,7 +123,8 @@ def test_nothing_is_sent_after_an_interrupt_in_the_patient_wait_that_follows_a_m
             s.history_frames()
     assert seen["mark"] is not None and fake.commands()[seen["mark"]:] == []
     said = notes_of(info)
-    assert "nothing more was sent" in said and "left STOPPED" in said
+    assert "nothing more was sent" in said
+    assert ("left STOPPED" in said) == (call == "fetch_waveform")  # the history read stops nothing
     token = s._ese_recorded()["token"]  # (the hung scope did not take it: "may be left" is the honest word)
     assert f"`*ESE` may be left at the sync token {token} instead of 0" in said  # the note is truthful about the one thing left altered
     assert s._ese_recorded()["original"] == 0 and token in Scope._token_values() and s.out_of_step
@@ -244,23 +237,6 @@ def test_an_interrupt_landing_in_the_handler_of_an_ordinary_error_sends_nothing(
     assert fake.commands()[seen["mark"]:] == [] and "left STOPPED" in notes_of(info) and s.out_of_step
 
 
-def test_an_interrupt_in_the_classification_of_a_history_error_sends_nothing(monkeypatch):
-    fake, s = mk()
-    fake.generic[(("HISTORY", ""),)] = "ON"
-    s.sync()
-    garbled_time(fake)  # an ordinary ScopeError: unexpected reply
-    seen = {"mark": None}
-
-    def is_silence(exc):
-        seen["mark"] = len(fake.log)
-        raise KeyboardInterrupt()
-
-    monkeypatch.setattr(Scope, "_is_silence", staticmethod(is_silence))
-    with pytest.raises(KeyboardInterrupt) as info:
-        s.history_frames()
-    assert seen["mark"] is not None and fake.commands()[seen["mark"]:] == [] and "left STOPPED" in notes_of(info)
-
-
 def test_an_interrupt_in_the_restore_after_an_ordinary_error_ends_the_restore_and_keeps_the_error_as_context(monkeypatch):
     fake, s = mk()
     s.sync()
@@ -334,24 +310,6 @@ def test_a_run_that_fails_after_a_failed_stop_is_reported_on_the_error_and_shown
         s.fetch_waveform("C1", points=100, max_chunk=40, check_acquisition=False)
     assert "could not be set running again" in notes_of(info) and ":TRIG:RUN" in notes_of(info)
     assert "could not be set running again" in with_notes(info.value)  # what the CLI and the MCP server print
-
-
-def test_a_history_read_that_fails_and_whose_run_fails_reports_both():
-    fake, s = mk()
-    fake.generic[(("HISTORY", ""),)] = "ON"
-    s.sync()
-    garbled_time(fake)
-    real = fake.write
-
-    def write(cmd, timeout=None):
-        real(cmd, timeout)
-        if cmd == ":TRIG:RUN":
-            fake.push_error(-221, "Settings conflict")
-
-    fake.write = write
-    with pytest.raises(ScopeError, match="unexpected :HISTory:TIME") as info:
-        s.history_frames()
-    assert "could not be set running again" in notes_of(info)
 
 
 # ------------------------------------------------------------------------------ R19-3: measure

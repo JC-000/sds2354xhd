@@ -270,7 +270,7 @@ async def sds_status(channels: list[int] | None = None, check_acquisition: bool 
     3 s the first time and is reused for 15 s while nothing changes).
     `link` is the transport in use and how it was chosen (see sds_identify).
     `leftover` is what the driver knows earlier sessions left changed (a file next to the scope lock, not a query): `stopped_by_driver`
-    means the driver stopped the acquisition for a waveform read or a history read and never set it running again (an
+    means the driver stopped the acquisition for a waveform read (or, in a record left by an earlier version, a history read) and never set it running again (an
     interrupted or killed call): tell the user, and use sds_control run only if they want it running; nothing is restarted
     automatically. `previous_session` means an earlier session was killed or interrupted in mid-command (shown once).
     `wav_pointers_left` and `ese_left` mean a cut-off read or sync left the `:WAV:` readout pointers or `*ESE` changed: the next
@@ -901,14 +901,9 @@ async def sds_history_frames(frame: int | None = Field(default=None, ge=1), time
     """Current history frame (optionally select one; frames 1, 24 and 48 were set live on a unit with 48 frames, a frame the unit
     clips is reported in `notes`) and its acquisition timestamp (`time` HH:MM:SS.uuuuuu, `time_raw` as the unit sends it:
     `HH: MM: SS. uuuuuu`); refused unless history is on.
-    The queries were verified with the acquisition stopped. Already stopped (Stop, FStop): read and left stopped. Running in AUTO or
-    NORMal (sequence mode off): stopped first, the stop confirmed by a status read, and set running again only if the status reads
-    stopped right before the run (otherwise `warnings` says what it read; if the stop did not take, the call is an error and nothing
-    was read or run). Any other running state (armed SINGle, forced trigger, roll, sequence mode) and an unknown status are refused
-    before any stop. Never a run after a missed reply or a transport error: it is then left stopped and the error is returned (if it is
-    only the status read right before the run that fails, and the unit is not found hung, the data are returned and `warnings` says
-    that no run was sent). The stop is recorded on disk first; if that record is unreadable or cannot be written the call is refused
-    while the acquisition is running (sds_control stop first, or see `leftover` in sds_status)."""
+    The queries were verified with the acquisition stopped, and are sent only while `:TRIG:STAT?` reads Stop or FStop. This tool
+    never stops or starts the acquisition: a running or unknown status is refused, with what was read, and nothing is changed.
+    Switching history ON was seen to stop the acquisition by itself; otherwise use sds_control stop first."""
     return await _run(lambda s: s.history_frames(frame, timestamp))
 
 

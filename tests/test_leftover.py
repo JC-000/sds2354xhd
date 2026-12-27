@@ -252,25 +252,14 @@ def test_the_identity_is_stored_as_a_hash_never_as_text():
     assert s._idn_text.split(",")[2] not in raw and len(json.loads(raw)["stop"]["idn"]) == 16
 
 
-def test_the_history_read_records_its_stop_too():
+def test_the_history_read_writes_no_stop_record():
     fake, s = mk()
     fake.generic[(("HISTORY", ""),)] = "ON"
-    seen = {}
-
-    def on_write(text):
-        if text == ":TRIG:STOP":
-            seen["at_stop"] = on_disk(fake)
-        if text == ":HISTory:TIME?":
-            raise KeyboardInterrupt()
-
-    hook(fake, on_write)
-    with pytest.raises(KeyboardInterrupt):
-        s.history_frames()
-    assert seen["at_stop"][1]["stop"]["op"] == "a history read" and on_disk(fake)[1]["stop"]["op"] == "a history read"
-    fake2, s2 = mk()
-    os.unlink(path())
-    fake2.generic[(("HISTORY", ""),)] = "ON"
-    assert s2.history_frames()["frame"] == 1 and not os.path.exists(path())  # a read that completes leaves nothing
+    with pytest.raises(ScopeError, match="nothing was stopped or changed"):
+        s.history_frames()  # running
+    assert not os.path.exists(path())
+    fake.trigger_status = "Stop"
+    assert s.history_frames()["frame"] == 1 and not os.path.exists(path())
 
 
 # ============================================================================== an unreadable or unwritable record: the tiers
@@ -278,11 +267,9 @@ def test_with_an_unreadable_record_the_driver_does_not_stop_a_running_acquisitio
     fake, s = mk()
     fake.generic[(("HISTORY", ""),)] = "ON"
     put("garbage")
-    for call, instead in ((lambda: s.fetch_waveform("C1", points=100, max_chunk=40), "stop_first=true"),
-                          (s.history_frames, "sds_control stop")):
-        with pytest.raises(ScopeError, match="refused, nothing was stopped") as info:
-            call()
-        assert instead in str(info.value) and "clear_leftover" in str(info.value) and "UNKNOWN" in str(info.value)
+    with pytest.raises(ScopeError, match="refused, nothing was stopped") as info:
+        s.fetch_waveform("C1", points=100, max_chunk=40)
+    assert "stop_first=true" in str(info.value) and "clear_leftover" in str(info.value) and "UNKNOWN" in str(info.value)
     assert ":TRIG:STOP" not in fake.commands() and fake.trigger_status == "Auto" and open(path()).read() == "garbage"
     # everything that does not need the driver to stop the acquisition still works
     assert s.measure("C1", ["PKPK"], enable=True, check_acquisition=False)["values"]

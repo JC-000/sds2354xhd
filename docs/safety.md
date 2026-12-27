@@ -437,8 +437,7 @@ first, or wait for the single to complete). `stop_first` stops and leaves it sto
 settings, before `:WAV:PRE?`, before every `:WAV:DATA?` page and at the top of the restore; if it no longer reads stopped (the front panel or another client restarted it), the fetch is abandoned before that command: no further `:WAV:` command
 (the pointer restore included) and no run are sent, and the error says what was left. **The window that remains:** a key press between a status read and the command that follows it (the `:WAV:STAR`/`:WAV:POIN`
 writes of a later page and the data query: milliseconds), and a restart during the transfer of a page (up to about 1 s for a 1M-point page) until the next page's check (after the last page: until the restore's check), are not caught. The controls that stayed alive were separate calls
-(stop, fetch, run each a session of their own); the driver's own stop, read and run in one call, milliseconds apart, was then run on the unit on 2026-12-09 (a 20,000-point and a full-record fetch of a running acquisition in AUTO, and later one in NORMal: the acquisition restarted each time and the remote lock stayed off). The history read (`sds_history_frames`) sends no `:WAV:` command and was not part of the finding; it follows the same stop/run rule, from the same classification:
-Stop/FStop is read with no stop and no run; running in AUTO or NORMal with sequence mode off is stopped, the stop confirmed by a status read, read, and set running again only if a status read right before the run reads Stop/FStop (otherwise no run is sent, and the result, or the error, says what the status was); any other running state and an unknown or empty status are refused before any stop; after a stop that did not take, no history query and no run are sent and the call is an error; no run after silence or an interrupt. With history ON this unit reads `Stop` (2026-12-09), so the stop and run of this path were never run on the unit (TODO-VERIFY). The earlier refusal of a fetch within 5 s of a memory-depth change
+(stop, fetch, run each a session of their own); the driver's own stop, read and run in one call, milliseconds apart, was then run on the unit on 2026-12-09 (a 20,000-point and a full-record fetch of a running acquisition in AUTO, and later one in NORMal: the acquisition restarted each time and the remote lock stayed off). The history read (`sds_history_frames`) sends no `:WAV:` command and was not part of the finding. It never stops or starts the acquisition: after `:HISTory?` reads ON it reads `:TRIG:STAT?` once and sends the frame and time commands only if that reads Stop or FStop; a running, unknown or empty status is refused with what was read, and nothing is changed. The status is not read again between the history commands, so a restart at the panel in between is not caught. Observed 2026-12-26 (one unit, over LAN, through the MCP tools): status `Auto` with history off; history ON, `Stop` (trigger mode `AUTO`, history play `PAUSe`); history OFF, `Auto` again with an empty error queue. Starting a run, from the panel or by SCPI, with history ON was not tried. The earlier refusal of a fetch within 5 s of a memory-depth change
 is gone: its only reason was a suspicion that the running fetch explains better, and with no running fetch it guards nothing.
 
 ## The leftover record
@@ -449,7 +448,8 @@ memory. It holds six entries. Four are report only (`stop`, `session`, `previous
 because of them. Two (`ese`, `wav`) make the next sync or the next waveform read put an original back, under the rule below.
 
 - **`stop`: the driver stopped the acquisition and has not confirmed a run since.** Written BEFORE `:TRIG:STOP` goes out for a
-  waveform read of a running acquisition or a history read; removed after the confirmed `:TRIG:RUN`. A later `sds_status`, `sds_identify` or CLI
+  waveform read of a running acquisition; removed after the confirmed `:TRIG:RUN`. (Earlier versions also wrote it for a history
+  read; such an entry is reported in the same way.) A later `sds_status`, `sds_identify` or CLI
   `status` says `leftover.stopped_by_driver`: which operation, how long ago, and that nothing is restarted automatically. There is
   **never an automatic run**: the person decides. The entry goes:
   - when the trigger status no longer reads stopped, that is when it is POSITIVELY one of `Auto`, `Arm`, `Ready`, `Trig'd`, `Roll`
@@ -556,8 +556,8 @@ because of them. Two (`ese`, `wav`) make the next sync or the next waveform read
 - **Fail closed: only a file that does not exist means "nothing is recorded".** A file that is there but not clean (corrupt, hard-linked,
   a symlink, a directory, oversized, another user's, dated more than 5 s ahead of the clock) is `record: "odd"`: leftovers are UNKNOWN, nothing is concluded from it, and no session replaces, merges or repairs it. What
   that does, by harm:
-  - the driver **does not stop a running acquisition by itself**: a waveform read and a history read of a running acquisition
-    are refused, with the way out (`stop_first=true`, or stop it yourself); the same when the record cannot be written (an unwritable
+  - the driver **does not stop a running acquisition by itself**: a waveform read of a running acquisition
+    is refused, with the way out (`stop_first=true`, or stop it yourself); the same when the record cannot be written (an unwritable
     directory, a write that does not read back). No record, no automatic stop;
   - the session sync and the check after a missed reply **keep the `*ESE` sentinel and go ahead**: the token is a reply nothing else
     can produce, and giving up the stronger sync to protect the value of `*ESE` would trade the session's integrity for a cosmetic
@@ -591,7 +591,7 @@ silence, more strictly:
 
 - **Nothing is written to the scope after it**, by the waveform fetch, the history read, `measure` and the sync exchanges: no pointer
   restore, no `:TRIG:RUN`, no measurement restore (items off, source back, measurement off), no error-queue read, no `*ESE` put-back. The
-  restore after a fetch, a history read or a measurement is default-deny: it is sent only once the body has completed or after an ordinary
+  restore after a fetch or a measurement is default-deny: it is sent only once the body has completed or after an ordinary
   error (for the run: one classified as not silence), so an interrupt that lands anywhere (in the classification or in the restore itself
   too) sends nothing more. Ordinary errors keep their restore: `measure` still tries every step, for everything it ATTEMPTED to switch (an
   item or `:MEAS ON` whose write was reported rejected may have taken effect), and also when the failure comes in its setup after `:MEAS ON`

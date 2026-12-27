@@ -244,7 +244,7 @@ slope read RISing with search off and FALLing with search on), so features that 
   `fft_autoset` NORMal (the only value sent) changes the span, the centre frequency and the reference level: the result says so (the filter and FFT setters were all set with new values; `fft_unit` Vrms and DBVrms only).
 - `sds_search_results`: the event **count** in **EDGE** mode, and with `include_event` the event index, verified with the acquisition **stopped**. The event index is refused while the acquisition runs and the
   tool does not stop it: **the user must stop the acquisition first** (`sds_control stop`).
-- `sds_history_frames`: frame and time with history on and the acquisition **stopped**; the driver stops a running acquisition first (AUTO or NORMal trigger mode, sequence mode off; any other running state and an unknown status are refused before any stop), confirms the stop by a status read (a stop that did not take: an error, nothing read, no run) and sets it running again only if the status reads stopped right before the run (otherwise `warnings` says what it read; never after a missed reply, a transport error or an interrupt: it is then left stopped). The time
+- `sds_history_frames`: frame and time with history on and the acquisition **stopped**. The tool never stops or starts the acquisition: unless `:TRIG:STAT?` reads Stop or FStop it is refused, with what was read, and nothing is changed (switching history ON was seen to stop the acquisition by itself; otherwise `sds_control stop` first). The time
   reply (`HH: MM: SS. uuuuuu`, spaces inside) is validated strictly and returned as `time` (`HH:MM:SS.uuuuuu`) and `time_raw`. Selecting a frame (1, 24 and 48 were set) is verified;
   a read-back that differs from the request is reported in `notes`. `sds_history` `enabled` (ON stops the acquisition, OFF resumes it; the result carries a note saying so and no stop record is kept) is verified; `play` (FORWards, BACKWards, PAUSe, history on) is verified: playback runs to the last or first frame within about 0.3 s, so the read-back may already be PAUSe (the result says so).
 - `sds_mask_counts`: the count with the mask test **on** (observed with operate off and on): `counts` is `{fail, pass, total}` as integers and `raw` the unit's text
@@ -311,9 +311,10 @@ every later finish refuses and sends nothing (no second `*IDN?`), and the recove
 ## The leftover record
 
 `<lock path>.leftover` (docs/safety.md, "The leftover record") is where the driver notes, before it does it, that it is stopping the
-acquisition for a `sds_waveform` of a running acquisition or `sds_history_frames`, and that a session is open. `sds_status` and `sds_identify` report
-what is found there under `leftover`. Absent = nothing recorded. Unreadable (`record: "odd"`) = unknown: those two tools then refuse to
-stop a running acquisition by themselves (use `stop_first=true`, or `sds_control stop` first) until `sds_status(clear_leftover=true)`
+acquisition for a `sds_waveform` of a running acquisition, and that a session is open (a stop recorded for a history read by an
+earlier version is still reported). `sds_status` and `sds_identify` report
+what is found there under `leftover`. Absent = nothing recorded. Unreadable (`record: "odd"`) = unknown: `sds_waveform` then refuses to
+stop a running acquisition by itself (use `stop_first=true`, or `sds_control stop` first) until `sds_status(clear_leftover=true)`
 (CLI `status --clear-leftover`) has removed it; if it cannot be removed the result names the file and the `SDS2354XHD_LOCK` way out. A third file next
 to the lock, separate from the settle state and the calibration record: deleting one does not touch the others.
 It also holds the `:WAV:` pointers as found (written before a waveform read changes them), the `*ESE` original (before the sync

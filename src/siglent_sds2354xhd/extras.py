@@ -19,7 +19,7 @@ import time
 from datetime import datetime
 from typing import Any
 
-from .errors import InstrumentUnresponsive, NotAllowed, NotConfirmed, ScopeError, SdsError
+from .errors import NotAllowed, NotConfirmed, ScopeError
 from .groups import coerce_bool, source_name
 from .scpi import MEASURE_ITEMS as MEASURE_ITEMS_ADV
 from .scpi import canon_reply, choose, fmt_num, onoff, parse_float_or_none, quote
@@ -615,15 +615,10 @@ class ExtrasMixin(AreasMixin):
         return out
 
     def history_frames(self, frame: int | None = None, timestamp: bool = True) -> dict:
-        """Number of the current history frame and its acquisition timestamp; only while history is on, and only with the
-        acquisition STOPPED, the state the queries were verified in. The rule of the waveform fetch (`_autostop_state`): Stop or
-        FStop is read as it is (no stop, no run); running in AUTO or NORMal with sequence mode off, the driver stops it, confirms
-        that by a status read, reads, and sends the run only if the status reads Stop or FStop right before it; any other running
-        state and a status the driver does not know are refused before any stop. The stop is written to the leftover record before
-        it is sent, and the read is refused if that cannot be done (stop the acquisition yourself first). A stop that did not take:
-        no read and no run. Not after silence (a missed reply, a transport error) and not after an interrupt (Ctrl-C): nothing
-        is sent then and the acquisition is left stopped (an interrupt carries a note saying so, and this object then refuses commands
-        until `sync()`)."""
+        """Number of the current history frame and its acquisition timestamp; only while history is on, and only while the
+        acquisition is STOPPED (`:TRIG:STAT?` reads Stop or FStop), the state the queries were verified in. It never stops or
+        starts the acquisition: a running status, and one the driver does not know, are refused before any frame or time query.
+        An interrupt (Ctrl-C) sends nothing more, and this object then refuses commands until `sync()`."""
         self._require_verified("query.history_frame")
         if timestamp:
             self._require_verified("query.history_time")
@@ -634,56 +629,17 @@ class ExtrasMixin(AreasMixin):
             if isinstance(frame, bool) or int(frame) < 1:
                 raise ValueError("frame must be a positive integer")
             self._require_verified("history.frame")
-        status, kind, mode, refusal = self._autostop_state()
-        if refusal == "unknown":
-            raise ScopeError(
-                f"refused, nothing was stopped, read or run: `:TRIG:STAT?` answered {status[:30]!r}, which is not a status the driver "
-                "knows, so it cannot be told whether the acquisition is running. Look at the screen; stop it (sds_control stop) and "
-                "call again.")
-        if refusal == "state":
-            raise ScopeError(
-                f"refused, nothing was stopped, read or run: the acquisition is running (status {status}, trigger mode {mode}) and "
-                "this is not a state the driver can stop and set running again as it was. Stop it first (sds_control stop), or wait "
-                "for the single acquisition to complete, then call again.")
-        if refusal == "sequence":
-            raise ScopeError(
-                "refused, nothing was stopped, read or run: sequence mode (`:ACQ:SEQ`) is ON and the acquisition is running, and a "
-                "stop and run has not been tried on a running sequence capture. Stop it first (sds_control stop), then call again.")
-        was_running = kind == "running"
-        from .scope import WaveformStopLost  # here: scope.py imports this module
+        from .scope import _status_class  # here: scope.py imports this module
         out: dict[str, Any] = {}
-        stopping = False
-
-        def left_behind() -> list[str]:
-            return ["the acquisition may be left STOPPED (it was running and was stopped for the history read: set it running again "
-                    "with run; the stop is recorded, and the status of a later session says so)"] if stopping else []
-
-        def run_again() -> str | None:
-            """The run after the driver's own stop, sent only if the unit reads stopped right before it. None: sent and confirmed.
-            Otherwise why nothing was sent."""
-            try:
-                self._require_stopped(":TRIG:RUN")
-            except WaveformStopLost as lost:
-                seen = "running" if lost.kind == "running" else "not a status the driver knows"
-                return (f"the unit read {lost.status!r} after the history read ({seen}; restarted during it?): no run was sent, and the "
-                        "acquisition is left as the unit has it")
-            except InstrumentUnresponsive:
-                raise  # not answering at all: an error (the MCP server latches on it), never a warning in a normal result
-            except SdsError as e_status:
-                return (f"the status could not be read after the history read ({e_status}): no run was sent, and whether the "
-                        "acquisition is running is not known")
-            self.run()
-            return None
-
         try:
-            # TODO-VERIFY: history ON with a running status was never observed (docs/protocol-notes.md), so this stop and run were never
-            # sent to the unit
-            if was_running:
-                # recorded BEFORE the stop goes out (leftover.py). No record, no stop.
-                self._record_stop("a history read", mode, "stop the acquisition yourself first (sds_control stop) and call again")
-                stopping = True
-                self.write(":TRIG:STOP")  # not stop(): that is the explicit stop, which forgets the record
-                self._require_stopped("the history queries", after_stop=True, nothing="The history was not read")
+            status = self.trigger_status().strip()
+            kind = _status_class(status)
+            if kind != "stopped":  # fail closed: only a status known to mean stopped leads to a read
+                what = "(running)" if kind == "running" else "(not a status the driver knows)"
+                raise ScopeError(
+                    f"refused: `:TRIG:STAT?` answered {status[:30]!r} {what}, and the history frame and time are read only while it "
+                    "answers Stop or FStop. They were not queried, and nothing was stopped or changed. Switching history ON was seen "
+                    "to stop the acquisition by itself; otherwise stop it (sds_control stop) and call again.")
             if frame is not None:
                 self.write(f":HISTory:FRAMe {int(frame)}")
             out["frame"] = int(self._f(":HISTory:FRAMe?"))
@@ -697,45 +653,10 @@ class ExtrasMixin(AreasMixin):
                     raise ScopeError(f"unexpected :HISTory:TIME? reply {raw!r} (expected HH: MM: SS. uuuuuu)")
                 out["time"] = f"{int(m.group(1)):02d}:{m.group(2)}:{m.group(3)}.{m.group(4)}"
                 out["time_raw"] = raw.strip()  # as the unit sent it: `HH: MM: SS. uuuuuu`, spaces after the colons and the point
-        # The restart is default-deny (no `finally`): `:TRIG:RUN` is sent only below, once the body has completed, and in the handler of
-        # an Exception that has been classified as not silence. The stop rule: nothing is sent after silence (a missed reply, a transport
-        # error, a ScopeError raised because the error-queue read got no answer) nor after an interrupt (Ctrl-C: a command may be half
-        # in flight), which reaches neither place.
-        except WaveformStopLost:
-            raise  # the stop did not take: the unit does not read stopped, so nothing more is sent
-        except Exception as e:
-            try:
-                if stopping and not self.dead and not self._is_silence(e):
-                    try:
-                        not_run = run_again()
-                        if not_run:
-                            e.add_note(f"after this error: {not_run}")
-                    except SdsError as e_run:
-                        e.add_note(f"after this error the acquisition could not be set running again ({e_run}): it may be left stopped")
-                elif stopping:
-                    e.add_note(f"no run was sent after this: {left_behind()[0]}")
-            except BaseException as e2:
-                if self._is_interrupt(e2):
-                    self._interrupted(e2, "the restart after a history read", left_behind())
-                raise
-            raise
         except BaseException as e:
-            self._interrupted(e, "a history read", left_behind())
+            if self._is_interrupt(e):
+                self._interrupted(e, "a history read", [])
             raise
-        if stopping and not self.dead:
-            try:
-                not_run = run_again()
-            except BaseException as e:
-                if self._is_interrupt(e):
-                    self._interrupted(e, "the restart after a history read", left_behind())
-                else:
-                    e.add_note(f"the history was read; the restart after it failed: {left_behind()[0]}")
-                raise
-            if not_run:
-                out.setdefault("warnings", []).append(not_run)
-                out["acquisition"] = "NOT set running again by this call (it was running when found): see warnings"
-            else:
-                out["acquisition"] = "running again (it was running when found)"
         return out
 
     # ------------------------------------------------------------- storage
